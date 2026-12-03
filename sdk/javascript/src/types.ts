@@ -634,6 +634,11 @@ export interface ListMessagesQuery {
   inlineMedia?: boolean;
 }
 
+/** Query for `messages.pollVotes`. `resolveContacts` adds each voter's name and phone, at one contact lookup per voter. */
+export interface PollVotesQuery {
+  resolveContacts?: boolean;
+}
+
 export interface MessageHistoryQuery {
   limit?: number;
   includeMedia?: boolean;

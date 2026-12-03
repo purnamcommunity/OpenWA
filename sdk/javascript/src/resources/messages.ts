@@ -21,6 +21,7 @@ import type {
   ForwardMessageRequest,
   ListMessagesQuery,
   MessageHistoryQuery,
+  PollVotesQuery,
   MessageListResponse,
   MessageReceiptsResponse,
   MessageResponse,
@@ -228,7 +229,7 @@ export class MessagesResource {
     sessionId: string,
     chatId: string,
     messageId: string,
-    query?: { resolveContacts?: boolean },
+    query?: PollVotesQuery,
   ): Promise<PollVoteRecord[]> {
     return this.client.request<PollVoteRecord[]>({
       method: 'GET',

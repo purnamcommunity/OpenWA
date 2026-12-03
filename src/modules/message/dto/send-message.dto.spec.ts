@@ -464,7 +464,7 @@ describe('SendAlbumMessageDto', () => {
     ['an array', [photo]],
     ['null', null],
     ['a url that is not http', { url: 'file:///etc/passwd' }],
-    ['an over-long caption', { ...photo, caption: 'x'.repeat(1025) }],
+    ['an over-long caption', { ...photo, caption: 'x'.repeat(MEDIA_CAPTION_MAX_LENGTH + 1) }],
     ['a field an album photo has not', { ...photo, quotedMessageId: 'Q' }],
   ])('refuses an item that is %s', async (_label, item) => {
     await expect(failing(album([photo, item]))).resolves.toEqual(['items']);

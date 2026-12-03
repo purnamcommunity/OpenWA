@@ -182,7 +182,9 @@ describe('WwebjsMessaging bare message ID parity and history page death', () => 
       failSecond(site, error, error instanceof TypeError);
 
       await expect(messaging.getChatHistory('628111@c.us', 10, true)).rejects.toThrow(EnginePageReloadingError);
-      expect(reportIfPageTransportError).not.toHaveBeenCalled();
+      // A navigation-shaped failure goes to the lifecycle for its delayed recovery check; a plain one does not.
+      if (error instanceof TypeError) expect(reportIfPageTransportError).not.toHaveBeenCalled();
+      else expect(reportIfPageTransportError).toHaveBeenCalledWith(error, 'page navigation');
       expect(m3.getContact).not.toHaveBeenCalled();
     },
   );

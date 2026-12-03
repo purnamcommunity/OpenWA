@@ -76,6 +76,10 @@ export class CallController {
     status: 429,
     description: `More than ${CALL_PLACEMENTS_PER_MINUTE} calls placed on this session within a minute. \`Retry-After\` says when the next is allowed.`,
   })
+  @ApiResponse({
+    status: 503,
+    description: 'The WhatsApp Web page died or WhatsApp did not answer in time (retryable)',
+  })
   async place(@Param('sessionId') sessionId: string, @Body() dto: PlaceCallDto): Promise<PlaceCallResponseDto> {
     const callId = await this.callService.placeCall(sessionId, dto.chatId, dto.isVideo === true);
     return { success: true, callId };
@@ -97,6 +101,10 @@ export class CallController {
   @ApiResponse({ status: 403, description: 'VoIP initialization failed, or needs a session restart' })
   @ApiResponse({ status: 501, description: 'The active engine has no VoIP stack (Baileys)' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({
+    status: 503,
+    description: 'The WhatsApp Web page died or WhatsApp did not answer in time (retryable)',
+  })
   async warmup(@Param('sessionId') sessionId: string) {
     await this.callService.ensureVoipReady(sessionId);
     return { success: true };
@@ -115,6 +123,10 @@ export class CallController {
   @ApiResponse({ status: 404, description: 'Call not found or no longer ringing' })
   @ApiResponse({ status: 501, description: 'The active engine cannot answer calls (Baileys has no media stack)' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({
+    status: 503,
+    description: 'The WhatsApp Web page died or WhatsApp did not answer in time (retryable)',
+  })
   async answer(
     @Param('sessionId') sessionId: string,
     @Param('callId') callId: string,
@@ -139,6 +151,10 @@ export class CallController {
   @ApiResponse({ status: 403, description: 'The VoIP stack refused the hang-up, or no call is running' })
   @ApiResponse({ status: 501, description: 'The active engine cannot end calls (Baileys has no media stack)' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({
+    status: 503,
+    description: 'The WhatsApp Web page died or WhatsApp did not answer in time (retryable)',
+  })
   async end(@Param('sessionId') sessionId: string, @Param('callId') callId: string) {
     await this.callService.endCall(sessionId, callId);
     return { success: true };
@@ -159,6 +175,10 @@ export class CallController {
   @ApiResponse({ status: 400, description: 'Session is not started' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 501, description: 'The active engine cannot report call state' })
+  @ApiResponse({
+    status: 503,
+    description: 'The WhatsApp Web page died or WhatsApp did not answer in time (retryable)',
+  })
   async state(@Param('sessionId') sessionId: string): Promise<CallStateResponseDto> {
     return this.callService.callState(sessionId);
   }

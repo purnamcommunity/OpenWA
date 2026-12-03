@@ -113,7 +113,8 @@ describe('collectStatuses when a page call fails', () => {
       ),
     ).rejects.toThrow(EnginePageReloadingError);
 
-    expect(reportIfPageTransportError).not.toHaveBeenCalled();
+    // Reported for the lifecycle's delayed recovery check only; the lifecycle never reads a navigation as a death.
+    expect(reportIfPageTransportError).toHaveBeenCalledWith(reload, 'page navigation');
     expect(laterContact).not.toHaveBeenCalled();
   });
 });

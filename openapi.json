@@ -7384,6 +7384,16 @@
               }
             }
           },
+          "400": {
+            "description": "Session is not active",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
           "401": {
             "description": "The API key is missing, unknown, revoked, or expired",
             "content": {
@@ -13778,6 +13788,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The WhatsApp Web page died or WhatsApp did not answer in time (retryable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "summary": "Place a voice or video call",
@@ -13854,6 +13874,16 @@
           },
           "501": {
             "description": "The active engine has no VoIP stack (Baileys)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The WhatsApp Web page died or WhatsApp did not answer in time (retryable)",
             "content": {
               "application/json": {
                 "schema": {
@@ -13972,6 +14002,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The WhatsApp Web page died or WhatsApp did not answer in time (retryable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "summary": "Answer a ringing incoming call",
@@ -14064,6 +14104,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "The WhatsApp Web page died or WhatsApp did not answer in time (retryable)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
           }
         },
         "summary": "Hang up the call this session is on",
@@ -14140,6 +14190,16 @@
           },
           "501": {
             "description": "The active engine cannot report call state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The WhatsApp Web page died or WhatsApp did not answer in time (retryable)",
             "content": {
               "application/json": {
                 "schema": {

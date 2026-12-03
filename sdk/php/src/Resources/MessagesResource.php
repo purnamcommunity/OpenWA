@@ -209,8 +209,7 @@ class MessagesResource
      */
     public function pollVotes(string $sessionId, string $chatId, string $messageId, bool $resolveContacts = false): array
     {
-        $query = $resolveContacts ? ['resolveContacts' => 'true'] : [];
-        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($sessionId)}/messages/{$this->http->encodeSegment($chatId)}/{$this->http->encodeSegment($messageId)}/poll-votes", $query) ?? [];
+        return $this->http->request('GET', "/api/sessions/{$this->http->encodeSegment($sessionId)}/messages/{$this->http->encodeSegment($chatId)}/{$this->http->encodeSegment($messageId)}/poll-votes", ['resolveContacts' => $resolveContacts ? 'true' : 'false']) ?? [];
     }
 
     /**

@@ -28,7 +28,6 @@ const EXPECTED_PATCHER_ORDER = [
   'patch-wwebjs-newsletter-preview.js',
   'patch-wwebjs-status.js',
   'patch-wwebjs-ready-sync.js',
-  'patch-wwebjs-201990.js',
   'patch-wwebjs-participant-arity.js',
   'patch-wwebjs-call-log-event.js',
   'patch-wwebjs-call-state.js',

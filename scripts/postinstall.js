@@ -1,7 +1,7 @@
 /**
  * Post-install hook (npm `postinstall`).
  *
- * Twenty-six conditional steps, each skipped when its target is absent so the hook is a no-op where the
+ * Twenty-five conditional steps, each skipped when its target is absent so the hook is a no-op where the
  * piece is missing (the Docker builder stage copies package*.json long before any source):
  *
  *   1. `npm ci` inside dashboard/ when dashboard/ exists: the dashboard carries its own lockfile and
@@ -63,9 +63,6 @@
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
  *  25. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
  *      yet still gets a QR or pairing code on WhatsApp Web's /login/ page, gated the same way.
- *  26. `node scripts/patch-wwebjs-201990.js --best-effort` when present: the fork's earlier port of
- *      the same /login/ fix. It runs after step 25 and stands itself down when the event-bus
- *      listener is already in Client.js, so it acts only on a tree step 25 did not patch.
  *      This list is the order `planSteps` plans, which `scripts/postinstall.spec.js` pins
  *      against the patchers on disk.
  *
@@ -325,15 +322,6 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js /login/ route handling (scripts/patch-wwebjs-login-route.js --best-effort)',
       command: process.execPath,
       args: [loginRoutePatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const socketPortPatcher = path.join(root, 'scripts', 'patch-wwebjs-201990.js');
-  if (fs.existsSync(socketPortPatcher)) {
-    steps.push({
-      name: 'whatsapp-web.js login-route socket port (scripts/patch-wwebjs-201990.js --best-effort)',
-      command: process.execPath,
-      args: [socketPortPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

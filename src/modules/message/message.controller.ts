@@ -864,6 +864,7 @@ export class MessageController {
       'message’s replyCount includes it.',
     type: [MessageCommentDto],
   })
+  @ApiResponse({ status: 400, description: 'Session is not active' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({
