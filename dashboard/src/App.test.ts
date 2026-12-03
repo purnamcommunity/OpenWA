@@ -5,9 +5,11 @@ import './test-helpers/register-hooks.ts';
 import { test, before, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
+import { DASHBOARD_PAGE_CAPABILITIES } from './utils/dashboardAccess.ts';
 
 let role = 'operator';
 let scoped = false;
+let deniedPermissions: string[] = [];
 const requested: string[] = [];
 
 function jsonResponse(data: unknown, status = 200): Response {
@@ -22,7 +24,7 @@ function installFetchStub(): void {
     requested.push(path);
     if (path === '/api/auth/session') {
       if (method === 'DELETE') return Promise.resolve(jsonResponse({ ok: true }));
-      return Promise.resolve(jsonResponse({ valid: true, role, scoped, apiKeyId: 'key-test-1' }));
+      return Promise.resolve(jsonResponse({ valid: true, role, scoped, deniedPermissions, apiKeyId: 'key-test-1' }));
     }
     if (path === '/api/audit' || path.startsWith('/api/audit?'))
       return Promise.resolve(jsonResponse({ data: [], total: 0 }));
@@ -69,6 +71,7 @@ before(async () => {
 afterEach(() => {
   rtl.cleanup();
   scoped = false;
+  deniedPermissions = [];
   window.sessionStorage.clear();
 });
 
@@ -107,6 +110,78 @@ test('an operator opening /number-checker gets the Number Checker page', async (
   assert.equal(window.location.pathname, '/number-checker');
 });
 
+for (const [page, capability] of [
+  ['sessions', 'sessions:read'],
+  ['chats', 'chats:read'],
+  // Chats and Templates both start from the session list, and can show nothing but its refusal without it.
+  ['chats', 'sessions:read'],
+  ['number-checker', 'contacts:read'],
+  ['webhooks', 'webhooks:read'],
+  ['templates', 'templates:read'],
+  ['templates', 'sessions:read'],
+  ['message-tester', 'messages:send'],
+] as const) {
+  test(`blocking ${capability} hides /${page} and rejects its direct route`, async () => {
+    deniedPermissions = [capability];
+    window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(deniedPermissions));
+    renderAt(`/${page}`, 'operator');
+    // Webhooks stays for a key blocking sessions:read, which loses Sessions and Chats.
+    await rtl.waitFor(() =>
+      assert.ok(document.querySelector('a[href="/sessions"], a[href="/chats"], a[href="/webhooks"]')),
+    );
+    await rtl.waitFor(() => assert.notEqual(window.location.pathname, `/${page}`));
+    assert.equal(document.querySelector(`a[href="/${page}"]`), null);
+  });
+}
+
+// Only an unscoped admin's overview reads statistics, so blocking them takes that part away, never the page.
+for (const role of ['operator', 'admin']) {
+  test(`an ${role} blocked from stats:read keeps the overview, which reads no statistics`, async () => {
+    deniedPermissions = ['stats:read'];
+    window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(deniedPermissions));
+    renderAt('/', role);
+    await rtl.waitFor(
+      () => assert.ok(document.querySelector('.dashboard .stats-grid'), 'the overview did not render'),
+      {
+        timeout: 10_000,
+      },
+    );
+    assert.equal(window.location.pathname, '/');
+    assert.ok(document.querySelector('a[href="/"]'), 'the overview link is missing');
+    // The statistics read starts with the session list's, which the rendered cards have already waited for.
+    assert.deepEqual(
+      requested.filter(path => path.startsWith('/api/stats/')),
+      [],
+      'statistics were read for a key that blocks them',
+    );
+  });
+}
+
+for (const [page, capability] of [
+  ['api-keys', 'apikeys:manage'],
+  ['infrastructure', 'infra:read'],
+  ['plugins', 'plugins:read'],
+  ['logs', 'audit:read'],
+] as const) {
+  test(`an admin blocked from ${capability} cannot see or open /${page}`, async () => {
+    deniedPermissions = [capability];
+    window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(deniedPermissions));
+    renderAt(`/${page}`, 'admin');
+    await rtl.waitFor(() => assert.ok(document.querySelector('a[href="/sessions"]')));
+    await rtl.waitFor(() => assert.notEqual(window.location.pathname, `/${page}`));
+    assert.equal(document.querySelector(`a[href="/${page}"]`), null);
+  });
+}
+
+test('a key blocked from every page gets a stable no-access screen instead of a redirect loop', async () => {
+  deniedPermissions = [...new Set(Object.values(DASHBOARD_PAGE_CAPABILITIES).flat())];
+  window.sessionStorage.setItem('openwa_denied_permissions', JSON.stringify(deniedPermissions));
+  renderAt('/', 'operator');
+  await rtl.screen.findByRole('alert');
+  assert.match(document.querySelector('[role="alert"]')?.textContent ?? '', /blocked from every dashboard page/i);
+  assert.equal(document.querySelector('.sidebar-nav a'), null);
+});
+
 // API keys, Infrastructure and Plugins read routes that refuse any session-scoped key, so a scoped
 // admin opening one by URL or reload must be sent home rather than mount a page whose reads all 403.
 for (const page of ['api-keys', 'infrastructure', 'plugins']) {
@@ -132,9 +207,11 @@ test('a startup validation that lands after a sign-in with another key is ignore
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const method = init?.method ?? 'GET';
     if (url.endsWith('/api/auth/session')) {
-      if (method === 'GET') return new Promise<Response>(resolve => (answerStale = resolve));
+      const newViewer = jsonResponse({ valid: true, role: 'viewer', apiKeyId: 'key-new-viewer' });
+      // Only the startup validation is held; the sign-in's own check of the new cookie answers at once.
+      if (method === 'GET' && !answerStale) return new Promise<Response>(resolve => (answerStale = resolve));
       if (method === 'DELETE') return Promise.resolve(jsonResponse({ ok: true }));
-      return Promise.resolve(jsonResponse({ valid: true, role: 'viewer', apiKeyId: 'key-new-viewer' }));
+      return Promise.resolve(newViewer);
     }
     return previous(input, init);
   }) as typeof fetch;

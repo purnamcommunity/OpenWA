@@ -26,7 +26,8 @@ import {
   MembershipRequestActionDto,
   SetGroupPictureDto,
 } from './dto/group.dto';
-import { ChatScoped, RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, ChatScoped, RequireRole } from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import {
   GroupAckResponseDto,
@@ -84,6 +85,13 @@ const WWJS_INVITE_PREVIEW_503 =
   'no group was returned, so retry after a pause. A 500 that carries no text, which the job in the page makes up when ' +
   'its query returns no group and no error, answers 404.';
 
+// The invite code read, the revoke and the join need jobs that sit in a lazy bundle, which the adapter loads when the
+// page has none. A load that fails or stays pending says nothing of the build, so it is this 503 and not the 501 of a
+// build without the jobs. Nothing was asked of WhatsApp, so the revoke and the join are safe to repeat.
+const WWJS_INVITE_BUNDLE_503 =
+  " On whatsapp-web.js, also when the page's invite link bundle fails to load or stays pending for ten seconds: " +
+  'nothing was asked of WhatsApp, so retry after a pause.';
+
 // The subject, description and picture are the group's info: WhatsApp lets an admin edit them and, unless the group
 // restricts its info to admins, any member too. The settings and the invite routes below stay admin-only.
 const INFO_EDIT_403 =
@@ -106,8 +114,8 @@ const PARTICIPANTS_503 =
 // Shared by group creation and the four participant writes: an entry that does not name an individual
 // is rejected here rather than handed to the engine, where it produced an unnamed page-side failure.
 const PARTICIPANT_ID_400 =
-  'A participant does not name an individual. Pass a phone number, `<phone>@c.us` or `<lid>@lid`; ' +
-  'a group id or free text is rejected.';
+  'A participant does not name an individual. Pass a phone number with its country code, `<phone>@c.us` or ' +
+  '`<lid>@lid`; a group id, free text, or a number with a leading 0 or more than 20 digits is rejected.';
 
 // Only the two routes that add people to a group are paced; remove, promote and demote are not.
 const PACED_PARTICIPANT_400 =
@@ -152,6 +160,7 @@ export class GroupController {
 
   // MUST stay above @Get(':groupId'): Nest matches in declaration order, and a literal segment
   // declared after a parameter route is shadowed by it — `join-info` would arrive as a group id.
+  @Capability(ApiKeyCapability.GROUPS_INVITE)
   @Get('join-info')
   @ApiOperation({
     summary: 'Preview a group from its invite code, without joining',
@@ -194,6 +203,7 @@ export class GroupController {
   // settings of a group inside its allowlist and is refused on any other. The roster this route
   // returns is member-visible data the key can already largely infer from the group's own messages.
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_READ)
   @Get(':groupId')
   @ApiOperation({ summary: 'Get detailed group info' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -217,6 +227,7 @@ export class GroupController {
     return this.groupService.getGroupInfo(sessionId, groupId);
   }
 
+  @Capability(ApiKeyCapability.GROUPS_INVITE)
   @Post('join')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -236,7 +247,8 @@ export class GroupController {
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
       'the gateway stopped waiting for a confirmation that never came.' +
       THROTTLED_503 +
-      WWJS_INVITE_JOIN_503,
+      WWJS_INVITE_JOIN_503 +
+      WWJS_INVITE_BUNDLE_503,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
@@ -251,6 +263,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_READ)
   @Get(':groupId/settings')
   @ApiOperation({ summary: 'Get group settings (announce / locked / ephemeral timer / member-add mode)' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -272,6 +285,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Put(':groupId/settings')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Update group settings (announce / locked / ephemeral timer / member-add mode)' })
@@ -316,6 +330,7 @@ export class GroupController {
     return { success: true, message: 'Group settings updated' };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post()
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Create a new group' })
@@ -329,17 +344,21 @@ export class GroupController {
     status: 503,
     description:
       'WhatsApp rate-limited the create (code 429); nothing was created, so retrying after a pause is safe. ' +
-      'A timed-out create is not answered 503, because the group may have been created.',
+      'A timed-out create is not answered 503, because the group may have been created. On whatsapp-web.js, also ' +
+      "when the page's New group bundle fails to load or stays pending for ten seconds: nothing was asked of " +
+      'WhatsApp, so retry after a pause.',
   })
   @ApiResponse({
     status: 501,
     description:
-      'Not supported by the active engine: whatsapp-web.js reaches a WhatsApp Web internal that no longer exists, so group creation is Baileys-only.',
+      'On whatsapp-web.js, answered when the WhatsApp Web build the session runs has no job to create a group with. ' +
+      'Nothing was asked of WhatsApp.',
   })
   async create(@Param('sessionId') sessionId: string, @Body() dto: CreateGroupDto) {
     return this.groupService.createGroup(sessionId, dto.name, dto.participants);
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/participants')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Add participants to a group' })
@@ -367,6 +386,7 @@ export class GroupController {
     return { success: true, message: 'Participants added', results };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Delete(':groupId/participants')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Remove participants from a group' })
@@ -393,6 +413,7 @@ export class GroupController {
     return { success: true, message: 'Participants removed', results };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/participants/promote')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Promote participants to admin' })
@@ -420,6 +441,7 @@ export class GroupController {
     return { success: true, message: 'Participants promoted to admin', results };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/participants/demote')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Demote participants from admin' })
@@ -447,6 +469,7 @@ export class GroupController {
     return { success: true, message: 'Participants demoted from admin', results };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_READ)
   @Get(':groupId/membership-requests')
   @ApiOperation({
     summary: 'List pending join requests for a group',
@@ -470,6 +493,7 @@ export class GroupController {
     return this.groupService.getGroupMembershipRequests(sessionId, groupId);
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/membership-requests/approve')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -506,6 +530,7 @@ export class GroupController {
     return { success: true, message: 'Membership requests approved', results };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/membership-requests/reject')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -543,6 +568,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Put(':groupId/subject')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Change group name/subject' })
@@ -573,6 +599,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Put(':groupId/description')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Change group description' })
@@ -603,6 +630,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Put(':groupId/member-label')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({
@@ -657,6 +685,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post(':groupId/leave')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Leave a group' })
@@ -682,6 +711,7 @@ export class GroupController {
   // ========== Gap Quick Wins: Invite Link ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_READ)
   @Get(':groupId/picture')
   @ApiOperation({ summary: "Get the group's picture URL" })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -705,6 +735,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Put(':groupId/picture')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -744,6 +775,7 @@ export class GroupController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Delete(':groupId/picture')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -781,6 +813,7 @@ export class GroupController {
 
   // The invite code is a bearer join capability, not read data: it works outside OpenWA and keeps
   // working after the key that fetched it is revoked. OPERATOR, like the QR endpoint.
+  @Capability(ApiKeyCapability.GROUPS_INVITE)
   @Get(':groupId/invite-code')
   @RequireRole(ApiKeyRole.OPERATOR)
   @ApiOperation({ summary: 'Get group invite code/link' })
@@ -788,7 +821,7 @@ export class GroupController {
   @ApiParam({ name: 'groupId', description: 'Group ID' })
   @ApiResponse({ status: 200, description: 'Group invite code', type: GroupInviteCodeResponseDto })
   @ApiResponse({ status: 403, description: INVITE_CODE_403 })
-  @ApiResponse({ status: 503, description: INVITE_CODE_503 + WWJS_INVITE_READ_503 })
+  @ApiResponse({ status: 503, description: INVITE_CODE_503 + WWJS_INVITE_READ_503 + WWJS_INVITE_BUNDLE_503 })
   @ApiResponse({ status: 400, description: SESSION_NOT_STARTED_400 + NOT_A_GROUP_400 })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: GROUP_NOT_FOUND_404 })
@@ -806,6 +839,7 @@ export class GroupController {
     };
   }
 
+  @Capability(ApiKeyCapability.GROUPS_INVITE)
   @Post(':groupId/invite-code/revoke')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -818,9 +852,11 @@ export class GroupController {
     status: 503,
     description:
       'On Baileys, WhatsApp did not answer the invite-code revocation in time, or rate-limited or timed it out ' +
-      '(code 429 or 408); retry after a pause. On whatsapp-web.js, only when WhatsApp answers the revoke with a rate ' +
-      'limit, a timeout or a server error (408, 423, 429 or 5xx): the current code is unchanged, so retry after a pause. On ' +
-      'whatsapp-web.js a protocol timeout or a page that died mid-call answers 500 instead, since the revoke may ' +
+      '(code 429 or 408); retry after a pause. On whatsapp-web.js, when WhatsApp answers the revoke with a rate ' +
+      "limit, a timeout or a server error (408, 423, 429 or 5xx), or when the page's invite link bundle fails to " +
+      'load or stays pending for ten seconds (nothing was asked of WhatsApp): the current code is unchanged, so ' +
+      'retry after a pause. On whatsapp-web.js a protocol timeout or a page that died mid-call answers 500 ' +
+      'instead, since the revoke may ' +
       'already have rotated the code: read the current code before repeating it.',
   })
   @ApiResponse({ status: 400, description: SESSION_NOT_STARTED_400 + NOT_A_GROUP_400 })

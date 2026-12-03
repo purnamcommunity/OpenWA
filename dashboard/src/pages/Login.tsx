@@ -5,6 +5,7 @@ import { GithubIcon } from '../components/GithubIcon';
 import { CustomSelect } from '../components/CustomSelect';
 import { languageOptions, resolveSupportedLanguage, type SupportedLanguage } from '../i18n';
 import { authApi } from '../services/api';
+import { normalizeDeniedPermissions } from '../utils/authLifecycle';
 import './Login.css';
 
 export interface LoginSessionResult {
@@ -12,6 +13,7 @@ export interface LoginSessionResult {
   engineType?: string;
   scoped?: boolean;
   apiKeyId?: string;
+  deniedPermissions?: string[];
 }
 
 interface LoginProps {
@@ -53,11 +55,18 @@ export function Login({ onLogin }: LoginProps) {
           engineType?: string;
           scoped?: unknown;
           apiKeyId?: unknown;
+          deniedPermissions?: unknown;
         } = await response.json().catch(() => ({}));
         // A 200 is the gateway's answer only if it says the session is valid: a reverse proxy
         // serving the app's HTML for a misrouted /api would otherwise sign any typed text in as a viewer.
         if (data.valid !== true) {
           setError(t('login.connectionError'));
+          return;
+        }
+        // The exchange answers 200 even when the browser drops its cookie (the API on another site, blocked
+        // cookies), and every request after it would answer 401 and land back here with no message.
+        if ((await authApi.getSession()).status === 401) {
+          setError(t('login.sessionNotKept'));
           return;
         }
         setApiKey('');
@@ -66,6 +75,7 @@ export function Login({ onLogin }: LoginProps) {
           engineType: typeof data.engineType === 'string' ? data.engineType : undefined,
           scoped: data.scoped === true,
           apiKeyId: typeof data.apiKeyId === 'string' && data.apiKeyId.length > 0 ? data.apiKeyId : undefined,
+          deniedPermissions: normalizeDeniedPermissions(data.deniedPermissions),
         });
       } else {
         // A 5xx, or a body that is not the gateway's JSON (a proxy error page while it restarts), says

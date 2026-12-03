@@ -52,7 +52,8 @@
     "showApiKey": "Mostrar chave API",
     "hideApiKey": "Ocultar chave API",
     "retry": "Tentar novamente",
-    "copyFailed": "Não foi possível copiar para a área de transferência"
+    "copyFailed": "Não foi possível copiar para a área de transferência",
+    "noDashboardAccess": "Esta chave de API está bloqueada em todas as páginas do painel."
   },
   "theme": {
     "light": "Claro",
@@ -393,6 +394,7 @@
     "connecting": "Conectando...",
     "invalidKey": "Chave API inválida",
     "connectionError": "Não foi possível conectar ao servidor. Por favor, tente novamente.",
+    "sessionNotKept": "A chave foi aceita, mas este navegador não guardou o cookie de sessão. O painel e a API precisam estar no mesmo site ou ser servidos pela mesma origem.",
     "help": "Precisa de ajuda?",
     "viewDocs": "Ver documentação",
     "footer": "Feito com ❤️ por Yudhi Armyndharis e a comunidade OpenWA",
@@ -502,7 +504,8 @@
       "preparing": "Preparando código QR...",
       "showQr": "Mostrar QR",
       "loading": "Carregando...",
-      "scanToConnect": "Escaneie o código QR para conectar"
+      "scanToConnect": "Escaneie o código QR para conectar",
+      "refused": "Código QR indisponível"
     },
     "details": {
       "title": "Detalhes da sessão",
@@ -756,6 +759,16 @@
     }
   },
   "apiKeys": {
+    "capabilities": {
+      "accessLabel": "Acesso a permissões",
+      "label": "Capacidades bloqueadas",
+      "hint": "Vazio = nada bloqueado",
+      "blockAll": "Bloquear tudo",
+      "clearAll": "Limpar tudo",
+      "inherited": "As restrições herdadas da chave de API atual não podem ser removidas.",
+      "selfLocked": "A chave de API em uso não pode alterar as próprias restrições.",
+      "unknownStored": "Esta chave está bloqueada para tudo: sua lista salva contém nomes que esta versão não conhece ({{names}}). Salvar uma alteração nesta lista a substitui pelas capacidades mostradas aqui; outras alterações a mantêm como está salva."
+    },
     "title": "Chaves API",
     "subtitle": "Gerencie as chaves API para autenticação e controle de acesso",
     "createBtn": "Criar chave API",
@@ -827,6 +840,7 @@
       "signedIn": "Este painel está conectado com esta chave. Alterar a função, os endereços IP, os chats ou a expiração pode desconectar você."
     },
     "restrictions": {
+      "capabilities": "{{count}} bloqueadas",
       "none": "Nenhuma",
       "ips": "IPs: {{count}}",
       "chats": "Chats: {{count}}",
@@ -1299,11 +1313,13 @@
       "exportFailed": "Não foi possível exportar os dados",
       "exportPartialTitle": "Faltam algumas mídias no backup",
       "exportPartial": "Anexos acima do limite de mídia da exportação: {{count}}. Eles foram salvos como marcadores de posição. As mensagens são restauradas; as mídias delas, não.",
+      "exportIncomplete": "O download terminou antes de o backup estar completo, então nada foi salvo. Tente novamente.",
       "importFailed": "Não foi possível importar os dados",
       "importOk": "Dados importados",
       "importConfirm": "A importação IRÁ SUBSTITUIR todos os dados atuais pelo backup ({{rows}} linhas). Isso não pode ser desfeito. Continuar?",
       "invalidFile": "Esse arquivo não é um backup de dados válido do OpenWA.",
-      "importTooLarge": "O backup excede o limite da requisição. Aumente BODY_SIZE_LIMIT no servidor e tente novamente."
+      "importTooLarge": "O backup excede o limite da requisição. Aumente BODY_SIZE_LIMIT no servidor e tente novamente.",
+      "importStopped": "O servidor parou durante a importação e a desfez, então seus dados não mudaram. Importe o mesmo arquivo novamente quando o servidor voltar."
     },
     "statusLoadError": "Não foi possível carregar o status atual da infraestrutura. Atualize para tentar novamente.",
     "configLoadError": "Não foi possível carregar a configuração salva, então ela não pode ser editada aqui. Atualize para tentar novamente."

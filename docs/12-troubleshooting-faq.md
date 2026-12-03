@@ -204,6 +204,28 @@ setting. If you are behind a TLS proxy, ignore that warning — the directive is
 > `docker-compose.yml` has none; see the nginx example in 12.8), which serves the dashboard over
 > HTTPS and makes the upgrade a no-op.
 
+### Issue: Signed in to the dashboard, back at the login form
+
+**Symptoms:**
+
+- The key is accepted, then the login form says the browser did not keep the session cookie
+- DevTools → Network shows `POST /api/auth/session` answering `200` and the requests after it answering `401`
+
+**Cause:** The dashboard signs in by exchanging the key for the `openwa_session` cookie, which is
+`HttpOnly; SameSite=Strict`. A browser does not store such a cookie from another site's response, so a
+dashboard built with `VITE_API_URL` pointing at an API on another site (another registrable domain, or
+`localhost` against `127.0.0.1`) never holds a usable session. The same happens whenever the browser
+refuses the cookie: third-party cookies blocked, or a `Secure` cookie on a page served over plain HTTP.
+
+**Solution:**
+
+- Serve the dashboard from the gateway itself (the bundled UI is same-origin), or keep the dashboard
+  and the API on the same site (`dashboard.example.com` and `api.example.com`) and list the
+  dashboard's origin in `CORS_ORIGINS`.
+- Open the dashboard under the host name its build points at: `localhost` and `127.0.0.1` are
+  different sites.
+- Over plain HTTP, leave `DASHBOARD_SESSION_COOKIE_SECURE` unset or `false`.
+
 ### Issue: Session Won't Connect
 
 **Symptoms:**
@@ -590,7 +612,7 @@ custom container that drops the `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` setup or th
 
 **Cause D — Debian 12 OS Chromium SIGTRAP in non-root Pods.**
 If `Code: null` happens on Kubernetes, and the host kernel logs or `dmesg` shows `Trace/breakpoint trap (core dumped)` with exit code 133, the underlying Debian 12 OS `chromium` package has crashed due to strict non-root or seccomp constraints (even with `--no-zygote` or `Unconfined` seccomp).
-_Fix:_ On amd64, do not use the `chromium` package from Debian's `apt` — it SIGTRAPs under strict non-root/seccomp. Instead, download Chrome for Testing via Puppeteer during the Docker build (`./node_modules/.bin/puppeteer browsers install 'chrome@158.0.8127.88'`) and point `PUPPETEER_EXECUTABLE_PATH` to it. (arm64 keeps Debian's `chromium`, which ships a native arm64 binary, by choice: Chrome for Testing publishes linux-arm64 builds only from 153, and the image has not moved arm64 to one.) The official `Dockerfile` implements this mixed approach.
+_Fix:_ On amd64, do not use the `chromium` package from Debian's `apt` — it SIGTRAPs under strict non-root/seccomp. Instead, download Chrome for Testing via Puppeteer during the Docker build (`./node_modules/.bin/puppeteer browsers install 'chrome@158.0.8127.107'`) and point `PUPPETEER_EXECUTABLE_PATH` to it. (arm64 keeps Debian's `chromium`, which ships a native arm64 binary, by choice: Chrome for Testing publishes linux-arm64 builds only from 153, and the image has not moved arm64 to one.) The official `Dockerfile` implements this mixed approach.
 
 **Quick triage:** run `docker stats openwa-api`, click **Start**, and watch which resource spikes toward its
 limit the instant before the failure — that tells you A vs B. If neither moves and you see the crashpad
@@ -626,7 +648,8 @@ previously linked session starts at a QR code instead of reconnecting, the log n
 amd64 this follows a rollback from 0.31.0 or later (Chrome for Testing 158) to 0.30.3 or earlier,
 from 0.29.0 or later (157) to 0.28.0 or earlier, from 0.26.0 or later (156) to 0.25.0 or earlier, and from 0.23.5 or later to 0.23.4 or earlier (146); on arm64, a rollback to an image built with an older Debian
 chromium major; on a source install without `PUPPETEER_EXECUTABLE_PATH`, a rollback across the Puppeteer
-25.17.0 update, which moved the Chrome it downloads from 156 to 157. Restoring `sessions/` from a backup taken before the first start on the newer image keeps the
+25.17.0 update, which moved the Chrome it downloads from 156 to 157, or across the 25.19.0 update, which
+moved it from 157 to 158. Restoring `sessions/` from a backup taken before the first start on the newer image keeps the
 pairing (see the upgrade runbook's rollback in docs/11); without one, scan a new QR.
 
 **Fix:** delete the affected session's profile dir and start the session again to scan a new QR. The
@@ -891,8 +914,10 @@ not recognise: see "Session stuck at `action_required`" above.
 - On Baileys, contact statuses never reach the status list of an account that receives them as
   `<status>` stanzas (the status-ack patch is missing, or is the 0.30.1 revision, which only
   acknowledged them)
+- On whatsapp-web.js, a session that is not linked yet never shows a QR code, and the start fails with
+  `auth timeout` (the login-route patch is missing)
 
-**Cause:** OpenWA applies twenty-four exact source transforms to its engine libraries at install time
+**Cause:** OpenWA applies twenty-five exact source transforms to its engine libraries at install time
 (docs/29 §29.3). The Docker image runs them without `--best-effort`, so a source shape a patcher
 cannot recognise fails the image build. Source installs run the Puppeteer compatibility transform
 without best-effort too, because browser teardown depends on it. The other transforms use
@@ -961,6 +986,34 @@ a failed probe there is logged as `watchdog_probe_failed_warmup` and not counted
 is too small, so treat any value above it as an escape hatch you reached for after seeing the error
 above, not as a default worth pre-emptively setting.
 
+A probe that answers alive but takes 5 s or more is logged (`action: watchdog_probe_slow`, with
+`durationMs`), one line per slow probe. The time is measured in the gateway, so a busy page and a
+busy gateway process both show in it.
+
+The probe cannot see a session that answers but receives its inbound messages late. That shows when the
+messages arrive: one that reaches the gateway more than 60 s after it was sent is logged
+(`action: inbound_message_late`, with `lagSeconds`), and the rest of a burst as one line per minute
+(`action: inbound_messages_late`, with `count` and `maxLagSeconds`). Messages sent before the page was last
+ready, the backlog of every start and reload, are not counted, nor is one that arrived unreadable and was
+delivered once decrypted. The lag compares WhatsApp's timestamp with the host clock, so a host clock more
+than a minute fast reports every message.
+
+WhatsApp Web's own connection state is logged on every change (`action: wa_state_changed`, with `state`).
+A reconnect logs `OPENING`, a brief `PAIRING`, then `CONNECTED`; `PAIRING` there is a step of the reconnect
+and does not ask for the device to be linked again. The state can change while the session status stays
+`ready`. Late messages next to such lines mean the connection dropped and came back; late messages with no
+state line in the gap mean the page held them while connected.
+
+One cause of the second case is the browser's storage. Chrome for Testing keeps the IndexedDB of a new
+profile in SQLite, where one write transaction blocks every other write of the same database, so one long
+write inside WhatsApp Web holds inbound messages back for every chat. OpenWA starts a new browser profile
+on LevelDB instead, by appending `--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores`
+to the browser flags unless `PUPPETEER_ARGS` names an `IdbSqlite` feature itself. A session linked before
+that keeps its SQLite store (`Default/IndexedDB/https_web.whatsapp.com_0/` in its profile, where LevelDB
+uses `https_web.whatsapp.com_0.indexeddb.leveldb/`) until it is logged out and linked again, which starts
+a new profile. Do not turn the feature off with `--disable-features=IdbSqliteOnDiskRollout`: the browser
+then deletes the existing store on start, which logs the session out.
+
 > Do not set it to `0`, and do not reach for a row of nines. The gateway refuses to boot on either.
 > Puppeteer only arms its timer for a truthy value, so `0` drops the bound altogether and a wedged
 > renderer will hold the command, and the request waiting on it, forever — a hung request is worse
@@ -977,11 +1030,14 @@ above, not as a default worth pre-emptively setting.
 - Upload timeout
 - A send with a `url` answers `400` `Destination address is not allowed` for an address that is public
 
-**A `url` that redirects:** that text is also what a `url` gets when it answers with a redirect (`3xx`, such as http to
-https, a CDN or a link shortener). Redirects are never followed, and `SSRF_ALLOWED_HOSTS` does not lift the refusal: send
-the address the redirect leads to. On a send, a status post, a picture, a group picture, a conversion or a bulk item, the
-server log line `Outbound media fetch blocked by SSRF guard` names the reason, and `Refusing to follow redirect from <url>`
-is a redirect.
+**A `url` that redirects:** OpenWA follows a redirect (`3xx`, such as http to https, a CDN or an attachment store) up to
+five hops and checks every hop as it checks the first URL, so a redirect that leads to a public address works. A hop to a
+blocked address answers `400` `Destination address is not allowed`; a host named in `SSRF_ALLOWED_HOSTS` is exempt from
+that check at any hop. A chain of more than five hops, a hop from `https` to `http` (unless
+`PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS=true`) and a redirect to a URL with credentials answer `400` `Media URL
+redirect refused`. These rules apply to sends, status posts, pictures, group pictures, conversions and bulk items. The
+server log line `Outbound media fetch blocked by SSRF guard` names a blocked address, and `Media redirect refused` names
+the other cases.
 
 **Solutions:**
 
@@ -1293,12 +1349,11 @@ lsof ./data/openwa.sqlite
 # scripts/backup.sh
 docker exec <container> ps aux
 
-# Check WAL mode
+# Check the journal mode
 sqlite3 ./data/openwa.sqlite "PRAGMA journal_mode;"
-# Default is: delete (rollback journal) — OpenWA does not force WAL
-
-# Optionally enable WAL mode to reduce writer/reader lock contention
-sqlite3 ./data/openwa.sqlite "PRAGMA journal_mode=WAL;"
+# Default is: wal. OpenWA sets it on every open, so readers do not wait on a writer; it answers delete
+# only with SQLITE_JOURNAL_MODE=DELETE (the opt-out for network filesystems), or when the filesystem
+# cannot hold WAL (the boot log then warns with the mode in effect)
 ```
 
 There is no `DATABASE_SQLITE_BUSY_TIMEOUT`-style env knob — both SQLite connections wait a
@@ -1317,7 +1372,7 @@ flowchart TD
     D -->|Yes| C
     D -->|No| E[Optimize SQLite]
 
-    E --> E1[Enable WAL mode]
+    E --> E1[Keep the default WAL mode]
 ```
 
 ### Issue: Database Migration Failed

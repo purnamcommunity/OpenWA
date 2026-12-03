@@ -202,7 +202,8 @@ export class WhatsAppWebJsAdapter implements IWhatsAppEngine, EngineSyncStateRep
       // The raw answer, `@lid` included: the send resolver addresses a migrated contact by it, while the
       // public getNumberId reports the neutral phone id.
       getNumberId: number => this.contacts.lookupNumberId(number),
-      capInboundMediaFor: (msg, maxBytesOverride, ticket) => this.capInboundMediaFor(msg, maxBytesOverride, ticket),
+      capInboundMediaFor: (msg, maxBytesOverride, ticket, endsRead) =>
+        this.capInboundMediaFor(msg, maxBytesOverride, ticket, endsRead),
       config: this.config,
       getCallbacks: () => this.callbacks,
     };
@@ -280,12 +281,15 @@ export class WhatsAppWebJsAdapter implements IWhatsAppEngine, EngineSyncStateRep
    * and (3) run the download through the concurrency limiter for backpressure. Resolves an envelope
    * whenever it has one to build: the payload, or the declared-only marker when no blob is available.
    * With a ticket (PostgreSQL), the download waits for a slot of the session's room first, and that
-   * slot is held until the page download settles, since it cannot be aborted.
+   * slot is held until the page download settles, since it cannot be aborted. A read that walks a page
+   * (history, statuses) passes `endsRead`: a download failure it accepts, a page that died, is thrown
+   * for the read to answer, where live delivery emits the message with the marker.
    */
   private async capInboundMediaFor(
     msg: Message,
     maxBytesOverride?: number,
     ticket?: InboundTicket,
+    endsRead?: (error: unknown) => boolean,
   ): Promise<IncomingMessage['media'] | undefined> {
     if (!isMediaDownloadEnabled()) {
       return declaredOnlyMedia(msg);
@@ -352,6 +356,7 @@ export class WhatsAppWebJsAdapter implements IWhatsAppEngine, EngineSyncStateRep
           return result;
         })
         .catch((error: unknown) => {
+          if (endsRead?.(error)) throw error;
           this.logger.warn('Inbound media download failed; emitting the omitted marker', {
             msgId,
             error: String(error),
@@ -806,6 +811,12 @@ export class WhatsAppWebJsAdapter implements IWhatsAppEngine, EngineSyncStateRep
     return this.messaging.getPollVotes(chatId, pollMessageId);
   }
 
+  // whatsapp-web.js 1.34.8 has no album send.
+  // eslint-disable-next-line @typescript-eslint/require-await
+  async sendAlbumMessage(): Promise<{ albumId: string }> {
+    throw markNothingSent(new EngineNotSupportedError('sendAlbumMessage'));
+  }
+
   // whatsapp-web.js has no interactive button-reply send path; the parameters are not named so the
   // method reads as the 501 it is, and TypeScript accepts the narrower signature for the interface.
   // eslint-disable-next-line @typescript-eslint/require-await
@@ -817,7 +828,11 @@ export class WhatsAppWebJsAdapter implements IWhatsAppEngine, EngineSyncStateRep
     return this.messaging.unpinMessage(chatId, messageId);
   }
 
-  deleteMessage(chatId: string, messageId: string, forEveryone: boolean = true): Promise<string | void> {
+  deleteMessage(
+    chatId: string,
+    messageId: string,
+    forEveryone: boolean = true,
+  ): Promise<{ id?: string; engineChatId: string }> {
     return this.messaging.deleteMessage(chatId, messageId, forEveryone);
   }
 

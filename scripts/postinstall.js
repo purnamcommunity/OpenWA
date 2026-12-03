@@ -1,7 +1,7 @@
 /**
  * Post-install hook (npm `postinstall`).
  *
- * Twenty-five conditional steps, each skipped when its target is absent so the hook is a no-op where the
+ * Twenty-six conditional steps, each skipped when its target is absent so the hook is a no-op where the
  * piece is missing (the Docker builder stage copies package*.json long before any source):
  *
  *   1. `npm ci` inside dashboard/ when dashboard/ exists: the dashboard carries its own lockfile and
@@ -17,53 +17,55 @@
  *      repairs, gated the same way as step 2.
  *   4. `node scripts/patch-wwebjs-ready-sync.js --best-effort` when present: the readiness
  *      marker, gated the same way.
- *   5. `node scripts/patch-wwebjs-201990.js --best-effort` when present: reads the socket state and
- *      the synced signal from WhatsApp Web's backend event bus on the logged-out `/login/` route, so
- *      a session that has to link reaches its QR code and pairing code, gated the same way.
- *   6. `node scripts/patch-wwebjs-participant-arity.js --best-effort` when present: makes the group
+ *   5. `node scripts/patch-wwebjs-participant-arity.js --best-effort` when present: makes the group
  *      participant writes report which requested ids resolved to members, gated the same way.
- *   7. `node scripts/patch-wwebjs-call-log-event.js --best-effort` when present, so a CALL is
+ *   6. `node scripts/patch-wwebjs-call-log-event.js --best-effort` when present, so a CALL is
  *      announced as a message at all (whatsapp-web.js drops it: a call log has no isNewMsg).
- *   8. `node scripts/patch-wwebjs-call-state.js --best-effort` when present, forwarding the call
+ *   7. `node scripts/patch-wwebjs-call-state.js --best-effort` when present, forwarding the call
  *      model's scalar fields so a call's outcome reaches the client, not just its arrival.
- *   9. `node scripts/patch-wwebjs-contact-alt-wid.js --best-effort` when present, so one contact
+ *   8. `node scripts/patch-wwebjs-contact-alt-wid.js --best-effort` when present, so one contact
  *      whose wid the page refuses to map cannot fail the whole address-book read.
- *  10. `node scripts/patch-wwebjs-message-secret.js --best-effort` when present, giving every chat
+ *   9. `node scripts/patch-wwebjs-message-secret.js --best-effort` when present, giving every chat
  *      send a messageSecret so community announcement members can react and reply to it.
- *  11. `node scripts/patch-wwebjs-media-id.js --best-effort` when present, stripping the media
+ *  10. `node scripts/patch-wwebjs-media-id.js --best-effort` when present, stripping the media
  *      model's private id from the outgoing message so media sends work again, gated the same way.
- *  12. `node scripts/patch-wwebjs-group-invite.js --best-effort` when present, loading the lazy
+ *  11. `node scripts/patch-wwebjs-group-invite.js --best-effort` when present, loading the lazy
  *      invite-link bundle so the group invite-code read, revoke and join reach their jobs.
- *  13. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
+ *  12. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
  *      report what the page threw instead of `t: t`. It runs after the other Client.js patchers
- *      (steps 4, 5, 7, 8 and 12), so theirs still meet the tree they were written for.
- *  14. `node scripts/patch-wwebjs-forward-bundle.js --best-effort` when present, loading the lazy
+ *      (steps 4, 6, 7 and 11), so theirs still meet the tree they were written for.
+ *  13. `node scripts/patch-wwebjs-forward-bundle.js --best-effort` when present, loading the lazy
  *      forward bundle so a forward reaches its page function, gated the same way.
- *  15. `node scripts/patch-wwebjs-pushname-bundle.js --best-effort` when present, loading the lazy
+ *  14. `node scripts/patch-wwebjs-pushname-bundle.js --best-effort` when present, loading the lazy
  *      profile bundle so a display-name change reaches its page action, gated the same way.
- *  16. `node scripts/patch-wwebjs-text-status.js --best-effort` when present, moving the About-text
+ *  15. `node scripts/patch-wwebjs-text-status.js --best-effort` when present, moving the About-text
  *      read and write to WhatsApp Web's text status bridge, gated the same way.
- *  17. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
+ *  16. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
  *      private-invite bundle and calling its send with one options object, so a participant who
  *      cannot be added directly is invited instead. It runs after every other Client.js patcher.
- *  18. `node scripts/patch-baileys-appstate.js --best-effort` when present, the app-state resync
+ *  17. `node scripts/patch-baileys-appstate.js --best-effort` when present, the app-state resync
  *      bound, gated the same way.
- *  19. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 18-24 are the Baileys patches. Every patcher runs whenever
+ *  18. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
+ *      newsletter-create parse fix. Steps 17-23 are the Baileys patches. Every patcher runs whenever
  *      its script is present, whatever ENGINE_TYPE is set to.
- *  20. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
+ *  19. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
  *      notification ACKs and refreshing pairing credentials. A partial patch remains fatal.
- *  21. `node scripts/patch-baileys-media-stream.js --best-effort` when present, so an abandoned
+ *  20. `node scripts/patch-baileys-media-stream.js --best-effort` when present, so an abandoned
  *      inbound media download cannot crash the process.
- *  22. `node scripts/patch-baileys-media-signal.js --best-effort` when present, forwarding
+ *  21. `node scripts/patch-baileys-media-signal.js --best-effort` when present, forwarding
  *      `options.signal` into `getHttpStream`'s `fetch()` call so aborted downloads cancel promptly.
- *  23. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *  22. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza, so its status is delivered and the server stops
  *      ending the stream over it.
- *  24. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *  23. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  25. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  24. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
+ *  25. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
+ *      yet still gets a QR or pairing code on WhatsApp Web's /login/ page, gated the same way.
+ *  26. `node scripts/patch-wwebjs-201990.js --best-effort` when present: the fork's earlier port of
+ *      the same /login/ fix. It runs after step 25 and stands itself down when the event-bus
+ *      listener is already in Client.js, so it acts only on a tree step 25 did not patch.
  *      This list is the order `planSteps` plans, which `scripts/postinstall.spec.js` pins
  *      against the patchers on disk.
  *
@@ -133,15 +135,6 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js ready-sync repair (scripts/patch-wwebjs-ready-sync.js --best-effort)',
       command: process.execPath,
       args: [readySyncPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const loginRoutePatcher = path.join(root, 'scripts', 'patch-wwebjs-201990.js');
-  if (fs.existsSync(loginRoutePatcher)) {
-    steps.push({
-      name: 'whatsapp-web.js login-route socket port (scripts/patch-wwebjs-201990.js --best-effort)',
-      command: process.execPath,
-      args: [loginRoutePatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
@@ -323,6 +316,24 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js Puppeteer compatibility (scripts/patch-wwebjs-puppeteer.js)',
       command: process.execPath,
       args: [puppeteerPatcher],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const loginRoutePatcher = path.join(root, 'scripts', 'patch-wwebjs-login-route.js');
+  if (fs.existsSync(loginRoutePatcher)) {
+    steps.push({
+      name: 'whatsapp-web.js /login/ route handling (scripts/patch-wwebjs-login-route.js --best-effort)',
+      command: process.execPath,
+      args: [loginRoutePatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const socketPortPatcher = path.join(root, 'scripts', 'patch-wwebjs-201990.js');
+  if (fs.existsSync(socketPortPatcher)) {
+    steps.push({
+      name: 'whatsapp-web.js login-route socket port (scripts/patch-wwebjs-201990.js --best-effort)',
+      command: process.execPath,
+      args: [socketPortPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

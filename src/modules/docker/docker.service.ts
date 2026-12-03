@@ -444,12 +444,14 @@ export class DockerService implements OnModuleInit {
         name: 'openwa-redis',
         alias: 'redis', // DNS alias for resolution
         // noeviction mirrors docker-compose.yml: BullMQ requires it, or Redis may evict queue keys
-        // once maxmemory is reached and silently drop queued jobs. Enforces --requirepass when
-        // REDIS_PASSWORD is configured; stays passwordless on the internal network when unset.
+        // once maxmemory is reached and silently drop queued jobs. maxmemory is half of memoryBytes,
+        // so a full Redis refuses writes instead of being OOM-killed (see the compose comment).
+        // Enforces --requirepass when REDIS_PASSWORD is configured; stays passwordless on the
+        // internal network when unset.
         cmd: [
           'sh',
           '-c',
-          'if [ -n "$REDIS_PASSWORD" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "$REDIS_PASSWORD"; else exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory-policy noeviction; fi',
+          'if [ -n "$REDIS_PASSWORD" ]; then exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction --requirepass "$REDIS_PASSWORD"; else exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction; fi',
         ],
         ...(redisPassword ? { env: [`REDIS_PASSWORD=${redisPassword}`] } : {}),
         volumes: [{ name: 'openwa_redis-data', path: '/data' }],
@@ -724,19 +726,45 @@ export class DockerService implements OnModuleInit {
 
   /**
    * A retained container is only ever restarted, never recreated (see stopManagedService), so it
-   * keeps the image it was created from after the pin moves. Warn with the way out; start and stop
-   * behaviour stay as they are.
+   * keeps the image and the command it was created with after this release changes them. Warn with
+   * the way out; start and stop behaviour stay as they are.
+   *
+   * A container Docker Compose created (its project label says so) belongs to the compose file, as
+   * getRunningBuiltinServices tells the two creators apart: recreated by OpenWA it would leave
+   * Compose, under the container_name the next `docker compose up` needs, so its way out is
+   * Compose's, and its command, which the compose file sets, is not compared.
    */
   private warnOnImageDrift(profile: string, name: string, info: Docker.ContainerInspectInfo): void {
-    const pinned = this.getContainerSpec(profile)?.image;
+    const spec = this.getContainerSpec(profile);
     const running = info.Config?.Image;
-    if (!pinned || !running || running === pinned) return;
-    this.logger.warn(
-      `Container ${name} runs image ${running}, but this release pins ${pinned}. Remove it with ` +
-        `\`docker rm -f ${name}\` (its named data volume is kept) and restart OpenWA or re-enable the ` +
-        `service so it is recreated from the pin.` +
-        (profile === 'postgres' ? ' A PostgreSQL major version change needs a data migration first.' : ''),
-    );
+    if (!spec || !running) return;
+    const labels = info.Config?.Labels ?? {};
+    const composeService = labels['com.docker.compose.project']
+      ? (labels['com.docker.compose.service'] ?? profile)
+      : null;
+    const recreate =
+      `Remove it with \`docker rm -f ${name}\` (its named data volume is kept) and restart OpenWA or ` +
+      're-enable the service so it is recreated';
+    if (running !== spec.image) {
+      const wayOut = composeService
+        ? `Docker Compose created it: set that image for its ${composeService} service in docker-compose.yml, then ` +
+          `run \`docker compose up -d --force-recreate ${composeService}\` (its named data volume is kept).`
+        : `${recreate} from the pin.`;
+      this.logger.warn(
+        `Container ${name} runs image ${running}, but this release pins ${spec.image}. ${wayOut}` +
+          (profile === 'postgres' ? ' A PostgreSQL major version change needs a data migration first.' : ''),
+      );
+      return;
+    }
+    if (composeService) return;
+    // Compared, never printed: a command can carry settings an operator would not want in the log.
+    const command = info.Config?.Cmd;
+    if (spec.cmd && command && JSON.stringify(command) !== JSON.stringify(spec.cmd)) {
+      this.logger.warn(
+        `Container ${name} was created with another command than this release gives it, so it runs without ` +
+          `the settings this release added. ${recreate}.`,
+      );
+    }
   }
 
   /**

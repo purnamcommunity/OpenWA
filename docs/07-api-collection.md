@@ -112,7 +112,7 @@ proxy **must be a real, reachable host**; an unreachable value silently blocks t
 (no QR is ever delivered): on whatsapp-web.js `POST /api/sessions/:sessionId/start` returns `504`
 after ~30s; on Baileys the start succeeds and the session keeps retrying.
 
-Setting `proxyUrl` requires an unscoped ADMIN key; any other key gets `403`.
+Setting `proxyUrl` requires an unscoped ADMIN key not blocked from `sessions:proxy`; any other key gets `403`.
 
 ```bash
 curl -X POST "$BASE/api/sessions" \
@@ -450,6 +450,17 @@ curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/send-image" \
   -d '{ "chatId": "628123456789@c.us", "url": "https://example.com/image.jpg", "caption": "Check out this image!" }'
 ```
 
+#### POST /api/sessions/:sessionId/messages/send-album
+
+Send 2 to 30 photos as one album, each by URL or base64, with its own caption, to a contact or a group. Baileys only. If it answers `409` `ALBUM_PARTIALLY_SENT`, check the chat instead of sending the whole album again.
+
+```bash
+curl -X POST "$BASE/api/sessions/$SESSION_ID/messages/send-album" \
+  -H "X-API-Key: $API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{ "chatId": "628123456789@c.us", "items": [ { "url": "https://example.com/front.jpg", "caption": "Front" }, { "url": "https://example.com/back.jpg" } ] }'
+```
+
 #### POST /api/sessions/:sessionId/messages/send-video
 
 Send a video by URL or base64 with an optional caption.
@@ -734,7 +745,7 @@ curl -X GET "$BASE/api/sessions/$SESSION_ID/groups/120363021234567890@g.us/invit
 
 #### POST /api/sessions/:sessionId/groups
 
-Create a new group with an initial set of participants (OPERATOR). Baileys only: whatsapp-web.js answers `501`.
+Create a new group with an initial set of participants (OPERATOR). On whatsapp-web.js a participant whose privacy settings refuse the add is left out and not invited, as on Baileys.
 
 ```bash
 curl -X POST "$BASE/api/sessions/$SESSION_ID/groups" \

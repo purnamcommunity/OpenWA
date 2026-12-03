@@ -34,6 +34,8 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import request from 'supertest';
 import { InfraConfigController } from './infra-config.controller';
+import { Reflector } from '@nestjs/core';
+import { UNRESTRICTED_KEY } from '../auth/decorators/auth.decorators';
 import { applyGlobalValidation } from '../../config/app-validation';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { EngineFactory } from '../../engine/engine.factory';
@@ -3674,5 +3676,69 @@ describe('InfraConfigController.saveConfig PUPPETEER_ARGS allowlist and data-dir
       fs.rmSync(work, { recursive: true, force: true });
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  describe('paths already in effect outside ./data', () => {
+    // What the page sends: every path as GET /api/infra/config reported it, beside the setting actually changed.
+    const page = (localPath: string, sessionDataPath: string) =>
+      ({
+        database: { type: 'sqlite' },
+        queue: { enabled: false },
+        storage: { type: 'local', localPath },
+        engine: { headless: false, sessionDataPath },
+      }) as never;
+    const writtenEnv = () =>
+      jest
+        .requireActual<typeof import('dotenv')>('dotenv')
+        .parse(jest.mocked(fs.writeFileSync).mock.calls.at(-1)![1] as string);
+
+    afterEach(() => {
+      delete process.env.SESSION_DATA_PATH;
+      recordPinnedEnvKeys({});
+    });
+
+    it('saves the rest of the page beside a stored storage path it sends back unchanged', () => {
+      (fs.existsSync as jest.Mock).mockReturnValue(true);
+      (fs.readFileSync as jest.Mock).mockReturnValue(
+        'DATABASE_TYPE=sqlite\nSTORAGE_TYPE=local\nSTORAGE_LOCAL_PATH=./uploads\nPUPPETEER_HEADLESS=true\n',
+      );
+
+      expect(newController().saveConfig(page('./uploads', './data/sessions')).saved).toBe(true);
+
+      expect(writtenEnv()).toMatchObject({ STORAGE_LOCAL_PATH: './uploads', PUPPETEER_HEADLESS: 'false' });
+    });
+
+    it('saves beside a session data path the environment pins, and leaves it out of the file', () => {
+      process.env.SESSION_DATA_PATH = '/var/lib/openwa/sessions';
+      recordPinnedEnvKeys({ SESSION_DATA_PATH: '/var/lib/openwa/sessions' });
+
+      expect(newController().saveConfig(page('./data/media', '/var/lib/openwa/sessions')).saved).toBe(true);
+
+      expect(writtenEnv()).not.toHaveProperty('SESSION_DATA_PATH');
+      expect(writtenEnv().PUPPETEER_HEADLESS).toBe('false');
+    });
+
+    it('still refuses a stored storage path moved to another place outside ./data', () => {
+      (fs.existsSync as jest.Mock).mockReturnValue(true);
+      (fs.readFileSync as jest.Mock).mockReturnValue('STORAGE_TYPE=local\nSTORAGE_LOCAL_PATH=./uploads\n');
+
+      expect(() => newController().saveConfig(page('./uploads-2', './data/sessions'))).toThrow(BadRequestException);
+      expect(fs.writeFileSync).not.toHaveBeenCalled();
+    });
+
+    it('saves a default install', () => {
+      expect(newController().saveConfig(page('./data/media', './data/sessions')).saved).toBe(true);
+
+      expect(writtenEnv()).toMatchObject({ STORAGE_LOCAL_PATH: './data/media', SESSION_DATA_PATH: './data/sessions' });
+    });
+  });
+});
+
+describe('InfraConfigController access', () => {
+  it.each(['saveConfig', 'requestRestart'] as const)('%s requires an unrestricted key', method => {
+    // Metadata lookup key, never invoked.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const handler = InfraConfigController.prototype[method];
+    expect(new Reflector().get<boolean>(UNRESTRICTED_KEY, handler)).toBe(true);
   });
 });

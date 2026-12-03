@@ -137,7 +137,7 @@ services:
       # if the volume moves.
       - PLUGINS_DIR=${PLUGINS_DIR:-/app/data/plugins}
       - PLUGIN_STATE_DIR=${PLUGIN_STATE_DIR:-}
-      # Plugin install-from-URL redirect policy (ssrf-guard): off unless the exact string 'true'.
+      # https-to-http redirect policy (ssrf-guard) for plugin installs, media URLs and link previews: off unless the exact string 'true'.
       - PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS=${PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS:-false}
       - WEBHOOK_TIMEOUT=${WEBHOOK_TIMEOUT:-10000}
       - WEBHOOK_RETRY_DELAY=${WEBHOOK_RETRY_DELAY:-5000}
@@ -259,6 +259,7 @@ services:
       - INFLIGHT_BODY_BUDGET_BYTES=${INFLIGHT_BODY_BUDGET_BYTES:-}
       # Webhook delivery tuning and retention.
       - WEBHOOK_SHUTDOWN_DRAIN_MS=${WEBHOOK_SHUTDOWN_DRAIN_MS:-}
+      - RECOVERY_JOURNAL_PATH=${RECOVERY_JOURNAL_PATH:-}
       - WEBHOOK_MEDIA_INLINE_MAX_BYTES=${WEBHOOK_MEDIA_INLINE_MAX_BYTES:-}
       - WEBHOOK_MAX_PAYLOAD_BYTES=${WEBHOOK_MAX_PAYLOAD_BYTES:-}
       - WEBHOOK_MAX_PER_SESSION=${WEBHOOK_MAX_PER_SESSION:-}

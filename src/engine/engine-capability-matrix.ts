@@ -129,7 +129,7 @@ export const CURATED_CAPABILITY_EXCEPTIONS: Record<string, MethodCapability> = {
     wwjs: { status: 'supported' },
     baileys: { status: 'supported' },
     evidence:
-      "baileys groupCreate(subject, participants) → GroupMetadata (Socket/groups.d.ts). wwjs Client.createGroup(title, participants) → Promise<CreateGroupResult | string> (index.d.ts:906) — depends on the adapter loading the New Group bundle first: WAWebGroupCreateJob ships in a chunk WhatsApp Web fetches only when a human opens the New Group flow, so on a headless session the name is absent from require('__debug').modulesMap entirely and window.require answers undefined, which wwjs then reads .createGroup off inside a catch that discards the error (Client.js:2366-2388). WAWebNewGroupFlowLoadable.requireBundle() pulls in ~1,150 modules including WAWebGroupCreateJob, WASmaxOutGroupsCreateRequest and WAWebCreateGroupAction, after which the stock path works: measured live on wwjs 1.34.7 — group created, server-assigned JID returned, participants resolved through WAWebApiContact.getPhoneNumber. An unloaded page module and a deleted one are indistinguishable by name lookup, which is what made this read as a library limitation",
+      'baileys groupCreate(subject, participants) → GroupMetadata (Socket/groups.d.ts). wwjs Client.createGroup(title, participants, {autoSendInviteV4: false}) → CreateGroupResult | string (index.d.ts); on WhatsApp Web 2.3000.1056699981 its job WAWebGroupCreateJob is defined only once WAWebNewGroupFlowLoadable has loaded, which the adapter loads in the page first, and the invitation branch the option skips reaches Chat.find, whose findImpl that build lacks (the TypeError #1261 measured). Measured live for #2186: the group was created with its participant added',
   },
   deleteContact: {
     wwjs: { status: 'supported' },
@@ -511,6 +511,12 @@ export const CURATED_CAPABILITY_EXCEPTIONS: Record<string, MethodCapability> = {
     baileys: { status: 'not-available', rootCause: 'library-limitation' },
     evidence:
       "wwjs Message.vote(selectedOptions: string[]) (index.d.ts) matches poll options BY NAME against msg.pollOptions and throws a bare STRING on a non-poll target (Message.js); baileys has no vote-send helper at all — only decryptPollVote for RECEIVING (Utils/process-message.d.ts), so sending needs a hand-built proto.Message.PollUpdateMessage with HMAC-SHA256 vote encryption keyed by the poll creation's messageSecret",
+  },
+  sendAlbumMessage: {
+    wwjs: { status: 'not-available', rootCause: 'library-limitation' },
+    baileys: { status: 'supported' },
+    evidence:
+      'wwjs 1.34.8 builds no album header or media association (0 hits for albumMessage in src/ and index.d.ts); baileys sendMessage({ album: { expectedImageCount, expectedVideoCount } }) sends the header, and a photo sent with albumParentKey (Types/Message.d.ts) gets a MEDIA_ALBUM messageAssociation to it (Utils/messages.js)',
   },
   clickButton: {
     wwjs: { status: 'not-available', rootCause: 'library-limitation' },

@@ -18,6 +18,9 @@ import {
   SEND_LOCATION_BODY_EXAMPLES,
   SEND_CONTACT_BODY_EXAMPLES,
   SEND_POLL_BODY_EXAMPLES,
+  SendAlbumMessageDto,
+  AlbumResponseDto,
+  SEND_ALBUM_BODY_EXAMPLES,
 } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import {
@@ -51,7 +54,14 @@ import {
   ClickButtonDto,
   UnpinMessageDto,
 } from './dto/message-actions.dto';
-import { ChatQuotedAllowed, ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
+import {
+  Capability,
+  ChatQuotedAllowed,
+  ChatScoped,
+  CurrentApiKey,
+  RequireRole,
+} from '../auth/decorators/auth.decorators';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from '../auth/entities/api-key.entity';
 import { ChatScopeService } from '../auth/chat-scope.service';
 import { parseMessageWindow } from './message-window';
@@ -61,6 +71,8 @@ import {
   ENGINE_NOT_READY_409,
   ENGINE_NOT_SUPPORTED_501,
   MEDIA_TOO_LARGE_413,
+  ALBUM_TOO_LARGE_413,
+  ALBUM_PARTIALLY_SENT_409,
   BULK_MEDIA_TOO_LARGE_413,
   MEDIA_URL_PROXY_503,
   MESSAGE_NOT_FOUND_404,
@@ -103,6 +115,7 @@ export class MessageController {
     description: 'Exact WhatsApp message reference; remains scoped to the session and chat.',
   })
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get()
   @ApiOperation({ summary: 'Get message history for a session' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -213,6 +226,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-text')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -240,6 +254,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-template')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -265,6 +280,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-image')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -295,6 +311,37 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
+  @Post('send-album')
+  @IdempotentSend()
+  @RequireRole(ApiKeyRole.OPERATOR)
+  @ApiOperation({
+    summary: 'Send photos as one album',
+    description:
+      'Baileys only, to a contact or a group. Every photo is paced and passes the message:sending hook as a single image send would, and is ' +
+      'fetched and checked, before anything goes out. Each photo is its own message, with `album.id` and `album.index`.',
+  })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiBody({ type: SendAlbumMessageDto, examples: SEND_ALBUM_BODY_EXAMPLES })
+  @ApiResponse({ status: 201, description: 'Album sent', type: AlbumResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Session not active or invalid request: fewer than 2 or more than 30 photos, a channel, status or broadcast list, ' +
+      'a photo that is not a readable ' +
+      'image, a plugin veto, or a url that answers non-2xx, times out or cannot be reached. Nothing was sent.',
+  })
+  @ApiResponse({ status: 409, description: `${ENGINE_NOT_READY_409} ${ALBUM_PARTIALLY_SENT_409}` })
+  @ApiResponse({ status: 413, description: ALBUM_TOO_LARGE_413 })
+  @ApiResponse({ status: 429, description: 'Send pacing refused one of the photos; nothing was sent.' })
+  @ApiResponse({ status: 501, description: 'The whatsapp-web.js engine cannot send an album.' })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
+  async sendAlbum(@Param('sessionId') sessionId: string, @Body() dto: SendAlbumMessageDto): Promise<AlbumResponseDto> {
+    return this.messageService.sendAlbum(sessionId, dto);
+  }
+
+  @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-video')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -323,6 +370,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-audio')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -351,6 +399,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-document')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -381,6 +430,7 @@ export class MessageController {
   // ========== Phase 3: Extended Messaging ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-location')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -402,6 +452,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-contact')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -423,6 +474,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-sticker')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -454,6 +506,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-poll')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -481,6 +534,7 @@ export class MessageController {
 
   @ChatQuotedAllowed()
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('reply')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -501,6 +555,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('click-button')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -534,6 +589,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND, ApiKeyCapability.MESSAGES_READ)
   @Post('forward')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -557,6 +613,7 @@ export class MessageController {
   // ========== Phase 3: Reactions ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('react')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -589,6 +646,7 @@ export class MessageController {
 
   // Declared before ':chatId/history': Express takes the first matching route, so a batch whose
   // caller-supplied id is 'history' would otherwise be read as the chat history of chat 'batch'.
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get('batch/:batchId')
   @ApiOperation({ summary: 'Get batch processing status' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -621,6 +679,7 @@ export class MessageController {
     };
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('batch/:batchId/cancel')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)
@@ -656,6 +715,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/history')
   @ApiOperation({
     summary: 'Fetch chat history live from WhatsApp',
@@ -722,6 +782,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/reactions')
   @ApiOperation({ summary: 'Get reactions for a specific message' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -845,6 +906,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/receipts')
   @ApiOperation({ summary: 'Get delivery and read receipts for a specific message' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -863,7 +925,7 @@ export class MessageController {
     status: 403,
     description:
       'The message was received, not sent by this account (only its own messages carry receipts), or the ' +
-      "API key's role, session or chat scope, or IP allow-list does not allow this operation.",
+      "API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
@@ -890,6 +952,7 @@ export class MessageController {
   // Three path segments, so it never collides with `:chatId/history` (two) regardless of
   // declaration order — Nest/Express match on segment count first.
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/media')
   @ApiOperation({ summary: 'Download a message’s stored media' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -934,6 +997,7 @@ export class MessageController {
   // ========== Delete Message ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_DELETE)
   @Post('delete')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -967,6 +1031,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('vote-poll')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -996,6 +1061,7 @@ export class MessageController {
   // ========== Pin / Unpin ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('pin')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -1037,6 +1103,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('unpin')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -1078,6 +1145,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_MODERATE)
   @Post('star')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -1106,6 +1174,7 @@ export class MessageController {
   // ========== Edit Message ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_EDIT)
   @Post('edit')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -1147,6 +1216,7 @@ export class MessageController {
   // ========== Bulk Messaging ==========
 
   @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post('send-bulk')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.ACCEPTED)

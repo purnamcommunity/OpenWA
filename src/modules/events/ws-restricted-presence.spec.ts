@@ -121,6 +121,83 @@ describe('WsRestrictedPresenceTracker', () => {
     redisInstances.length = 0;
   });
 
+  // A Redis over maxmemory answers reads and refuses writes, so a node cannot renew or register its lease.
+  describe('while Redis refuses writes', () => {
+    const OOM = (): Promise<never> =>
+      Promise.reject(new Error("OOM command not allowed when used memory > 'maxmemory'."));
+    const refuseWrites = ({ mocks }: FakeRedisStore): (() => void) => {
+      const set = mocks.set.getMockImplementation()!;
+      const sadd = mocks.sadd.getMockImplementation()!;
+      mocks.set.mockImplementation(OOM);
+      mocks.sadd.mockImplementation(OOM);
+      return () => {
+        mocks.set.mockImplementation(set);
+        mocks.sadd.mockImplementation(sadd);
+      };
+    };
+
+    it('neither prunes a live node whose lease ran out nor reports that no node holds a restricted socket', async () => {
+      const redis = createFakeRedis();
+      const nodeA = 'node-a:1111';
+      redis.sets.set(WS_RESTRICTED_NODES_KEY, new Set([nodeA]));
+      refuseWrites(redis);
+      const tracker = new WsRestrictedPresenceTracker(redis.client, { cacheTtlMs: 0 });
+
+      await expect(tracker.hasRestrictedNodes()).resolves.toBe(true);
+      expect(redis.sets.get(WS_RESTRICTED_NODES_KEY)).toEqual(new Set([nodeA]));
+    });
+
+    it('does not trust an empty set, and keeps failing open while nodes register again', async () => {
+      const redis = createFakeRedis();
+      const restore = refuseWrites(redis);
+      const tracker = new WsRestrictedPresenceTracker(redis.client, { cacheTtlMs: 0, heartbeatMs: 10_000 });
+      const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+      try {
+        await expect(tracker.hasRestrictedNodes()).resolves.toBe(true);
+
+        restore();
+        now.mockReturnValue(1_000_000 + 19_999);
+        await expect(tracker.hasRestrictedNodes()).resolves.toBe(true);
+        now.mockReturnValue(1_000_000 + 20_000);
+        await expect(tracker.hasRestrictedNodes()).resolves.toBe(false);
+      } finally {
+        now.mockRestore();
+      }
+    });
+  });
+
+  // A refusal this node never saw: it emitted nothing while Redis refused writes, so it never probed then.
+  it('trusts no negative answer for a heartbeat after pruning a node whose lease ran out, which may register again', async () => {
+    const redis = createFakeRedis();
+    const nodeB = new WsRestrictedPresenceTracker(redis.client, {
+      nodeId: 'node-b',
+      cacheTtlMs: 0,
+      heartbeatMs: 10_000,
+    });
+    await nodeB.syncLocal(true);
+    const [member] = [...(redis.sets.get(WS_RESTRICTED_NODES_KEY) ?? [])];
+    // B could not renew while Redis refused writes, and its lease ran out; Redis takes writes again.
+    redis.strings.delete(`${WS_RESTRICTED_NODE_KEY_PREFIX}${member}`);
+    const nodeA = new WsRestrictedPresenceTracker(redis.client, {
+      nodeId: 'node-a',
+      cacheTtlMs: 0,
+      heartbeatMs: 10_000,
+    });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      // Before B's next heartbeat renews it.
+      await expect(nodeA.hasRestrictedNodes()).resolves.toBe(true);
+      expect(redis.sets.get(WS_RESTRICTED_NODES_KEY)?.has(member)).toBe(false);
+      // A node that really left stays gone: past one heartbeat, the answer is trusted.
+      now.mockReturnValue(1_000_000 + 10_000);
+      await expect(nodeA.hasRestrictedNodes()).resolves.toBe(false);
+    } finally {
+      now.mockRestore();
+      await nodeB.destroy();
+      await nodeA.destroy();
+    }
+  });
+
   it('prunes stale members atomically via Lua so a concurrent Node B renewal between MGET and prune is never removed', async () => {
     const { client, mocks, strings, sets } = createFakeRedis();
     const nodeB = 'node-b:2222';
@@ -366,13 +443,20 @@ describe('WsRestrictedPresenceTracker', () => {
   it('accepts safe decimal-digit string replies from atomic prune eval', async () => {
     const { client, mocks, sets } = createFakeRedis();
     sets.set(WS_RESTRICTED_NODES_KEY, new Set(['node-stale:1111']));
-    const tracker = new WsRestrictedPresenceTracker(client, { nodeId: 'node-a', cacheTtlMs: 0 });
-
-    mocks.eval.mockResolvedValueOnce('0');
-    expect(await tracker.hasRestrictedNodes()).toBe(false);
-
-    mocks.eval.mockResolvedValueOnce('2');
-    expect(await tracker.hasRestrictedNodes()).toBe(true);
+    const tracker = new WsRestrictedPresenceTracker(client, { nodeId: 'node-a', cacheTtlMs: 0, heartbeatMs: 10_000 });
+    const now = jest.spyOn(Date, 'now').mockReturnValue(1_000_000);
+    try {
+      // '2': the members it names are alive and none was pruned, so the next check asks Redis again.
+      mocks.eval.mockResolvedValueOnce('2');
+      expect(await tracker.hasRestrictedNodes()).toBe(true);
+      // '0': the member was pruned, which leaves a negative answer untrusted for a heartbeat, Redis not asked meanwhile.
+      mocks.eval.mockResolvedValueOnce('0');
+      expect(await tracker.hasRestrictedNodes()).toBe(true);
+      expect(await tracker.hasRestrictedNodes()).toBe(true);
+      expect(mocks.smembers).toHaveBeenCalledTimes(2);
+    } finally {
+      now.mockRestore();
+    }
   });
 
   it('runs periodic heartbeat renewals and cleanups via bindLocalCheck and ignores post-destroy triggers', async () => {

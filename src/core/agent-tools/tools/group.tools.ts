@@ -36,7 +36,8 @@ export function groupTools(group: GroupService, session: Pick<SessionService, 'f
         if (!chatScope?.isRestricted(apiKey)) {
           return group.getGroups(input.sessionId, { limit: input.limit, offset: input.offset });
         }
-        const visible = await chatScope.filter(apiKey, await group.listGroups(input.sessionId), item => item.id);
+        const groups = await group.listGroups(input.sessionId, input.offset);
+        const visible = await chatScope.filter(apiKey, groups, item => item.id);
         return paginate(visible, input.limit, input.offset);
       },
     }),
@@ -74,7 +75,7 @@ export function groupTools(group: GroupService, session: Pick<SessionService, 'f
       name: 'GroupCreate',
       description:
         'Create a new WhatsApp group with a name and initial participants. ' +
-        'Requires the Baileys engine; whatsapp-web.js answers 501 and a retry cannot succeed. Requires OPERATOR role.',
+        'A participant whose privacy settings refuse the add is left out and not invited. Requires OPERATOR role.',
       tier: 'write',
       requiredRole: ApiKeyRole.OPERATOR,
       sessionScoped: true,

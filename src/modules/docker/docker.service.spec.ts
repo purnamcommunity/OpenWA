@@ -804,6 +804,38 @@ describe('DockerService image drift warning', () => {
     return { service, warn };
   };
 
+  // The bundled Redis got its memory ceiling in its command, so a retained container goes without it.
+  it('warns when a retained container runs another command than this release gives it', async () => {
+    const OLD_CMD = [
+      'sh',
+      '-c',
+      'exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory-policy noeviction',
+    ];
+    const retainedRedis = (cmd: string[]) => ({
+      inspect: jest.fn().mockResolvedValue({
+        Name: '/openwa-redis',
+        State: { Running: true },
+        Config: { Image: 'redis:7-alpine', Cmd: cmd },
+      }),
+      start: jest.fn().mockResolvedValue(undefined),
+    });
+    const { service, warn } = setup(retainedRedis(OLD_CMD));
+
+    await expect(service.startService('cache')).resolves.toBe(true);
+
+    expect(warn).toHaveBeenCalledTimes(1);
+    const message = String((warn.mock.calls[0] as unknown[])[0]);
+    expect(message).toContain('openwa-redis');
+    expect(message).toContain('docker rm -f openwa-redis');
+    expect(message).not.toContain('redis-server');
+
+    const spec = (service as unknown as { getContainerSpec(p: string): { cmd: string[] } }).getContainerSpec('redis');
+    warn.mockClear();
+    jest.spyOn(service, 'getContainerByService').mockResolvedValue(retainedRedis(spec.cmd) as never);
+    await expect(service.startService('cache')).resolves.toBe(true);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it('warns when a stopped retained container runs an older image, and still starts it', async () => {
     const container = retained(false, OLD_IMAGE);
     const { service, warn } = setup(container);
@@ -857,6 +889,56 @@ describe('DockerService image drift warning', () => {
     const bare = setup(retained(false));
     await expect(bare.service.startService('storage')).resolves.toBe(true);
     expect(bare.warn).not.toHaveBeenCalled();
+  });
+
+  // A container Docker Compose created belongs to the compose file: `docker rm -f` plus an OpenWA restart would recreate
+  // it outside Compose, under the container_name the next `docker compose up` needs, and its command is the file's.
+  describe('for a container Docker Compose created', () => {
+    const composed = (name: string, config: Record<string, unknown>, service: string) => ({
+      inspect: jest.fn().mockResolvedValue({
+        Name: `/${name}`,
+        State: { Running: true },
+        Config: {
+          ...config,
+          Labels: {
+            'com.docker.compose.project': 'openwa',
+            'com.docker.compose.service': service,
+            'com.openwa.builtin': 'true',
+          },
+        },
+      }),
+      start: jest.fn().mockResolvedValue(undefined),
+    });
+
+    it('compares no command, which the compose file sets', async () => {
+      const probe = setup(null);
+      // The memory ceiling raised next to a raised mem_limit, as the compose file invites.
+      const raised = [
+        'sh',
+        '-c',
+        'exec docker-entrypoint.sh redis-server --appendonly yes --maxmemory 768mb --maxmemory-policy noeviction',
+      ];
+      const { service, warn } = setup(
+        composed('openwa-redis', { Image: pinOf(probe.service, 'redis'), Cmd: raised }, 'redis'),
+      );
+
+      await expect(service.startService('cache')).resolves.toBe(true);
+      expect(warn).not.toHaveBeenCalled();
+    });
+
+    it("gives Compose's way out for an image that differs from the pin", async () => {
+      const { service, warn } = setup(composed('openwa-minio', { Image: OLD_IMAGE }, 'minio'));
+
+      await expect(service.startService('storage')).resolves.toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const message = String((warn.mock.calls[0] as unknown[])[0]);
+      expect(message).toContain(OLD_IMAGE);
+      expect(message).toContain(pinOf(service, 'minio'));
+      expect(message).toContain('docker-compose.yml');
+      expect(message).toContain('docker compose up -d --force-recreate minio');
+      expect(message).not.toContain('docker rm -f');
+      expect(message).not.toContain('restart OpenWA');
+    });
   });
 
   it('warns on the createService name-fallback branch too', async () => {

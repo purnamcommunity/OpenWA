@@ -29,8 +29,18 @@ import {
   CHAT_SCOPED_KEY,
   CHAT_QUOTED_ALLOWED_KEY,
   HEADER_AUTH_ONLY_KEY,
+  CAPABILITIES_KEY,
+  CAPABILITY_AGNOSTIC_KEY,
+  SIGNED_OUT_PROBE_KEY,
+  UNRESTRICTED_KEY,
   ChatScopeKind,
 } from '../decorators/auth.decorators';
+import {
+  ApiKeyCapability,
+  hasBlockedCapabilities,
+  hasUnrecognizedDeniedEntry,
+  isCapabilityDenied,
+} from '../api-key-permissions';
 import { resolveClientIp } from '../../../common/utils/ip';
 import { presentedApiKey } from '../../../common/security/bearer-token';
 import { setRequestActor } from '../../../common/services/request-context';
@@ -64,7 +74,10 @@ export class ApiKeyGuard implements CanActivate {
       // Record rejected/denied authentication attempts so the audit log has a forensic trail for
       // credential probing. Fire-and-forget: audit logging is best-effort and must never turn a
       // 401/403 into a failure of the guard itself.
-      if (err instanceof UnauthorizedException || err instanceof ForbiddenException) {
+      if (
+        (err instanceof UnauthorizedException || err instanceof ForbiddenException) &&
+        !this.isSignedOutProbe(request, context)
+      ) {
         // Stamp at least the IP so the failed-auth audit row below is attributable even though the
         // key was never resolved. setRequestActor is a no-op outside a request scope.
         const clientIp = this.getClientIp(request);
@@ -154,6 +167,55 @@ export class ApiKeyGuard implements CanActivate {
 
     if (requiredRole && !this.authService.hasPermission(apiKey, requiredRole)) {
       throw new ForbiddenException(`Insufficient permissions. Required: ${requiredRole}`);
+    }
+
+    // Capability blocklist. Existing unrestricted keys remain default-allow, but a key carrying a
+    // blocklist is default-deny on an untagged authenticated route. Only self-check handlers marked
+    // @CapabilityAgnostic may deliberately opt out; this prevents a route added later from silently
+    // bypassing the blocklist.
+    const routeCapabilities = this.reflector.getAllAndOverride<ApiKeyCapability[]>(CAPABILITIES_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    const capabilityAgnostic = this.reflector.getAllAndOverride<boolean>(CAPABILITY_AGNOSTIC_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    // Such a list blocks everything; name the cause rather than a capability the key does not list.
+    if (!capabilityAgnostic && hasUnrecognizedDeniedEntry(apiKey)) {
+      throw new ForbiddenException(
+        "The API key's blocked capabilities hold a name this release does not know; an unrestricted admin must set them again",
+      );
+    }
+    if (hasBlockedCapabilities(apiKey) && !routeCapabilities?.length && !capabilityAgnostic) {
+      throw new ForbiddenException('Capability-restricted API keys are not permitted on this route');
+    }
+    if (routeCapabilities?.length) {
+      const blocked = routeCapabilities.find(capability => isCapabilityDenied(apiKey, capability));
+      if (blocked) {
+        throw new ForbiddenException(`API key is blocked from this capability (${blocked})`);
+      }
+    }
+    // A quote copies the stored message it names into the chat the send names, as a forward does, so it reads.
+    if (isCapabilityDenied(apiKey, ApiKeyCapability.MESSAGES_READ) && this.quotesUnboundMessage(request, context)) {
+      throw new ForbiddenException(`API key is blocked from this capability (${ApiKeyCapability.MESSAGES_READ})`);
+    }
+
+    // true refuses every restricted key; 'capabilities' (RequireUnblockedKey) only a key with blocked capabilities.
+    const requireUnrestricted = this.reflector.getAllAndOverride<boolean | 'capabilities'>(UNRESTRICTED_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (
+      requireUnrestricted === true &&
+      ((apiKey.allowedSessions?.length ?? 0) > 0 ||
+        (apiKey.allowedChats?.length ?? 0) > 0 ||
+        hasBlockedCapabilities(apiKey))
+    ) {
+      throw new ForbiddenException('Restricted API keys are not permitted on this route');
+    }
+    if (requireUnrestricted === 'capabilities' && hasBlockedCapabilities(apiKey)) {
+      throw new ForbiddenException('Capability-restricted API keys are not permitted on this route');
     }
 
     // Chat fence — DEFAULT DENY. A key carrying `allowedChats` may reach only a handler marked
@@ -256,19 +318,39 @@ export class ApiKeyGuard implements CanActivate {
 
     // `quotedMessageId` is a chat reference the guard does not otherwise read: the quote resolves
     // from the global message store, so a restricted key could quote a message from a chat outside
-    // its allowlist into an allowed one. Refuse it outright, unless the handler is marked
-    // @ChatQuotedAllowed because it binds the quote to the chat it sends into (the reply route).
+    // its allowlist into an allowed one. Refuse it outright.
+    if (this.quotesUnboundMessage(request, context)) {
+      throw new ForbiddenException('API key is restricted to selected chats');
+    }
+  }
+
+  /**
+   * Whether the body names a `quotedMessageId` the handler does not bind to the chat it sends into. The quote resolves
+   * from the session's whole message store; only a handler marked @ChatQuotedAllowed (the reply route) resolves it
+   * inside the named chat.
+   */
+  private quotesUnboundMessage(request: Request, context: ExecutionContext): boolean {
     const quotedAllowed = this.reflector.getAllAndOverride<boolean>(CHAT_QUOTED_ALLOWED_KEY, [
       context.getHandler(),
       context.getClass(),
     ]);
     const body: unknown = request.body;
-    if (!quotedAllowed && body !== null && typeof body === 'object') {
-      const quoted = (body as { quotedMessageId?: unknown }).quotedMessageId;
-      if (quoted !== undefined && quoted !== null && quoted !== '') {
-        throw new ForbiddenException('API key is restricted to selected chats');
-      }
-    }
+    if (quotedAllowed || body === null || typeof body !== 'object') return false;
+    const quoted = (body as { quotedMessageId?: unknown }).quotedMessageId;
+    return quoted !== undefined && quoted !== null && quoted !== '';
+  }
+
+  /**
+   * A request to a @SignedOutProbe route that presents no credential, read as authorize() reads one:
+   * no API key header and no non-empty session cookie. Its refusal is not audited, nor charged to the
+   * client's unresolved-rejection budget.
+   */
+  private isSignedOutProbe(request: Request, context: ExecutionContext): boolean {
+    return (
+      !this.extractApiKey(request) &&
+      !extractBrowserSessionCookie(request.headers?.cookie) &&
+      !!this.reflector.getAllAndOverride<boolean>(SIGNED_OUT_PROBE_KEY, [context.getHandler(), context.getClass()])
+    );
   }
 
   private extractApiKey(request: Request): string | undefined {

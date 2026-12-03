@@ -92,6 +92,18 @@ export function parseWaId(jid: string): ParsedWaId {
 const NUMERIC_ID = /^\d{5,}$/;
 
 /**
+ * Whether `digits` can be a phone number written with its country code. No country code starts with 0, so digits
+ * that do are a number written in national form, and WhatsApp Web builds an account id from 5 to 20 digits only.
+ * The whatsapp-web.js lookups and the LID lookup of either engine do not ask about digits outside that: WhatsApp Web
+ * throws on them before it asks anything, and WhatsApp left a LID query for a number with a leading 0 unanswered. A
+ * Baileys number check or send still asks, as WhatsApp can answer a number in national form under the linked
+ * account's country code.
+ */
+export function canBePhoneNumber(digits: string): boolean {
+  return /^[1-9]\d{4,19}$/.test(digits);
+}
+
+/**
  * Whether a string names an individual in a qualified dialect: `<phone>@c.us` (and its raw-protocol
  * twin `@s.whatsapp.net`), `<lid>@lid`, or the Meta-hosted dialect of either. A `:<device>` suffix is fine — {@link parseWaId} strips it.
  *
@@ -103,7 +115,9 @@ const NUMERIC_ID = /^\d{5,}$/;
  */
 export function isIndividualWid(value: string): boolean {
   const { kind, userPart } = parseWaId(value.trim());
-  return (kind === 'user' || kind === 'lid') && NUMERIC_ID.test(userPart);
+  // A phone id also has to be a number WhatsApp Web builds an id from; a privacy id is no phone number.
+  if (kind === 'user') return canBePhoneNumber(userPart);
+  return kind === 'lid' && NUMERIC_ID.test(userPart);
 }
 
 /**
@@ -113,7 +127,7 @@ export function isIndividualWid(value: string): boolean {
  */
 export function isAddressableParticipant(value: string): boolean {
   const trimmed = value.trim();
-  return isIndividualWid(trimmed) || NUMERIC_ID.test(trimmed);
+  return isIndividualWid(trimmed) || canBePhoneNumber(trimmed);
 }
 
 /**

@@ -28,6 +28,26 @@ import { type EngineSyncState } from '../sync-state';
 import { WwebjsSyncTracker } from './wwebjs-sync-progress';
 
 /**
+ * Runs in the page on every new document, before WhatsApp Web loads. whatsapp-web.js answers each unread-count
+ * change, so each inbound message, with a full chat read from the page (for a group: a metadata refresh and every
+ * participant, serialized back to Node) and emits `unread_count`, which nothing here listens to. It installs that
+ * bridge only when the page has no function of this name (`exposeFunctionIfAbsent`), so this no-op takes its place
+ * and the read never starts. Drop it when `unread_count` gets a consumer.
+ */
+export const disableUnreadCountBridge = (): void => {
+  (window as unknown as { onChatUnreadCountEvent: () => void }).onChatUnreadCountEvent = () => undefined;
+};
+
+/**
+ * Chrome for Testing keeps the IndexedDB of a new profile in SQLite, where stable Chrome uses LevelDB. On SQLite one
+ * write transaction blocks every other write of the same database, so one long write inside WhatsApp Web holds
+ * inbound messages back for every chat while the session reads connected (#2174). This stage starts a new profile on
+ * LevelDB and leaves an existing SQLite store as it is. Turning the feature off instead deletes an existing store,
+ * which logs the session out.
+ */
+export const NEW_PROFILE_IDB_BACKEND_ARG = '--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores';
+
+/**
  * Detect Puppeteer's "Execution context was destroyed" error. During `Client.inject()` this is most
  * often a persistent browser profile left stale by an OpenWA upgrade that changed the Chromium/Chrome
  * binary (e.g. the v0.8.12 amd64 Debian Chromium → Chrome for Testing switch, #663 / #708) — but it is
@@ -446,6 +466,11 @@ export class WwebjsLifecycle {
         validatedArgs = DEFAULT_PUPPETEER_ARGS;
       }
       const puppeteerArgs = withPinnedBrowserLocale(validatedArgs);
+      // Configured args that name the feature have chosen a backend. Appended after validation: the allowlist
+      // takes plain feature names only.
+      if (!puppeteerArgs.some(arg => arg.includes('IdbSqlite'))) {
+        puppeteerArgs.push(NEW_PROFILE_IDB_BACKEND_ARG);
+      }
 
       // Add proxy configuration if provided. A stored proxy that does not parse to a supported scheme
       // fails the session, as on Baileys (#859): launching without it would send the session's traffic
@@ -664,6 +689,7 @@ export class WwebjsLifecycle {
       ...(this.host.config.puppeteer?.userAgent ? { userAgent: this.host.config.puppeteer.userAgent } : {}),
       ...(authTimeoutMs !== undefined ? { authTimeoutMs } : {}),
       ...(proxyAuthentication ? { proxyAuthentication } : {}),
+      evalOnNewDoc: disableUnreadCountBridge,
       // Unpinned, whatsapp-web.js defaults to a local HTML cache at the cwd-relative
       // './.wwebjs_cache/' and writes it after the link, before `ready`. The image's /app is not
       // writable (root-owned, read-only in compose and Helm), so that write throws and the session
@@ -965,6 +991,16 @@ export class WwebjsLifecycle {
       const alreadyUp = this.status === EngineStatus.READY || this.status === EngineStatus.ACTION_REQUIRED;
       this.markReadyFromClientInfo();
       if (alreadyUp && this.client) this.syncTracker.arm(this.client, this.linkedFromQr);
+    });
+
+    // WhatsApp Web's own connection state. It can leave CONNECTED and come back with the session status unmoved, and
+    // nothing else records it: next to a late message, these lines tell a dropped connection from a held page (#2174).
+    this.client.on('change_state', state => {
+      this.host.logger.log(`WhatsApp Web connection state: ${state}`, {
+        sessionId: this.host.config.sessionId,
+        action: 'wa_state_changed',
+        state,
+      });
     });
 
     // Message/group/call domain events: registered through the adapter's attachDomainEvents seam,

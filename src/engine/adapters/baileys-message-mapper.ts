@@ -1343,6 +1343,10 @@ export interface BaileysIncomingFields {
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
   font?: number;
+  /** The album a photo or video belongs to; see {@link extractBaileysAlbum}. */
+  album?: IncomingMessage['album'];
+  /** The message an HD copy copies; see {@link extractBaileysHdCopy}. */
+  hdCopyOf?: string;
 }
 
 /**
@@ -1397,6 +1401,54 @@ export async function storedKeyInChatPersisted(
  */
 export function keyParticipant(key: { participant?: string | null }): string | undefined {
   return key.participant ? key.participant : undefined;
+}
+
+/** `proto.MessageAssociation.AssociationType` values: what ties one message to another. */
+const MEDIA_ALBUM_ASSOCIATION = 1;
+const HD_COPY_ASSOCIATIONS = [5, 10]; // HD_VIDEO_DUAL_UPLOAD, HD_IMAGE_DUAL_UPLOAD
+
+/** The message, then each message its envelopes wrap, outermost first. */
+function* envelopes(message: proto.IMessage | null | undefined): Generator<proto.IMessage> {
+  let node = message as Record<string, { message?: unknown } | null | undefined> | null | undefined;
+  for (let depth = 0; depth <= 5 && node; depth++) {
+    yield node;
+    const wrapper = CONTENT_WRAPPERS.find(name => node?.[name]);
+    node = wrapper ? (node[wrapper]?.message as typeof node) : undefined;
+  }
+}
+
+/**
+ * The id the first association of one of `types` names, looked for on the message and on each envelope around its
+ * content: a disappearing chat's envelope puts an HD copy's association one level inside it, beside the copy's own
+ * wrapper, where neither the raw nor the normalized message carries it.
+ */
+function associationParent(message: proto.IMessage | null | undefined, types: number[]): string | undefined {
+  for (const node of envelopes(message)) {
+    const association = node.messageContextInfo?.messageAssociation;
+    const id = association?.parentMessageKey?.id;
+    if (id && types.includes(Number(association.associationType))) return id;
+  }
+  return undefined;
+}
+
+/** Whether a message is an album header, inside any envelope: it announces the album's photos and holds none. */
+export function isBaileysAlbumHeader(message: proto.IMessage | null | undefined): boolean {
+  for (const node of envelopes(message)) if (node.albumMessage) return true;
+  return false;
+}
+
+/**
+ * The album a photo or video belongs to: its MEDIA_ALBUM association to the album's header. The association names no
+ * place in the album.
+ */
+export function extractBaileysAlbum(message: proto.IMessage | null | undefined): IncomingMessage['album'] {
+  const id = associationParent(message, [MEDIA_ALBUM_ASSOCIATION]);
+  return id ? { id } : undefined;
+}
+
+/** The id of the message an HD copy copies, from its HD association (see `hdCopyOf`). */
+export function extractBaileysHdCopy(message: proto.IMessage | null | undefined): string | undefined {
+  return associationParent(message, HD_COPY_ASSOCIATIONS);
 }
 
 /**
@@ -1467,6 +1519,10 @@ export function buildIncomingMessageFromBaileys(
   }
 
   if (fields.poll) incoming.poll = fields.poll;
+
+  if (fields.album) incoming.album = fields.album;
+
+  if (fields.hdCopyOf) incoming.hdCopyOf = fields.hdCopyOf;
 
   if (fields.location) {
     incoming.location = fields.location;

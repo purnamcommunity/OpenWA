@@ -52,7 +52,8 @@
     "errorGeneric": "Une erreur est survenue",
     "unknownError": "Erreur inconnue",
     "retry": "Réessayer",
-    "copyFailed": "Impossible de copier dans le presse-papiers"
+    "copyFailed": "Impossible de copier dans le presse-papiers",
+    "noDashboardAccess": "Cette clé API est bloquée sur toutes les pages du tableau de bord."
   },
   "theme": {
     "light": "Clair",
@@ -393,6 +394,7 @@
     "connecting": "Connexion...",
     "invalidKey": "Clé API invalide",
     "connectionError": "Impossible de se connecter au serveur. Veuillez réessayer.",
+    "sessionNotKept": "La clé a été acceptée, mais ce navigateur n'a pas conservé le cookie de session. Le tableau de bord et l'API doivent se trouver sur le même site, ou être servis depuis la même origine.",
     "help": "Besoin d'aide ?",
     "viewDocs": "Voir la documentation",
     "footer": "Fait avec ❤️ par Yudhi Armyndharis et la communauté OpenWA",
@@ -502,7 +504,8 @@
       "preparing": "Préparation du code QR...",
       "showQr": "Afficher le QR",
       "loading": "Chargement...",
-      "scanToConnect": "Scannez le code QR pour vous connecter"
+      "scanToConnect": "Scannez le code QR pour vous connecter",
+      "refused": "Code QR indisponible"
     },
     "details": {
       "title": "Détails de la session",
@@ -806,6 +809,16 @@
     "sessionSelect": "Session"
   },
   "apiKeys": {
+    "capabilities": {
+      "accessLabel": "Accès aux autorisations",
+      "label": "Capacités bloquées",
+      "hint": "Vide = rien de bloqué",
+      "blockAll": "Tout bloquer",
+      "clearAll": "Tout effacer",
+      "inherited": "Les restrictions héritées de votre clé API actuelle ne peuvent pas être supprimées.",
+      "selfLocked": "La clé API utilisée ne peut pas modifier ses propres restrictions.",
+      "unknownStored": "Cette clé est bloquée pour tout : sa liste enregistrée contient des noms que cette version ne connaît pas ({{names}}). Enregistrer une modification de cette liste la remplace par les capacités affichées ici ; les autres modifications la conservent telle qu'enregistrée."
+    },
     "title": "Clés API",
     "subtitle": "Gérez les clés API pour l'authentification et le contrôle d'accès",
     "createBtn": "Créer une clé API",
@@ -877,6 +890,7 @@
       "signedIn": "Ce tableau de bord est connecté avec cette clé. Modifier son rôle, ses adresses IP, ses discussions ou son expiration peut vous déconnecter."
     },
     "restrictions": {
+      "capabilities": "{{count}} bloquées",
       "none": "Aucune",
       "ips": "IP : {{count}}",
       "chats": "Discussions : {{count}}",
@@ -1299,11 +1313,13 @@
       "exportFailed": "Impossible d'exporter les données",
       "exportPartialTitle": "Il manque des médias dans la sauvegarde",
       "exportPartial": "Pièces jointes au-delà de la limite de médias de l'exportation : {{count}}. Elles ont été enregistrées comme espaces réservés. Les messages sont restaurés ; leurs médias ne le sont pas.",
+      "exportIncomplete": "Le téléchargement s'est terminé avant que la sauvegarde soit complète, rien n'a donc été enregistré. Réessayez.",
       "importFailed": "Impossible d'importer les données",
       "importOk": "Données importées",
       "importConfirm": "L'importation REMPLACERA toutes les données actuelles par la sauvegarde ({{rows}} lignes). Cette action est irréversible. Continuer ?",
       "invalidFile": "Ce fichier n'est pas une sauvegarde de données OpenWA valide.",
-      "importTooLarge": "La sauvegarde dépasse la limite de la requête. Augmentez BODY_SIZE_LIMIT sur le serveur, puis réessayez."
+      "importTooLarge": "La sauvegarde dépasse la limite de la requête. Augmentez BODY_SIZE_LIMIT sur le serveur, puis réessayez.",
+      "importStopped": "Le serveur s'est arrêté pendant l'importation et l'a annulée : vos données sont inchangées. Importez à nouveau le même fichier une fois le serveur revenu."
     },
     "statusLoadError": "Impossible de charger l'état actuel de l'infrastructure. Actualisez pour réessayer.",
     "configLoadError": "Impossible de charger la configuration enregistrée, elle ne peut donc pas être modifiée ici. Actualisez pour réessayer."

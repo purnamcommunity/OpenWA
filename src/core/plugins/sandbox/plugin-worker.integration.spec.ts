@@ -4,6 +4,7 @@ import { ConfigService } from '@nestjs/config';
 import { DataSource, type Repository } from 'typeorm';
 import { WorkerThreadChannel } from './worker-thread-channel';
 import { PluginWorkerHost } from './plugin-worker-host';
+import { SANDBOX_MAX_PENDING_CAPS } from './protocol';
 import { HookManager, type HookEvent } from '../../hooks';
 import { EngineRegistry } from '../../../engine/engine-registry.service';
 import type { IncomingMessage, IWhatsAppEngine } from '../../../engine/interfaces/whatsapp-engine.interface';
@@ -38,6 +39,7 @@ const UNCLONEABLE_LOG_FIXTURE = path.resolve(ROOT, 'test/fixtures/sandbox/unclon
 const CONFIG_THROW_FIXTURE = path.resolve(ROOT, 'test/fixtures/sandbox/config-throw-plugin.cjs');
 const IDLE_SPIN_FIXTURE = path.resolve(ROOT, 'test/fixtures/sandbox/idle-spin-plugin.cjs');
 const SENT_ECHO_FIXTURE = path.resolve(ROOT, 'test/fixtures/sandbox/sent-echo-plugin.cjs');
+const WEBHOOK_SLOW_CAP_FIXTURE = path.resolve(ROOT, 'test/fixtures/sandbox/webhook-slow-cap-plugin.cjs');
 const flushAsync = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
 
 // Run the TS bootstrap inside the worker via ts-node. The base tsconfig is nodenext; we pin the
@@ -167,7 +169,7 @@ describe('plugin worker — real worker_threads round-trip (B1)', () => {
     await expect(host.terminate()).resolves.toBeUndefined();
   });
 
-  const probingHost = (onUnresponsive: () => void): PluginWorkerHost =>
+  const probingHost = (onUnresponsive: () => void, livenessTimeoutMs = 300): PluginWorkerHost =>
     new PluginWorkerHost(
       makeChannel(),
       undefined,
@@ -179,20 +181,30 @@ describe('plugin worker — real worker_threads round-trip (B1)', () => {
       undefined,
       undefined,
       undefined,
-      300,
+      livenessTimeoutMs,
       onUnresponsive,
     );
+  // Far above any work these workers do: what a case below checks is that the real worker answers the probe a
+  // dispatch timeout sends, not how soon. The window and the results that restart it are covered with a fake channel
+  // in plugin-worker-host.spec.ts.
+  const UNBOUNDED_WINDOW_MS = 60_000;
+  // The port is FIFO: a health check sent after the timeout's ping is answered after the pong, and the pong settles
+  // the probe, so nothing can be reported for it however long the window.
+  const expectProbeAnswered = async (host: PluginWorkerHost): Promise<void> => {
+    await expect(host.healthCheck(5000)).resolves.toMatchObject({ healthy: true });
+    expect(host['probe']?.id).toBeUndefined();
+  };
 
   it('a slow async hook handler answers the liveness probe, so it is not reported', async () => {
     const onUnresponsive = jest.fn();
-    const host = probingHost(onUnresponsive);
+    const host = probingHost(onUnresponsive, UNBOUNDED_WINDOW_MS);
     try {
       await host.load(HOOK_HANG_FIXTURE);
       await host.runLifecycle('onEnable');
       await flushAsync();
 
       await host.dispatchHook({ event: 'message:received', data: {}, source: 'Engine', timeoutMs: 200 });
-      await new Promise(resolve => setTimeout(resolve, 900));
+      await expectProbeAnswered(host);
       expect(onUnresponsive).not.toHaveBeenCalled();
     } finally {
       await host.terminate();
@@ -201,19 +213,19 @@ describe('plugin worker — real worker_threads round-trip (B1)', () => {
 
   it('a worker working through a burst of short synchronous handlers is not reported', async () => {
     const onUnresponsive = jest.fn();
-    const host = probingHost(onUnresponsive);
+    const host = probingHost(onUnresponsive, UNBOUNDED_WINDOW_MS);
     try {
       await host.load(BUSY_HOOK_FIXTURE);
       await host.runLifecycle('onEnable');
       await flushAsync();
 
-      // ~1 s of queued work against a 300 ms hook budget and a 300 ms probe: most dispatches time out
-      // and the ping waits behind the backlog, but results keep arriving the whole time.
+      // ~1 s of queued work against a 300 ms hook budget: most dispatches time out and the ping waits
+      // behind the backlog, while results keep arriving.
       const burst = Array.from({ length: 100 }, () =>
         host.dispatchHook({ event: 'message:received', data: {}, source: 'Engine', timeoutMs: 300 }),
       );
       await Promise.all(burst);
-      await expect(host.healthCheck(5000)).resolves.toMatchObject({ healthy: true });
+      await expectProbeAnswered(host);
       expect(onUnresponsive).not.toHaveBeenCalled();
     } finally {
       await host.terminate();
@@ -450,6 +462,48 @@ describe('plugin worker — real worker_threads round-trip (B1)', () => {
     if (empty.ok) expect(empty.results.hits).toEqual([]);
 
     await host.terminate();
+  });
+
+  it('keeps serving capability calls after webhook handlers awaiting one ran past the dispatch budget', async () => {
+    // net.fetch is an upstream that never answers but honours its AbortSignal; storage.get answers at once.
+    const host = new PluginWorkerHost(makeChannel(), (verb, _args, _ctx, signal) =>
+      verb === 'storage.get'
+        ? Promise.resolve('stored')
+        : new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new Error('aborted')))),
+    );
+    const deliver = (route: string, deliveryId: string, timeoutMs: number) =>
+      host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route,
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId,
+        sessionId: 's1',
+        timeoutMs,
+      });
+    try {
+      await host.load(WEBHOOK_SLOW_CAP_FIXTURE);
+      await host.runLifecycle('onEnable');
+
+      // Twice as many overrunning deliveries as the worker leaves unanswered at once, a few at a time.
+      const perRound = 16;
+      for (let round = 0; round < (SANDBOX_MAX_PENDING_CAPS * 2) / perRound; round++) {
+        const overrun = await Promise.all(
+          Array.from({ length: perRound }, (_unused, i) => deliver('slow', `slow-${round}-${i}`, 100)),
+        );
+        // Each fails as the dispatch timeout, whichever of its two timers ran first.
+        expect(overrun.filter(result => result.ok || result.status !== 504)).toEqual([]);
+      }
+
+      // Each overrun call was answered, so the worker still has room to post this one.
+      await expect(deliver('fast', 'fast-1', 5000)).resolves.toMatchObject({ ok: true, status: 200, body: 'stored' });
+    } finally {
+      await host.terminate();
+    }
   });
 
   it('detects an idle worker spinning in while(true) with zero hooks dispatched via periodic livenessIntervalMs', async () => {

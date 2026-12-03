@@ -31,6 +31,7 @@ import { useRole, type UserRole } from '../hooks/useRole';
 import { languageOptions, resolveSupportedLanguage, rtlLanguages, type SupportedLanguage } from '../i18n';
 import { healthApi, infraApi } from '../services/api';
 import { isComposingKey } from '../utils/composition';
+import { canAccessDashboardPage, type DashboardPagePath } from '../utils/dashboardAccess';
 import './Layout.css';
 
 interface LayoutProps {
@@ -77,9 +78,13 @@ export function Layout({ onLogout, userRole }: LayoutProps) {
     }),
   });
 
-  const { scoped } = useRole();
+  const { scoped, deniedPermissions = [] } = useRole();
+  const updateCheckDenied = deniedPermissions.includes('infra:read');
   const navItems = allNavItems.filter(
-    item => (!item.adminOnly || userRole === 'admin') && (!item.unscopedOnly || !scoped),
+    item =>
+      (!item.adminOnly || userRole === 'admin') &&
+      (!item.unscopedOnly || !scoped) &&
+      canAccessDashboardPage(item.to as DashboardPagePath, deniedPermissions),
   );
 
   const [isCollapsed, setIsCollapsed] = useState(false);
@@ -92,7 +97,8 @@ export function Layout({ onLogout, userRole }: LayoutProps) {
   // backend so a stale-built bundle can't display the wrong number. Falls back silently on error.
   const [version, setVersion] = useState(__APP_VERSION__);
   // A newer published release, shown to admins as a link to its notes. The route is ADMIN-only, refuses a
-  // session-scoped key, and answers quietly when GitHub is unreachable or the check is turned off.
+  // session-scoped key and a key blocked from infra:read, and answers quietly when GitHub is unreachable or the check
+  // is turned off.
   const [update, setUpdate] = useState<{ latest: string; url: string } | null>(null);
   const [isLanguageMenuOpen, setIsLanguageMenuOpen] = useState(false);
   const languageMenuRef = useRef<HTMLDivElement>(null);
@@ -126,7 +132,7 @@ export function Layout({ onLogout, userRole }: LayoutProps) {
   }, []);
 
   useEffect(() => {
-    if (userRole !== 'admin' || scoped) {
+    if (userRole !== 'admin' || scoped || updateCheckDenied) {
       setUpdate(null);
       return;
     }
@@ -144,7 +150,7 @@ export function Layout({ onLogout, userRole }: LayoutProps) {
     return () => {
       active = false;
     };
-  }, [userRole, scoped]);
+  }, [userRole, scoped, updateCheckDenied]);
 
   const handleNavClick = () => {
     if (isMobile) setIsMobileOpen(false);

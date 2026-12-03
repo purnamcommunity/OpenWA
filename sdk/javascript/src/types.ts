@@ -16,6 +16,56 @@
 /** A WhatsApp JID, e.g. `628123456789@c.us` (user) or `120363…@g.us` (group). */
 export type Jid = string;
 
+/** A surface that may be removed from an API key's role-derived access. */
+export type ApiKeyCapability =
+  | 'apikeys:manage'
+  | 'audit:read'
+  | 'automation:read'
+  | 'automation:write'
+  | 'calls:manage'
+  | 'catalog:read'
+  | 'catalog:send'
+  | 'channels:read'
+  | 'channels:write'
+  | 'chats:manage'
+  | 'chats:read'
+  | 'contacts:read'
+  | 'contacts:write'
+  | 'events:read'
+  | 'groups:invite'
+  | 'groups:manage'
+  | 'groups:read'
+  | 'infra:read'
+  | 'infra:write'
+  | 'integrations:manage'
+  | 'labels:read'
+  | 'labels:write'
+  | 'media:convert'
+  | 'messages:delete'
+  | 'messages:edit'
+  | 'messages:moderate'
+  | 'messages:read'
+  | 'messages:send'
+  | 'plugins:read'
+  | 'plugins:write'
+  | 'profile:write'
+  | 'search:read'
+  | 'sessions:config'
+  | 'sessions:create'
+  | 'sessions:lifecycle'
+  | 'sessions:pair'
+  | 'sessions:proxy'
+  | 'sessions:read'
+  | 'settings:read'
+  | 'stats:read'
+  | 'status:delete'
+  | 'status:read'
+  | 'status:send'
+  | 'templates:read'
+  | 'templates:write'
+  | 'webhooks:read'
+  | 'webhooks:write';
+
 /** Chat/message kind discriminator. */
 export type ChatKind = 'individual' | 'group' | 'channel' | 'status' | 'broadcast' | 'unknown';
 
@@ -319,6 +369,33 @@ export interface SendTextRequest {
    * stored. An id the engine cannot resolve fails the send rather than delivering it unquoted.
    */
   quotedMessageId?: string;
+}
+
+/** One photo of a {@link SendAlbumRequest}. */
+export interface AlbumItem {
+  /** Mutually exclusive with `base64`. */
+  url?: string;
+  /** Requires `mimetype`. */
+  base64?: string;
+  /** An image type. */
+  mimetype?: string;
+  /** Max 255 chars. */
+  filename?: string;
+  /** Max 1024 chars. */
+  caption?: string;
+}
+
+export interface SendAlbumRequest {
+  chatId: Jid;
+  /** 2 to 30 photos, sent in this order. */
+  items: AlbumItem[];
+}
+
+export interface AlbumResponse {
+  /** The album's id, which every photo of it carries as `album.id`. */
+  albumId: string;
+  /** One per photo, in the order of the request. */
+  messages: MessageResponse[];
 }
 
 export interface SendMediaRequest {
@@ -1475,6 +1552,7 @@ export interface AuthValidateResponse {
   role?: 'admin' | 'operator' | 'viewer';
   engineType?: string;
   scoped?: boolean;
+  deniedPermissions?: ApiKeyCapability[];
 }
 
 // ── Template ──────────────────────────────────────────────────────

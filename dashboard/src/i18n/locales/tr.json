@@ -50,7 +50,8 @@
     "errorGeneric": "Bir hata oluştu",
     "unknownError": "Bilinmeyen hata",
     "retry": "Yeniden Dene",
-    "copyFailed": "Panoya kopyalanamadı"
+    "copyFailed": "Panoya kopyalanamadı",
+    "noDashboardAccess": "Bu API anahtarının tüm pano sayfalarına erişimi engellendi."
   },
   "theme": {
     "light": "Açık",
@@ -388,6 +389,7 @@
     "connecting": "Bağlanıyor...",
     "invalidKey": "Geçersiz API anahtarı",
     "connectionError": "Sunucuya bağlanılamadı. Lütfen tekrar deneyin.",
+    "sessionNotKept": "Anahtar kabul edildi, ancak bu tarayıcı oturum çerezini saklamadı. Kontrol paneli ile API aynı sitede olmalı ya da aynı kaynaktan (origin) sunulmalıdır.",
     "help": "Yardıma mı ihtiyacınız var?",
     "viewDocs": "Dokümantasyonu Görüntüle",
     "footer": "Yudhi Armyndharis ve OpenWA Topluluğu tarafından ❤️ ile yapılmıştır",
@@ -502,7 +504,8 @@
       "preparing": "QR kodu hazırlanıyor...",
       "showQr": "QR Göster",
       "loading": "Yükleniyor...",
-      "scanToConnect": "Bağlanmak için QR kodunu tarayın"
+      "scanToConnect": "Bağlanmak için QR kodunu tarayın",
+      "refused": "QR Kodu Kullanılamıyor"
     },
     "details": {
       "title": "Oturum Detayları",
@@ -800,6 +803,16 @@
     "sessionSelect": "Oturum"
   },
   "apiKeys": {
+    "capabilities": {
+      "accessLabel": "İzin erişimi",
+      "label": "Engellenen yetenekler",
+      "hint": "Boş = engellenen yok",
+      "blockAll": "Tümünü engelle",
+      "clearAll": "Tümünü temizle",
+      "inherited": "Geçerli API anahtarınızdan devralınan kısıtlamalar kaldırılamaz.",
+      "selfLocked": "Kullanılan API anahtarı kendi kısıtlamalarını değiştiremez.",
+      "unknownStored": "Bu anahtar her şeyden engellenmiş durumda: kayıtlı listesi bu sürümün tanımadığı adlar içeriyor ({{names}}). Bu listede bir değişiklik kaydetmek onu burada gösterilen yeteneklerle değiştirir; diğer düzenlemeler onu kayıtlı haliyle bırakır."
+    },
     "title": "API Anahtarları",
     "subtitle": "Kimlik doğrulama ve erişim denetimi için API anahtarlarını yönetin",
     "createBtn": "API Anahtarı Oluştur",
@@ -871,6 +884,7 @@
       "signedIn": "Bu panel bu anahtarla oturum açtı. Rolünü, IP adreslerini, sohbetlerini veya son kullanma tarihini değiştirmek oturumunuzu kapatabilir."
     },
     "restrictions": {
+      "capabilities": "{{count}} engelli",
       "none": "Yok",
       "ips": "IP'ler: {{count}}",
       "chats": "Sohbetler: {{count}}",
@@ -1269,11 +1283,13 @@
       "exportFailed": "Veriler dışa aktarılamadı",
       "exportPartialTitle": "Yedekte bazı medyalar eksik",
       "exportPartial": "{{count}} ek veri yükü dışa aktarma medya sınırını aştı ve yer tutucu olarak kaydedildi. Mesajlar geri yüklenir; ancak medyaları yüklenmez.",
+      "exportIncomplete": "İndirme, yedekleme tamamlanmadan sona erdi; hiçbir şey kaydedilmedi. Tekrar deneyin.",
       "importFailed": "Veriler içe aktarılamadı",
       "importOk": "Veriler içe aktarıldı",
       "importConfirm": "İçe aktarma işlemi mevcut tüm verileri yedekle ({{rows}} satır) DEĞİŞTİRECEKTİR. Bu işlem geri alınamaz. Devam edilsin mi?",
       "invalidFile": "Bu dosya geçerli bir OpenWA veri yedeği değil.",
-      "importTooLarge": "Yedekleme, istek sınırı için çok büyük. Sunucudaki BODY_SIZE_LIMIT değerini artırın ve tekrar deneyin."
+      "importTooLarge": "Yedekleme, istek sınırı için çok büyük. Sunucudaki BODY_SIZE_LIMIT değerini artırın ve tekrar deneyin.",
+      "importStopped": "Sunucu içe aktarma sırasında durdu ve işlemi geri aldı, verileriniz değişmedi. Sunucu yeniden çalıştığında aynı dosyayı tekrar içe aktarın."
     },
     "restart": {
       "idleTitle": "Yapılandırma kaydedildi",

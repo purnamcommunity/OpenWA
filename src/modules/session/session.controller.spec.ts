@@ -161,6 +161,34 @@ describe('SessionController: session proxy writes are ADMIN only', () => {
 
     expect(sessionService.create).toHaveBeenCalledTimes(2);
   });
+
+  // PATCH :sessionId/proxy and PATCH :sessionId/config refuse a key blocked from them; creating a session must not
+  // set what they guard.
+  const blocking = (role: ApiKeyRole, ...deniedPermissions: string[]) =>
+    ({ id: 'k', role, deniedPermissions }) as unknown as ApiKey;
+
+  it.each([
+    ['proxyUrl', ApiKeyRole.ADMIN, 'sessions:proxy', { proxyUrl: 'http://proxy.internal:8080' }],
+    ['proxyType', ApiKeyRole.ADMIN, 'sessions:proxy', { proxyType: 'http' as const }],
+    ['config', ApiKeyRole.ADMIN, 'sessions:config', { config: { autoRejectCalls: true } }],
+    ['config', ApiKeyRole.OPERATOR, 'sessions:config', { config: { reconnectBaseDelay: 12345 } }],
+  ])('POST /sessions with %s from an %s key blocked from %s is refused', async (_, role, capability, fields) => {
+    await expect(controller.create({ name: 'blocked', ...fields }, blocking(role, capability))).rejects.toMatchObject({
+      status: 403,
+      message: `API key is blocked from this capability (${capability})`,
+    });
+    expect(sessionService.create).not.toHaveBeenCalled();
+  });
+
+  it('POST /sessions creates for a key blocked from both without either field, and for one without the blocks', async () => {
+    await controller.create({ name: 'plain' }, blocking(ApiKeyRole.ADMIN, 'sessions:proxy', 'sessions:config'));
+    await controller.create(
+      { name: 'with-both', proxyUrl: 'http://proxy.internal:8080', config: { autoRejectCalls: true } },
+      blocking(ApiKeyRole.ADMIN, 'messages:send'),
+    );
+
+    expect(sessionService.create).toHaveBeenCalledTimes(2);
+  });
 });
 
 // POST /sessions/:sessionId/logout audits SESSION_LOGGED_OUT only after the service resolves — an
@@ -693,7 +721,13 @@ describe('SessionController: chat actions map the request to the service', () =>
 // config patch is only meaningful next to the state it merged into.
 describe('SessionController: delete, QR and config routes write their record', () => {
   const ID = 'sess-uuid-1';
-  let sessionService: { findOneForDelete: jest.Mock; delete: jest.Mock; getQRCode: jest.Mock; updateConfig: jest.Mock };
+  let sessionService: {
+    findOneForDelete: jest.Mock;
+    delete: jest.Mock;
+    getQRCode: jest.Mock;
+    claimQrAudit: jest.Mock;
+    updateConfig: jest.Mock;
+  };
   let auditService: { logInfo: jest.Mock };
   let controller: SessionController;
 
@@ -702,6 +736,7 @@ describe('SessionController: delete, QR and config routes write their record', (
       findOneForDelete: jest.fn().mockResolvedValue({ id: ID, name: 'my-bot' }),
       delete: jest.fn().mockResolvedValue(undefined),
       getQRCode: jest.fn(),
+      claimQrAudit: jest.fn().mockReturnValue(true),
       updateConfig: jest.fn(),
     };
     auditService = { logInfo: jest.fn().mockResolvedValue(undefined) };
@@ -742,6 +777,17 @@ describe('SessionController: delete, QR and config routes write their record', (
 
     expect(auditService.logInfo).toHaveBeenCalledTimes(1);
     expect(auditService.logInfo).toHaveBeenCalledWith(AuditAction.SESSION_QR_GENERATED, { sessionId: ID });
+    expect(sessionService.claimQrAudit).toHaveBeenCalledWith(ID, qr.qrCode, expect.any(String));
+  });
+
+  it('getQRCode returns a code already recorded without recording it again', async () => {
+    const qr = { qrCode: 'data:image/png;base64,AAAA', status: SessionStatus.QR_READY };
+    sessionService.getQRCode.mockResolvedValue(qr);
+    sessionService.claimQrAudit.mockReturnValue(false);
+
+    await expect(controller.getQRCode(ID)).resolves.toBe(qr);
+
+    expect(auditService.logInfo).not.toHaveBeenCalled();
   });
 
   it('getQRCode forwards the not-ready 400 verbatim and records nothing', async () => {
@@ -930,6 +976,21 @@ describe('SessionController OpenAPI error responses', () => {
       Object.getOwnPropertyDescriptor(SessionControllerClass.prototype, method)!.value as object,
     ) as Record<string, unknown>;
     expect(Object.keys(responses)).toContain(status);
+  });
+});
+
+describe('SessionController: the group list takes the offset of its walk', () => {
+  it('reads the groups with the offset, so the later pages of a walk share one engine read', async () => {
+    const listGroups = jest.fn().mockResolvedValue([]);
+    const controller = new SessionControllerClass(
+      { listGroups } as unknown as SessionService,
+      {} as AuditService,
+      new ChatScopeService(),
+    );
+
+    await controller.getGroups('s1', undefined, '10', '1000');
+
+    expect(listGroups).toHaveBeenCalledWith('s1', 1000);
   });
 });
 

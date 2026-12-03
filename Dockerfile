@@ -15,7 +15,7 @@
 # security-scan.yml fails once the pin differs from what the tag serves and either the tag has
 # served that image for 7 or more days, or for 3 or more days with the pin last changed 28 or more
 # days ago. Update both stages together.
-FROM --platform=$BUILDPLATFORM docker.io/node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS builder
+FROM --platform=$BUILDPLATFORM docker.io/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS builder
 
 WORKDIR /app
 
@@ -63,7 +63,7 @@ RUN npm run build && npm run dashboard:ci -- --include=dev && npm run dashboard:
 
 # ===== Stage 2: Production =====
 # Same digest-pinned node:22-slim base as the builder stage.
-FROM docker.io/node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS production
+FROM docker.io/node:22-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS production
 
 # Run the app with production defaults from the first boot: an unset NODE_ENV selects the
 # development branch of the CORS/Swagger/DTO-error-detail/default-secret hardening (main.ts
@@ -199,7 +199,7 @@ COPY package*.json ./
 # scripts/postinstall.js rides along so a bare local `npm ci` keeps working, but the
 # --ignore-scripts install below skips the hook here: the explicit fatal run right
 # after is the sole (and stricter) applier for the image.
-COPY scripts/postinstall.js scripts/atomic-write.js scripts/patch-wwebjs-newsletter-preview.js scripts/patch-wwebjs-status.js scripts/patch-wwebjs-ready-sync.js scripts/patch-wwebjs-201990.js scripts/patch-wwebjs-participant-arity.js scripts/patch-wwebjs-call-state.js scripts/patch-wwebjs-call-log-event.js scripts/patch-wwebjs-contact-alt-wid.js scripts/patch-wwebjs-message-secret.js scripts/patch-wwebjs-media-id.js scripts/patch-wwebjs-group-invite.js scripts/patch-wwebjs-send-error.js scripts/patch-wwebjs-forward-bundle.js scripts/patch-wwebjs-pushname-bundle.js scripts/patch-wwebjs-text-status.js scripts/patch-wwebjs-invite-message.js scripts/patch-wwebjs-puppeteer.js scripts/patch-baileys-appstate.js scripts/patch-baileys-newsletter-create.js scripts/patch-baileys-pairing.js scripts/patch-baileys-media-stream.js scripts/patch-baileys-media-signal.js scripts/patch-baileys-status-ack.js scripts/patch-baileys-event-buffer.js ./scripts/
+COPY scripts/postinstall.js scripts/atomic-write.js scripts/patch-wwebjs-newsletter-preview.js scripts/patch-wwebjs-status.js scripts/patch-wwebjs-ready-sync.js scripts/patch-wwebjs-201990.js scripts/patch-wwebjs-participant-arity.js scripts/patch-wwebjs-call-state.js scripts/patch-wwebjs-call-log-event.js scripts/patch-wwebjs-contact-alt-wid.js scripts/patch-wwebjs-message-secret.js scripts/patch-wwebjs-media-id.js scripts/patch-wwebjs-group-invite.js scripts/patch-wwebjs-send-error.js scripts/patch-wwebjs-forward-bundle.js scripts/patch-wwebjs-pushname-bundle.js scripts/patch-wwebjs-text-status.js scripts/patch-wwebjs-invite-message.js scripts/patch-wwebjs-puppeteer.js scripts/patch-wwebjs-login-route.js scripts/patch-baileys-appstate.js scripts/patch-baileys-newsletter-create.js scripts/patch-baileys-pairing.js scripts/patch-baileys-media-stream.js scripts/patch-baileys-media-signal.js scripts/patch-baileys-status-ack.js scripts/patch-baileys-event-buffer.js ./scripts/
 
 # Install production dependencies only, then apply the backports. The status patcher runs after
 # the two patchers it depends on: its transforms were written against the tree they leave behind.
@@ -230,7 +230,6 @@ RUN npm ci --omit=dev --ignore-scripts \
     && node scripts/patch-wwebjs-newsletter-preview.js \
     && node scripts/patch-wwebjs-status.js \
     && node scripts/patch-wwebjs-ready-sync.js \
-    && node scripts/patch-wwebjs-201990.js \
     && node scripts/patch-wwebjs-participant-arity.js \
     && node scripts/patch-wwebjs-call-state.js \
     && node scripts/patch-wwebjs-call-log-event.js \
@@ -251,6 +250,8 @@ RUN npm ci --omit=dev --ignore-scripts \
     && node scripts/patch-baileys-status-ack.js \
     && node scripts/patch-baileys-event-buffer.js \
     && node scripts/patch-wwebjs-puppeteer.js \
+    && node scripts/patch-wwebjs-login-route.js \
+    && node scripts/patch-wwebjs-201990.js \
     && rm -rf node_modules/typescript node_modules/ts-node node_modules/.bin/tsc node_modules/.bin/tsserver \
         node_modules/.bin/ts-script node_modules/.bin/ts-node* \
     && npm cache clean --force
@@ -306,7 +307,7 @@ RUN if [ "$TARGETARCH" = arm64 ]; then \
         ln -s /usr/bin/chromium /usr/local/bin/puppeteer-chrome; \
     else \
         mkdir -p /opt/puppeteer && \
-        PUPPETEER_CACHE_DIR=/opt/puppeteer ./node_modules/.bin/puppeteer browsers install 'chrome@158.0.8127.88' && \
+        PUPPETEER_CACHE_DIR=/opt/puppeteer ./node_modules/.bin/puppeteer browsers install 'chrome@158.0.8127.107' && \
         chown -R openwa:openwa /opt/puppeteer && \
         chrome_path=$(find /opt/puppeteer/chrome/linux*/chrome-linux64/chrome | head -n 1) && \
         test -n "$chrome_path" && \

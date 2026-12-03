@@ -47,6 +47,7 @@ import { SESSION_STORE_MAP_CAP_DEFAULT, type BaileysSessionStore } from './baile
 import { ownAccountIds } from './baileys-stored-chat-previews.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { chatKind, userPart } from '../identity/wa-id';
+import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 
 /**
  * How long a start waits for the stored chats. They serve the listing only, so a read that is slower than
@@ -262,6 +263,14 @@ export interface BaileysLifecycleHost {
   /** Live-call cache handle — the map is owned by the events delegate (call events + rejectCall);
    *  lifecycle teardown clears it so a late rejectCall() reports not-found on a dead socket. */
   readonly liveCalls: Map<string, { callFrom: string; expiresAt: number }>;
+  /** The library failed to read a stored message (see BaileysEvents.noteUnreadStoredMessage). */
+  noteUnreadStoredMessage?(key: BaileysLib.WAMessageKey): void;
+  /** Whether the session keeps the copy of a message the store refused, to write it once it answers. */
+  isStoredCopyKept?(messageId: string): boolean;
+  /** The stored messages of the unlinked account are about to be cleared (see EngineEventCallbacks). */
+  onStoredAccountCleared?(): void;
+  /** The database refused that clear: it runs again up to `before` once it answers (see EngineEventCallbacks). */
+  onStoredAccountWipeRefused?(before: Date): void;
   /** `628999:12@s.whatsapp.net` / `628999@s.whatsapp.net` -> `628999`. */
   extractPhone(id: string | undefined): string | null;
   toNeutralJid(jid: string): string;
@@ -410,8 +419,9 @@ export class BaileysLifecycle {
     void dispatcher?.close().catch(() => undefined);
   }
 
-  private detachSocketListeners(sock: WASocket | null | undefined): void {
+  private detachSocketListeners(sock: WASocket | null | undefined, keep: readonly string[] = []): void {
     for (const event of SOCKET_EVENTS) {
+      if (keep.includes(event)) continue;
       try {
         sock?.ev?.removeAllListeners?.(event);
       } catch {
@@ -643,8 +653,16 @@ export class BaileysLifecycle {
           if (!key.id) {
             return undefined;
           }
-          const stored = await this.host.config.messageStore?.getMessage(this.host.config.dbSessionId, key.id);
+          // A read that fails is noted, so an RSVP the library cannot decrypt for it is kept instead of lost.
+          const stored = await this.host.config.messageStore
+            ?.getMessage(this.host.config.dbSessionId, key.id)
+            .catch((error: unknown) => {
+              this.host.noteUnreadStoredMessage?.(key);
+              throw error;
+            });
           if (!stored) {
+            // Not written yet, its copy kept: what the library could not read for it is kept as for a failed read.
+            if (this.host.isStoredCopyKept?.(key.id)) this.host.noteUnreadStoredMessage?.(key);
             return undefined;
           }
           // An RSVP to an event this account posted in a 1:1 chat names the event by its key as the guest
@@ -1439,7 +1457,7 @@ export class BaileysLifecycle {
     return Promise.resolve();
   }
 
-  async logout(): Promise<void> {
+  async logout(options: { refusedLink?: boolean } = {}): Promise<void> {
     this.teardown.abort();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -1454,6 +1472,15 @@ export class BaileysLifecycle {
     if (!sourceSock) {
       this.closeFetchDispatcher();
       throw new Error('No live WhatsApp socket — the unlink was not sent');
+    }
+
+    // A link the session's binding refused: none of that account's messages, chats or contacts is processed from here on,
+    // so nothing of it reaches the session's stores, which are the bound account's. The close its unlink brings is an
+    // intentional one by now (aborted above), and its credentials still follow their updates until they are removed.
+    if (options.refusedLink) {
+      this.detachSocketListeners(sourceSock, ['connection.update', 'creds.update']);
+      this.host.fenceStoredWrites();
+      this.setStatus(EngineStatus.DISCONNECTED);
     }
 
     try {
@@ -1498,7 +1525,9 @@ export class BaileysLifecycle {
       // DISCONNECTED before the awaited cleanup so no send/path observes a half-torn-down socket.
       this.localSocketShutdown(sourceSock);
       this.host.fenceStoredWrites();
-      await this.clearStoredAccountState();
+      // A refused link's account wrote nothing to the session's stores (see above): they stay, as what the session
+      // kept for its bound account does.
+      if (!options.refusedLink) await this.clearStoredAccountState();
       // Wipe the multi-file auth dir so a fresh link starts clean — stale creds would otherwise be
       // reloaded on the next connect() and block re-linking (Baileys retries them, no QR emitted).
       // A removal failure propagates: completion requires cleanup, so the operation is incomplete.
@@ -1511,6 +1540,16 @@ export class BaileysLifecycle {
       // retry. localSocketShutdown is identity-safe: it only nulls this.sock if it still points at
       // sourceSock (a concurrent reconnect may have already swapped in a fresh socket).
       this.localSocketShutdown(sourceSock);
+      // Not a refused link's credentials: kept, they would link that account again at the next start, and an unlink
+      // WhatsApp sent it later would clear the session's stores, which are the bound account's. That phone may list the
+      // device until it is removed there.
+      if (options.refusedLink) {
+        await this.clearAuthState().catch((removal: unknown) =>
+          this.host.logger.warn('Failed to remove the credentials of a refused link', {
+            error: removal instanceof Error ? removal.message : String(removal),
+          }),
+        );
+      }
       throw err;
     }
   }
@@ -1697,19 +1736,37 @@ export class BaileysLifecycle {
    * account's pin, mute and archive flags), and nothing else says why.
    */
   private async clearStoredAccountState(): Promise<void> {
+    // First, so nothing kept for that account is written into the store, or handed to the next account, after it.
+    this.host.onStoredAccountCleared?.();
+    const refused = await this.wipeStoredAccountState().catch((err: unknown) => err);
+    if (!refused || !isDatabaseUnavailable(refused)) return;
+    // Taken once the clear waited out the writes in flight: what it left is the account's, what comes later the next
+    // one's. Those rows read as absent until the clear, kept, runs again up to here once the database answers.
+    const before = new Date();
+    this.host.config.messageStore?.hideUpTo?.(this.host.config.dbSessionId, before);
+    this.host.config.chatStateStore?.hideUpTo?.(this.host.config.sessionId, before);
+    this.host.onStoredAccountWipeRefused?.(before);
+  }
+
+  /** Delete the stored messages and chat states of the unlinked account, each logged; rejects once both were tried. */
+  private async wipeStoredAccountState(): Promise<void> {
     const { messageStore, chatStateStore, dbSessionId, sessionId } = this.host.config;
+    let failure: unknown;
     const warn =
       (what: string) =>
-      (err: unknown): void =>
+      (err: unknown): void => {
+        failure ??= err;
         this.host.logger.warn(`Failed to clear the stored ${what} of an unlinked account`, {
           sessionId,
           error: err instanceof Error ? err.message : String(err),
         });
+      };
     // Logged when it completes too: nothing else dates the moment earlier messages stopped answering a reply.
     const cleared = (what: string) => (): void =>
       this.host.logger.log(`Cleared the stored ${what} of an unlinked account`, { sessionId });
     await messageStore?.clearSession(dbSessionId).then(cleared('messages'), warn('messages'));
     await chatStateStore?.clearSession(sessionId).then(cleared('chat states'), warn('chat states'));
+    if (failure !== undefined) throw failure instanceof Error ? failure : new Error('The stores could not be cleared');
   }
 
   /**

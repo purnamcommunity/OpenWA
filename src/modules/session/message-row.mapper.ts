@@ -40,7 +40,10 @@ export const OMITTED_MEDIA = { mimetype: '', omitted: true } as const;
  *   and an empty object would be noise).
  */
 export function buildMessageMetadata(
-  message: Pick<IncomingMessage, 'media' | 'quotedMessage' | 'call' | 'buttons' | 'poll' | 'type'>,
+  message: Pick<
+    IncomingMessage,
+    'media' | 'quotedMessage' | 'call' | 'buttons' | 'poll' | 'album' | 'hdCopyOf' | 'type'
+  >,
   synthesizeOmittedMedia = false,
 ): Record<string, unknown> | undefined {
   const metadata: Record<string, unknown> = {};
@@ -52,6 +55,8 @@ export function buildMessageMetadata(
   if (message.quotedMessage) {
     metadata.quotedMessage = message.quotedMessage;
   }
+  if (message.album) metadata.album = message.album;
+  if (message.hdCopyOf) metadata.hdCopyOf = message.hdCopyOf;
   if (message.call) {
     metadata.call = message.call;
   }

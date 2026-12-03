@@ -136,8 +136,11 @@ const ERROR_RESPONSE: SchemaObject = {
         'ENGINE_PAGE_RELOADING (409, whatsapp-web.js: WhatsApp Web is reloading its page; the request is safe to repeat, except that a repeated channel delete or unsubscription that the first attempt had already applied answers 403), ' +
         'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES, IMPORT_NESTED_TRANSACTION, ' +
         'RESTART_DATABASE_NOT_STARTED and RESTART_ALREADY_RUNNING (409), ' +
+        'IMPORT_TOO_LARGE (413), ' +
+        'EXPORT_TIMED_OUT, EXPORT_STOPPED and IMPORT_STOPPED (503), EXPORT_NO_ROOM_FOR_SNAPSHOT (507), ' +
         'IDEMPOTENCY_KEY_INVALID (400), IDEMPOTENCY_KEY_REUSED (422), ' +
         'IDEMPOTENCY_KEY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN (409), ' +
+        'ALBUM_PARTIALLY_SENT (409, send-album: the album failed after its header went out; do not resend it whole), ' +
         'POLL_OPTION_NOT_FOUND (400, whatsapp-web.js vote-poll).',
     },
     retryAfterSeconds: {
@@ -145,6 +148,20 @@ const ERROR_RESPONSE: SchemaObject = {
       description:
         'With SEND_PACING_LIMITED: seconds until the session accepts sends again. ' +
         'With ENGINE_PAGE_RELOADING: the interval, in seconds, to ask again at until the page is back.',
+    },
+    albumId: {
+      type: 'string',
+      description: "With ALBUM_PARTIALLY_SENT: the album's id, which every photo that went out carries as album.id.",
+    },
+    sent: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['index', 'messageId'],
+        properties: { index: { type: 'integer' }, messageId: { type: 'string' } },
+      },
+      description:
+        'With ALBUM_PARTIALLY_SENT: the photos that went out, by their place in the request. The failed one may have too.',
     },
     validOptions: {
       type: 'array',
@@ -165,7 +182,8 @@ const ERROR_RESPONSE: SchemaObject = {
 };
 
 /** The auth guard's 403, answered before any handler runs. */
-const AUTH_FORBIDDEN = "API key's role, session or chat scope, or IP allow-list does not allow this operation";
+const AUTH_FORBIDDEN =
+  "API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation";
 
 /**
  * Give every API-key operation its auth refusals, a 400 when it takes a body (the JSON parser and the

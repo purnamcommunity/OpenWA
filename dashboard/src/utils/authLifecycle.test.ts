@@ -4,7 +4,13 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { QueryClient } from '@tanstack/react-query';
 import type { installJsdomGlobals as installJsdomGlobalsFn } from '../test-helpers/jsdom.ts';
-import { clearActorState, isKeyUnusable, isUserRole, resolveStartupValidation } from './authLifecycle.ts';
+import {
+  clearActorState,
+  isKeyUnusable,
+  isUserRole,
+  normalizeDeniedPermissions,
+  resolveStartupValidation,
+} from './authLifecycle.ts';
 
 test('logout cleanup wipes the React Query cache (no cross-actor residue)', () => {
   const queryClient = new QueryClient();
@@ -71,6 +77,23 @@ test('startup validation: ok + role carries whether the key is session-scoped', 
   });
 });
 
+test('startup validation carries a normalized capability blocklist', () => {
+  assert.deepEqual(
+    resolveStartupValidation(200, {
+      valid: true,
+      role: 'operator',
+      deniedPermissions: ['chats:read', ' chats:read ', null, 'messages:read'],
+    }),
+    {
+      action: 'role',
+      role: 'operator',
+      scoped: false,
+      deniedPermissions: ['chats:read', 'messages:read'],
+    },
+  );
+  assert.deepEqual(normalizeDeniedPermissions('chats:read'), []);
+});
+
 test('startup validation: ok without a usable role keeps the cached role', () => {
   assert.deepEqual(resolveStartupValidation(200, { valid: false }), { action: 'keep' });
   assert.deepEqual(resolveStartupValidation(200, { valid: true, role: 'superuser' }), { action: 'keep' });
@@ -104,13 +127,22 @@ interface FetchCall {
 const fetchCalls: FetchCall[] = [];
 
 // Per-test session state returned by POST /auth/session and GET /auth/session.
-let sessionBody: { valid?: boolean; role?: string; engineType?: string; scoped?: boolean; apiKeyId?: string } = {
+let sessionBody: {
+  valid?: boolean;
+  role?: string;
+  engineType?: string;
+  scoped?: boolean;
+  apiKeyId?: string;
+  deniedPermissions?: string[];
+} = {
   valid: true,
   role: 'operator',
   engineType: 'whatsapp-web.js',
   apiKeyId: 'key-op-1',
 };
 let hasServerCookie = false;
+// False models a browser that drops the Set-Cookie of the exchange (an API on another site, blocked cookies).
+let browserKeepsCookie = true;
 
 function installFetchStub(): void {
   globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
@@ -122,7 +154,7 @@ function installFetchStub(): void {
     let status = 200;
     let body: unknown = [];
     if (method === 'POST' && path === '/api/auth/session') {
-      hasServerCookie = true;
+      hasServerCookie = browserKeepsCookie;
       body = sessionBody;
     } else if (method === 'GET' && path === '/api/auth/session') {
       if (!hasServerCookie) {
@@ -203,6 +235,7 @@ afterEach(() => {
   sessionStorage.clear();
   fetchCalls.length = 0;
   hasServerCookie = false;
+  browserKeepsCookie = true;
   sessionBody = { valid: true, role: 'operator', engineType: 'whatsapp-web.js', apiKeyId: 'key-op-1' };
 });
 
@@ -231,6 +264,27 @@ test('a fresh sign-in exchanges the key at POST /auth/session without storing ra
   assert.equal(localStorage.getItem(LEGACY_KEY), null);
   // The engine comes from the same response: a non-admin key cannot read /infra/engines/current.
   assert.equal(sessionStorage.getItem(ENGINE_KEY), 'whatsapp-web.js');
+});
+
+// The exchange answers 200 even when the browser drops its cookie, and every request after it answers 401: signing in
+// on that answer alone showed the dashboard for a moment and then the login form again, with no message.
+test('a sign-in whose session cookie the browser did not keep stays on the login form and says why', async () => {
+  browserKeepsCookie = false;
+  rtl.render(createElement(App));
+  const input = await rtl.screen.findByLabelText('API Key');
+  rtl.fireEvent.change(input, { target: { value: 'fresh-key' } });
+  rtl.fireEvent.submit(input.closest('form')!);
+
+  const alert = await rtl.screen.findByRole('alert');
+  assert.match(alert.textContent ?? '', /did not keep the session cookie/);
+  assert.ok(rtl.screen.getByLabelText('API Key'));
+  assert.equal(sessionStorage.getItem(ROLE_KEY), null);
+  assert.equal(sessionStorage.getItem(ACTOR_ID_KEY), null);
+  // The startup check, the exchange and its confirmation: no dashboard request, no second attempt.
+  assert.deepEqual(
+    fetchCalls.map(c => `${c.method} ${c.path}`),
+    ['GET /api/auth/session', 'POST /api/auth/session', 'GET /api/auth/session'],
+  );
 });
 
 test('a fresh sign-in with a role-less session response still degrades to viewer', async () => {

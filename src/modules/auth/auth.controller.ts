@@ -1,12 +1,26 @@
-import { Controller, Get, Post, Put, Delete, Body, Param, Req, HttpCode, HttpStatus } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Put,
+  Delete,
+  Body,
+  Param,
+  Req,
+  HttpCode,
+  HttpStatus,
+  ForbiddenException,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { AuthService } from './auth.service';
 import { CreateApiKeyDto, UpdateApiKeyDto, ApiKeyResponseDto, ApiKeyCreatedResponseDto } from './dto';
-import { RequireRole, CurrentApiKey, RequireUnscopedKey } from './decorators/auth.decorators';
+import { Capability, RequireRole, CurrentApiKey, RequireUnscopedKey } from './decorators/auth.decorators';
+import { apiKeyDeniedCapabilities, ApiKeyCapability, normalizeDeniedCapabilities } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from './entities/api-key.entity';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from './../audit/entities/audit-log.entity';
+import { ipEntryWithin } from '../../common/utils/ip';
 
 // A key stored before expiresAt was validated can hold an unparseable expiry, which SQLite reads back as
 // an Invalid Date. The gateway refuses such a key as expired, but JSON would serialize the expiry as null
@@ -48,6 +62,7 @@ export class AuthController {
       allowedIps: key.allowedIps,
       allowedSessions: key.allowedSessions,
       allowedChats: key.allowedChats,
+      deniedPermissions: key.deniedPermissions,
       expiresAt: readableExpiry(key.expiresAt),
     };
   }
@@ -61,6 +76,7 @@ export class AuthController {
       allowedIps: k.allowedIps || undefined,
       allowedSessions: k.allowedSessions || undefined,
       allowedChats: k.allowedChats || undefined,
+      deniedPermissions: k.deniedPermissions || undefined,
       isActive: k.isActive,
       expiresAt: readableExpiry(k.expiresAt) || undefined,
       lastUsedAt: k.lastUsedAt || undefined,
@@ -69,6 +85,115 @@ export class AuthController {
     };
   }
 
+  /**
+   * The delegation fence of a capability-restricted admin: which of its own limits a key does not carry. Such a
+   * key carries every capability the admin blocks, an IP list inside the admin's when the admin has one, and an
+   * expiry no later than the admin's when the admin expires. A key that blocks no capability is not fenced.
+   */
+  private outsideOwnFence(
+    key: { blocks: readonly string[]; allowedIps?: string[] | null; expiresAt?: Date | null },
+    actor?: ApiKey,
+  ): 'blocks' | 'ips' | 'expiry' | undefined {
+    const own = apiKeyDeniedCapabilities(actor);
+    if (!actor || own.length === 0) return undefined;
+    if (!own.every(c => key.blocks.includes(c))) return 'blocks';
+    const ownIps = actor.allowedIps ?? [];
+    const ips = key.allowedIps ?? [];
+    if (
+      ownIps.length > 0 &&
+      !(ips.length > 0 && ips.every(ip => ownIps.some(mine => ip === mine || ipEntryWithin(ip, mine))))
+    ) {
+      return 'ips';
+    }
+    const expiresAt = readableExpiry(key.expiresAt ?? null);
+    if (actor.expiresAt && !(expiresAt && expiresAt.getTime() <= actor.expiresAt.getTime())) return 'expiry';
+    return undefined;
+  }
+
+  private refuseOutsideOwnFence(outside: 'blocks' | 'ips' | 'expiry' | undefined): void {
+    if (outside === 'blocks') {
+      throw new ForbiddenException(
+        'A capability-restricted API key may change only keys that block everything it blocks, and must keep those blocks',
+      );
+    }
+    if (outside === 'ips') {
+      throw new ForbiddenException(
+        'A capability-restricted API key limited to an IP list may create or change only keys limited to addresses within that list',
+      );
+    }
+    if (outside === 'expiry') {
+      throw new ForbiddenException(
+        'A capability-restricted API key that expires may create or change only keys that expire no later than it does',
+      );
+    }
+  }
+
+  /**
+   * A restricted admin may delegate key management, but never past its own limits: the key it creates blocks
+   * everything it blocks, and takes its IP list and expiry unless the request names narrower ones.
+   */
+  private confineToActor(dto: CreateApiKeyDto, actor?: ApiKey): CreateApiKeyDto {
+    const inherited = apiKeyDeniedCapabilities(actor);
+    if (!actor || inherited.length === 0) return dto;
+    const requested = normalizeDeniedCapabilities(dto.deniedPermissions) ?? [];
+    const allowedIps = dto.allowedIps?.length ? dto.allowedIps : actor.allowedIps;
+    const expiresAt = dto.expiresAt || actor.expiresAt?.toISOString();
+    const confined: CreateApiKeyDto = {
+      ...dto,
+      deniedPermissions: [...new Set([...requested, ...inherited])],
+      ...(allowedIps?.length ? { allowedIps } : {}),
+      ...(expiresAt ? { expiresAt } : {}),
+    };
+    this.refuseOutsideOwnFence(
+      this.outsideOwnFence(
+        { blocks: confined.deniedPermissions ?? [], allowedIps, expiresAt: expiresAt ? new Date(expiresAt) : null },
+        actor,
+      ),
+    );
+    return confined;
+  }
+
+  /**
+   * A capability-restricted admin changes only keys inside its fence, leaves them inside it, and cannot change its
+   * own blocked capabilities or loosen its own IP list or expiry. An update is never rewritten: it is refused.
+   */
+  private assertWithinOwnFence(target: ApiKey, dto: UpdateApiKeyDto, actor?: ApiKey): void {
+    if (apiKeyDeniedCapabilities(actor).length === 0) return;
+    const stored = apiKeyDeniedCapabilities(target);
+    const next =
+      dto.deniedPermissions === undefined ? stored : (normalizeDeniedCapabilities(dto.deniedPermissions) ?? []);
+    if (actor?.id === target.id && (next.length !== stored.length || stored.some(c => !next.includes(c)))) {
+      throw new ForbiddenException('A capability-restricted API key cannot change its own blocked capabilities');
+    }
+    this.refuseOutsideOwnFence(
+      this.outsideOwnFence({ blocks: stored, allowedIps: target.allowedIps, expiresAt: target.expiresAt }, actor) ??
+        this.outsideOwnFence(
+          {
+            blocks: next,
+            allowedIps: dto.allowedIps === undefined ? target.allowedIps : dto.allowedIps,
+            expiresAt: dto.expiresAt === undefined ? target.expiresAt : dto.expiresAt ? new Date(dto.expiresAt) : null,
+          },
+          actor,
+        ),
+    );
+  }
+
+  /** Revoking or deleting a key is stronger than any edit of it, so the same fence applies. A key may remove itself. */
+  private assertMayRemove(target: ApiKey, actor?: ApiKey): void {
+    if (actor?.id === target.id) return;
+    const key = {
+      blocks: apiKeyDeniedCapabilities(target),
+      allowedIps: target.allowedIps,
+      expiresAt: target.expiresAt,
+    };
+    if (this.outsideOwnFence(key, actor)) {
+      throw new ForbiddenException(
+        'A capability-restricted API key may revoke or delete only keys that carry all of its own restrictions',
+      );
+    }
+  }
+
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Post()
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Create a new API key (admin only)' })
@@ -83,7 +208,7 @@ export class AuthController {
     @Req() req: Request,
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyCreatedResponseDto> {
-    const { apiKey, rawKey } = await this.authService.createApiKey(dto);
+    const { apiKey, rawKey } = await this.authService.createApiKey(this.confineToActor(dto, actor));
     await this.auditService.logInfo(AuditAction.API_KEY_CREATED, {
       ...this.auditContext(req, actor),
       metadata: {
@@ -96,6 +221,7 @@ export class AuthController {
     return { ...this.toResponse(apiKey), apiKey: rawKey };
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Get()
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'List all API keys (admin only)' })
@@ -109,6 +235,7 @@ export class AuthController {
     return keys.map(k => this.toResponse(k));
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Get(':id')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Get API key details (admin only)' })
@@ -123,6 +250,7 @@ export class AuthController {
     return this.toResponse(k);
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Put(':id')
   @RequireRole(ApiKeyRole.ADMIN)
   @ApiOperation({ summary: 'Update API key (admin only)' })
@@ -140,6 +268,7 @@ export class AuthController {
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyResponseDto> {
     const before = await this.authService.findOne(id);
+    this.assertWithinOwnFence(before, dto, actor);
     const k = await this.authService.update(id, dto);
     await this.auditService.logInfo(AuditAction.API_KEY_UPDATED, {
       ...this.auditContext(req, actor),
@@ -153,6 +282,7 @@ export class AuthController {
     return this.toResponse(k);
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Delete(':id')
   @RequireRole(ApiKeyRole.ADMIN)
   @HttpCode(HttpStatus.NO_CONTENT)
@@ -165,6 +295,7 @@ export class AuthController {
   })
   async delete(@Param('id') id: string, @Req() req: Request, @CurrentApiKey() actor?: ApiKey): Promise<void> {
     const target = await this.authService.findOne(id);
+    this.assertMayRemove(target, actor);
     await this.authService.delete(id);
     await this.auditService.logInfo(AuditAction.API_KEY_DELETED, {
       ...this.auditContext(req, actor),
@@ -172,6 +303,7 @@ export class AuthController {
     });
   }
 
+  @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Post(':id/revoke')
   @RequireRole(ApiKeyRole.ADMIN)
   @HttpCode(HttpStatus.OK)
@@ -187,6 +319,7 @@ export class AuthController {
     @Req() req: Request,
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyResponseDto> {
+    this.assertMayRemove(await this.authService.findOne(id), actor);
     const k = await this.authService.revoke(id);
     await this.auditService.logInfo(AuditAction.API_KEY_REVOKED, {
       ...this.auditContext(req, actor),

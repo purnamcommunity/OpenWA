@@ -40,7 +40,7 @@ timeline
                  : Bundled Traefik removed
                  : Bring-your-own reverse proxy
 
-    section v0.5.0-v0.32.x - Incremental Releases (Released)
+    section v0.5.0-v0.34.x - Incremental Releases (Released)
         Jun-Oct 2026 : Integration Fabric provisioning
                      : Java & Go SDKs
                      : Live message edits
@@ -82,12 +82,12 @@ timeline
 | v0.10.x | Chat `kind` discriminator, 24-hour status store, Docker Hub dual-publish                             | ✅ Released |
 | v0.11.0 | SDK poll / profile-picture / status-media coverage, security & reliability hardening                 | ✅ Released |
 | v0.12.x | Session/engine decomposition (`EngineRegistry`), plugin lifecycle and configuration-precedence fixes | ✅ Released |
-| v0.13+  | Incremental releases through v0.32.x; see `CHANGELOG.md`                                             | ✅ Released |
+| v0.13+  | Incremental releases through v0.34.x; see `CHANGELOG.md`                                             | ✅ Released |
 | v1.0.0  | Enterprise Ready (K8s Operator, multi-tenant)                                                        | 📋 Planned  |
 
 > SDK / docs-site / observability features are delivered **incrementally** as they're additive — they no
 > longer gate a single version. The five client SDKs landed this way across `0.7.3`–`0.8.19`; the docs
-> site, a Postman export, Grafana and OpenTelemetry remain open (see §15.6). The version **number**
+> site, a Postman export and OpenTelemetry remain open (see §15.6). The version **number**
 > follows SemVer (see §15.2), not the theme.
 
 ### Risk Buffer
@@ -529,10 +529,10 @@ flowchart LR
         V020[v0.2.0 - i18n, Real-time Chats,<br/>Webhook Delivery-state & Hardening]
     end
 
-    subgraph v0.x["✅ Released (v0.3-v0.32.x)"]
+    subgraph v0.x["✅ Released (v0.3-v0.34.x)"]
         V030[v0.3.0 - Engine Pluggability<br/>Baileys engine + plugin layer]
         V040[v0.4.0 - Single-Port Deployment<br/>Dashboard on API port, no bundled Traefik]
-        V011[v0.5.0-v0.32.x - Incremental releases<br/>see the CHANGELOG]
+        V011[v0.5.0-v0.34.x - Incremental releases<br/>see the CHANGELOG]
     end
 
     subgraph v1.x["v1.x Series - Enterprise"]
@@ -591,7 +591,7 @@ in `0.2.2` and the five client SDKs across `0.7.3`–`0.8.19`; the rest remain o
 | Feature                | Priority | Status                                      | Description                      |
 | ---------------------- | -------- | ------------------------------------------- | -------------------------------- |
 | Prometheus Metrics     | P1       | ✅ Shipped (`GET /api/metrics`, `openwa_*`) | /metrics endpoint for monitoring |
-| Grafana Dashboard      | P2       | ☐ Open                                      | Pre-built monitoring dashboard   |
+| Grafana Dashboard      | P2       | ✅ Shipped (`docs/examples/grafana/`)       | Pre-built monitoring dashboard   |
 | OpenTelemetry Tracing  | P2       | ☐ Open                                      | Distributed tracing support      |
 | Performance Benchmarks | P1       | ☐ Open                                      | Documented performance metrics   |
 | Memory Optimization    | P1       | ☐ Open                                      | Reduced memory per session       |
@@ -711,7 +711,8 @@ Then in `CHANGELOG.md`, insert the new heading directly under the retained, now-
 
 `## [<version>]` is not cosmetic: `npm run check:versions` fails without it, and the GitHub Release
 body is extracted from this heading to the next `## [`. An absent or misspelled heading silently
-degrades the release notes to a bare `Release v<version>`.
+degrades the release notes to a bare `Release v<version>`. While `.github/release-notes-sponsor.md`
+exists, the release job appends it under a rule, so a sponsorship's note closes every release body.
 
 ### Verify, commit, tag
 
@@ -748,7 +749,8 @@ git push origin v<version>
 ```
 
 The tag must be annotated and `v`-prefixed; `release.yml` triggers on `v*` and refuses to proceed if
-the tag string and `package.json` disagree.
+the tag string and `package.json` disagree. Its `lint` job also refuses a tag whose commit `main` does not
+hold, so a tag pushed on an unmerged branch publishes nothing.
 
 Release runs share one concurrency group, which holds the running release and at most one pending run.
 A tag pushed while one release runs and another waits cancels the waiting one, so push the next tag
@@ -765,7 +767,7 @@ flowchart TB
     T --> D
     D --> E[boot-smoke: run the image on amd64 + arm64]
     D --> F[image-scan: Trivy, CRITICAL/HIGH, fixable only]
-    D --> R[release-tags: drop X.Y and latest when a newer release holds them]
+    D --> R[release-tags: drop X.Y and latest when a newer release holds them, and refuse an exact tag that serves another digest]
     E --> G[promote: apply X.Y.Z, X.Y, latest to GHCR + Docker Hub]
     F --> G
     R --> G
@@ -785,7 +787,9 @@ mutable `X.Y` and `latest` channels and is flagged prerelease on GitHub.
 
 For a stable tag, `release-tags` reads which release `X.Y` and `latest` serve on each registry and leaves
 a channel alone when it already serves a newer one, so releasing a patch to an older line or re-running an
-old tag never moves a channel backwards; the exact `X.Y.Z` tag is still applied. A channel it cannot read
+old tag never moves a channel backwards. The exact `X.Y.Z` tag, a prerelease's included, is applied only where
+it is absent or already serves the digest this run built, so a second full run of a published version fails
+before promotion while **Re-run failed jobs**, which keeps the build, still finishes. A channel or tag it cannot read
 fails the release rather than counting as absent; only the registry's own "manifest unknown" answer does.
 `verify-published` then expects only the tags `release-tags` selected. `release-tags` also decides whether
 the GitHub Release is marked Latest: only when this release took every `latest` channel, never for a

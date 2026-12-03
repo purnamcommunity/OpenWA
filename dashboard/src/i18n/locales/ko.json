@@ -50,7 +50,8 @@
     "errorGeneric": "오류가 발생했습니다",
     "unknownError": "알 수 없는 오류",
     "retry": "다시 시도",
-    "copyFailed": "클립보드에 복사할 수 없습니다"
+    "copyFailed": "클립보드에 복사할 수 없습니다",
+    "noDashboardAccess": "이 API 키는 모든 대시보드 페이지에서 차단되었습니다."
   },
   "theme": {
     "light": "라이트",
@@ -388,6 +389,7 @@
     "connecting": "연결하는 중...",
     "invalidKey": "잘못된 API 키입니다",
     "connectionError": "서버에 연결할 수 없습니다. 다시 시도해 주세요.",
+    "sessionNotKept": "키는 확인되었지만 이 브라우저가 세션 쿠키를 저장하지 않았습니다. 대시보드와 API는 같은 사이트에 있거나 같은 출처(origin)에서 제공되어야 합니다.",
     "help": "도움이 필요하신가요?",
     "viewDocs": "문서 보기",
     "footer": "Yudhi Armyndharis와 OpenWA 커뮤니티가 ❤️로 만들었습니다",
@@ -497,7 +499,8 @@
       "preparing": "QR 코드를 준비하는 중...",
       "showQr": "QR 표시",
       "loading": "로딩 중...",
-      "scanToConnect": "QR 코드를 스캔해 연결하세요"
+      "scanToConnect": "QR 코드를 스캔해 연결하세요",
+      "refused": "QR 코드를 사용할 수 없음"
     },
     "details": {
       "title": "세션 상세 정보",
@@ -800,6 +803,16 @@
     "sessionSelect": "세션"
   },
   "apiKeys": {
+    "capabilities": {
+      "accessLabel": "권한 접근",
+      "label": "차단된 권한",
+      "hint": "비어 있음 = 차단 없음",
+      "blockAll": "모두 차단",
+      "clearAll": "모두 지우기",
+      "inherited": "현재 API 키에서 상속된 제한은 제거할 수 없습니다.",
+      "selfLocked": "사용 중인 API 키는 자체 제한을 변경할 수 없습니다.",
+      "unknownStored": "이 키는 모든 권한이 차단되어 있습니다. 저장된 목록에 이 릴리스가 모르는 이름({{names}})이 있기 때문입니다. 이 목록을 변경해 저장하면 여기에 표시된 권한으로 바뀌고, 다른 변경은 저장된 목록을 그대로 둡니다."
+    },
     "title": "API 키",
     "subtitle": "인증 및 접근 제어를 위한 API 키를 관리하세요",
     "createBtn": "API 키 생성",
@@ -871,6 +884,7 @@
       "signedIn": "이 대시보드는 이 키로 로그인되어 있습니다. 역할, IP 주소, 채팅 또는 만료를 변경하면 로그아웃될 수 있습니다."
     },
     "restrictions": {
+      "capabilities": "{{count}}개 차단",
       "none": "없음",
       "ips": "IP: {{count}}",
       "chats": "채팅: {{count}}",
@@ -1269,11 +1283,13 @@
       "exportFailed": "데이터를 내보내지 못했습니다",
       "exportPartialTitle": "백업에 일부 미디어가 누락되었습니다",
       "exportPartial": "첨부 파일 {{count}}개가 내보내기 미디어 한도를 초과하여 플레이스홀더로 저장되었습니다. 메시지는 복원되지만 해당 미디어는 복원되지 않습니다.",
+      "exportIncomplete": "백업이 완료되기 전에 다운로드가 끝나 아무것도 저장되지 않았습니다. 다시 시도하세요.",
       "importFailed": "데이터를 가져오지 못했습니다",
       "importOk": "데이터를 가져왔습니다",
       "importConfirm": "가져오기를 실행하면 현재 데이터가 백업본({{rows}}행)으로 완전히 대체됩니다. 되돌릴 수 없습니다. 계속할까요?",
       "invalidFile": "올바른 OpenWA 데이터 백업 파일이 아닙니다.",
-      "importTooLarge": "백업 파일이 요청 크기 제한을 초과합니다. 서버의 BODY_SIZE_LIMIT을 늘린 후 다시 시도하세요."
+      "importTooLarge": "백업 파일이 요청 크기 제한을 초과합니다. 서버의 BODY_SIZE_LIMIT을 늘린 후 다시 시도하세요.",
+      "importStopped": "가져오기 중에 서버가 중지되어 가져오기가 취소되었으므로 데이터는 변경되지 않았습니다. 서버가 다시 실행되면 같은 파일을 다시 가져오세요."
     },
     "restart": {
       "idleTitle": "설정이 저장되었습니다",
