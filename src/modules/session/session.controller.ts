@@ -634,6 +634,7 @@ export class SessionController {
     return this.sessionService.requestPairingCode(id, dto.phoneNumber);
   }
 
+  @Capability(ApiKeyCapability.SESSIONS_PAIR)
   @Delete(':sessionId/pairing-code')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.NO_CONTENT)

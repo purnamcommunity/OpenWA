@@ -811,6 +811,7 @@ export class MessageController {
     return this.messageService.getMessageReactions(sessionId, chatId, messageId);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/poll-votes')
   @ApiOperation({ summary: 'Get the votes cast on a poll' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -849,6 +850,7 @@ export class MessageController {
     );
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_READ)
   @Get(':chatId/:messageId/comments')
   @ApiOperation({ summary: 'Get replies posted on a community announcement' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
@@ -879,6 +881,7 @@ export class MessageController {
     return this.messageService.getMessageComments(sessionId, chatId, messageId);
   }
 
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
   @Post(':chatId/:messageId/comments')
   @HttpCode(HttpStatus.OK)
   @RequireRole(ApiKeyRole.OPERATOR)

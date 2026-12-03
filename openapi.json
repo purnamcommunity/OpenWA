@@ -753,7 +753,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -2038,7 +2038,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -7292,7 +7292,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -7395,7 +7395,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -7523,7 +7523,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -13740,7 +13740,7 @@
             }
           },
           "403": {
-            "description": "WhatsApp refused the call, the id is not callable, or this session is already on a call. Also returned when the API key's role, session or chat scope, or IP allow-list does not allow this operation.",
+            "description": "WhatsApp refused the call, the id is not callable, or this session is already on a call. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13833,7 +13833,7 @@
             }
           },
           "403": {
-            "description": "VoIP initialization failed, or needs a session restart. Also returned when the API key's role, session or chat scope, or IP allow-list does not allow this operation.",
+            "description": "VoIP initialization failed, or needs a session restart. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -13934,7 +13934,7 @@
             }
           },
           "403": {
-            "description": "The VoIP stack refused the answer. Also returned when the API key's role, session or chat scope, or IP allow-list does not allow this operation.",
+            "description": "The VoIP stack refused the answer. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14036,7 +14036,7 @@
             }
           },
           "403": {
-            "description": "The VoIP stack refused the hang-up, or no call is running. Also returned when the API key's role, session or chat scope, or IP allow-list does not allow this operation.",
+            "description": "The VoIP stack refused the hang-up, or no call is running. Also returned when the API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation.",
             "content": {
               "application/json": {
                 "schema": {
@@ -14119,7 +14119,7 @@
             }
           },
           "403": {
-            "description": "The API key's role, session or chat scope, or IP allow-list does not allow this operation",
+            "description": "The API key's role, session or chat scope, capability blocklist, or IP allow-list does not allow this operation",
             "content": {
               "application/json": {
                 "schema": {
@@ -22952,7 +22952,7 @@
             "type": "string",
             "description": "Caption of this photo",
             "example": "The front door",
-            "maxLength": 1024
+            "maxLength": 4096
           }
         }
       },

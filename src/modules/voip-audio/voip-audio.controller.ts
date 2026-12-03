@@ -1,6 +1,7 @@
 import { Controller, Param, Post, HttpCode, HttpStatus, ServiceUnavailableException } from '@nestjs/common';
+import { ApiKeyCapability } from '../auth/api-key-permissions';
 import { ApiTags, ApiOperation, ApiParam, ApiProperty, ApiResponse } from '@nestjs/swagger';
-import { RequireRole } from '../auth/decorators/auth.decorators';
+import { Capability, RequireRole } from '../auth/decorators/auth.decorators';
 import { ApiKeyRole } from '../auth/entities/api-key.entity';
 import { VoipAudioService } from './voip-audio.service';
 import { VoipAudioTokenService } from './voip-audio-token.service';
@@ -23,6 +24,7 @@ export class AudioTokenResponseDto {
 export class VoipAudioController {
   constructor(private readonly tokens: VoipAudioTokenService) {}
 
+  @Capability(ApiKeyCapability.CALLS_MANAGE)
   @Post('audio-token')
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.OK)

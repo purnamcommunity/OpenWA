@@ -199,7 +199,7 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
     const errors = new SessionErrorStore();
     const restrictions = new SessionRestrictionStore();
     const presence = { clear: jest.fn(), getOwnIntent: jest.fn() };
-    const watchdog = { clear: jest.fn(), start: jest.fn(), stop: jest.fn() };
+    const watchdog = { clear: jest.fn(), markReady: jest.fn(), start: jest.fn(), stop: jest.fn() };
     const projector = {
       holdsInbound: false,
       settleParkedChanges: jest.fn().mockResolvedValue(undefined),
