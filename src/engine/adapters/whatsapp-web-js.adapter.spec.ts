@@ -8785,15 +8785,28 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
     // a phone JID in another, and the two share no digits, so a caller holding its own number
     // cannot recognise its own `@lid`. Poll-vote attribution reads it. The field lives on this
     // read alone — folding it into the shared mapper would add it to the published list payload.
-    const me = { id: { _serialized: '444@c.us' }, number: '444', isMyContact: true, isBlocked: false, isMe: true };
+    const me = {
+      id: { _serialized: '6284440000@c.us' },
+      number: '6284440000',
+      isMyContact: true,
+      isBlocked: false,
+      isMe: true,
+    };
     const { adapter } = readyAdapter({
       getContactById: jest.fn().mockResolvedValue(me),
       pupPage: { evaluate: jest.fn().mockResolvedValue({ rows: [me], failed: 0 }) },
     });
 
-    await expect(adapter.getContactById('444@c.us')).resolves.toMatchObject({ isMe: true });
+    await expect(adapter.getContactById('6284440000@c.us')).resolves.toMatchObject({ isMe: true });
     await expect(adapter.getContacts()).resolves.toEqual([
-      { id: '444@c.us', name: undefined, pushName: undefined, number: '444', isMyContact: true, isBlocked: false },
+      {
+        id: '6284440000@c.us',
+        name: undefined,
+        pushName: undefined,
+        number: '6284440000',
+        isMyContact: true,
+        isBlocked: false,
+      },
     ]);
   });
 
@@ -8802,8 +8815,8 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
   // as a bare phone number downstream.
   it("maps a business contact's verifiedName, which is its only name", async () => {
     const biz = {
-      id: { _serialized: '555@c.us' },
-      number: '555',
+      id: { _serialized: '6285550000@c.us' },
+      number: '6285550000',
       isBusiness: true,
       isMyContact: false,
       isBlocked: false,
@@ -8814,18 +8827,18 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
       pupPage: { evaluate: jest.fn().mockResolvedValue({ rows: [biz], failed: 0 }) },
     });
 
-    await expect(adapter.getContactById('555@c.us')).resolves.toMatchObject({
+    await expect(adapter.getContactById('6285550000@c.us')).resolves.toMatchObject({
       name: undefined,
       pushName: undefined,
       verifiedName: 'The Packing Company',
     });
     await expect(adapter.getContacts()).resolves.toEqual([
       {
-        id: '555@c.us',
+        id: '6285550000@c.us',
         name: undefined,
         pushName: undefined,
         verifiedName: 'The Packing Company',
-        number: '555',
+        number: '6285550000',
         isMyContact: false,
         isBlocked: false,
       },
@@ -11296,8 +11309,11 @@ describe('WhatsAppWebJsAdapter sync progress', () => {
   };
   const syncEvaluates = (client: SyncClient): number =>
     (client.pupPage.evaluate.mock.calls as unknown[][]).filter(call => call[1] === 'openwaOnSyncProgress').length;
+  // Upstream's mute bridge exposes a binding of its own on ready, so the sync binding is picked by name.
+  const syncBindings = (client: SyncClient): unknown[][] =>
+    (client.pupPage.exposeFunction.mock.calls as unknown[][]).filter(call => call[0] === 'openwaOnSyncProgress');
   const push = (client: SyncClient, snapshot: unknown): void =>
-    ((client.pupPage.exposeFunction.mock.calls as unknown[][])[0][1] as (s: unknown) => void)(snapshot);
+    (syncBindings(client)[0][1] as (s: unknown) => void)(snapshot);
 
   it('is null before the line is ready', () => {
     const { adapter } = setup();
@@ -11317,7 +11333,7 @@ describe('WhatsAppWebJsAdapter sync progress', () => {
     client.emit('ready');
     await flush();
     expect(syncEvaluates(client)).toBe(2);
-    expect(client.pupPage.exposeFunction).toHaveBeenCalledTimes(1);
+    expect(syncBindings(client)).toHaveLength(1);
 
     await adapter.destroy();
   });
