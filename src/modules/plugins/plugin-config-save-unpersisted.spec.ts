@@ -100,7 +100,7 @@ describe('PluginsService plugin changes when registry.json cannot be written', (
       enabledByOperator: false,
     });
     // One stand-in for every host port the paths below reach (search registry, conversation store).
-    const port = { unregister: jest.fn(), releaseTakeovers: jest.fn().mockResolvedValue(undefined) };
+    const port = { unregister: jest.fn(), deleteForPlugin: jest.fn().mockResolvedValue(undefined) };
     loader = new PluginLoaderService(configService, new HookManager(), storage, {
       get: jest.fn().mockReturnValue(port),
     } as unknown as ModuleRef);
@@ -137,8 +137,8 @@ describe('PluginsService plugin changes when registry.json cannot be written', (
     expect(onDisk().getPluginSessionConfig('p1')).toBeNull();
   });
 
-  it('answers an activation it cannot store as a server error, not a client error', () => {
-    expect(() => service.updateSessions('p1', ['*'])).toThrow(InternalServerErrorException);
+  it('answers an activation it cannot store as a server error, not a client error', async () => {
+    await expect(service.updateSessions('p1', ['*'])).rejects.toThrow(InternalServerErrorException);
     expect(plugin.activeSessions).toEqual(['s1']);
     expect(onDisk().getPluginSessions('p1')).toEqual(['s1']);
   });

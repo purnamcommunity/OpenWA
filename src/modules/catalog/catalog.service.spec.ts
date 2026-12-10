@@ -45,7 +45,9 @@ describe('CatalogService', () => {
       assertSendAllowed: jest.fn().mockResolvedValue(undefined),
       recordSendSuccess: jest.fn(),
       recordSendFailure: jest.fn(),
-      rememberResolvedNumber: jest.fn(),
+      // The stored write of a pairing, which a send must not wait for.
+      rememberResolvedNumber: jest.fn(() => new Promise<void>(() => undefined)),
+      noteResolvedNumber: jest.fn(),
       ...pacing,
     };
     return {
@@ -135,6 +137,21 @@ describe('CatalogService', () => {
       expect(sendProduct).toHaveBeenCalledWith('628123@c.us', 'prod-1', 'Back in stock!');
     });
 
+    // Baileys reads a group by its exact server, and sent one written `@G.US` as a one-to-one message.
+    it('paces and sends a product to a group written in upper case under the id WhatsApp writes', async () => {
+      const sendProduct = jest.fn().mockResolvedValue(sent);
+      const { svc, pacing } = makeService({ sendProduct });
+
+      await svc.sendProduct('s1', '120363401234567890@G.US', 'prod-1');
+
+      // Pacing also reads the chat's history under the id as written, where an earlier version filed its sends.
+      expect(pacing.assertSendAllowed).toHaveBeenCalledWith('s1', '120363401234567890@g.us', {
+        untilSettled: true,
+        writtenAs: '120363401234567890@G.US',
+      });
+      expect(sendProduct).toHaveBeenCalledWith('120363401234567890@g.us', 'prod-1', undefined);
+    });
+
     // A product card is a chat send like any other, so a moderation plugin that polices every chat
     // send must be able to stop it too.
     it('answers the id and the time of the message, and nothing else the engine result names', async () => {
@@ -149,7 +166,21 @@ describe('CatalogService', () => {
         timestamp: 1_700_000_101,
       });
       // Pacing is told all the same, so the next send to the written id is not read as a new conversation.
-      expect(pacing.rememberResolvedNumber.mock.calls).toEqual([['s1', '5511987654321@c.us', '551187654321@c.us']]);
+      expect(pacing.noteResolvedNumber.mock.calls).toEqual([['s1', '5511987654321@c.us', '551187654321@c.us']]);
+    });
+
+    it('answers a delivered send while pacing is still storing the number it went to', async () => {
+      const sendProduct = jest
+        .fn()
+        .mockResolvedValue({ id: 'OUT-1', timestamp: 1_700_000_101, resolvedChatId: '551187654321@c.us' });
+      const { svc } = makeService({ sendProduct });
+      // A write a restore holds never answers here; the send's own steps all settle before the next turn.
+      const nextTurn = new Promise(resolve => setImmediate(() => resolve('still waiting')));
+
+      await expect(Promise.race([svc.sendProduct('s1', '5511987654321@c.us', 'prod-1'), nextTurn])).resolves.toEqual({
+        id: 'OUT-1',
+        timestamp: 1_700_000_101,
+      });
     });
 
     it('offers the product send to message:sending and sends nothing when a plugin vetoes it', async () => {

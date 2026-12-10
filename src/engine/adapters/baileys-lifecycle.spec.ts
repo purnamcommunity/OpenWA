@@ -481,7 +481,7 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       (engine: BaileysLifecycle) =>
         (engine as unknown as { handleRemoteLoggedOut(): Promise<void> }).handleRemoteLoggedOut(),
     ],
-  ])('detaches all 18 socket event listeners before end() and destroys the proxy agent on %s', async (_name, stop) => {
+  ])('detaches all 20 socket event listeners before end() and destroys the proxy agent on %s', async (_name, stop) => {
     const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
     const sock = makeFakeSock();
     const { engine, createdAgents } = await initLifecycleWithSocks([sock]);
@@ -489,12 +489,111 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
 
     await stop(engine);
 
-    expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(18);
+    expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(20);
     expect(sock.end).toHaveBeenCalledWith(undefined);
     const lastDetachOrder = Math.max(...sock.removeAllListenersSpy.mock.invocationCallOrder);
     expect(lastDetachOrder).toBeLessThan(sock.end.mock.invocationCallOrder[0]);
     expect(createdAgents[0].destroy).toHaveBeenCalledTimes(1);
     rmSpy.mockRestore();
+  });
+
+  it('hands the first-sync chat states the buffer still holds to the store before it detaches', async () => {
+    const sock = makeFakeSock();
+    const { engine, upsertChats } = await initLifecycleWithSocks([sock]);
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    const release = jest.fn(() => sock.ev.emit('chats.update', [update]));
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: release });
+    sock.removeAllListenersSpy.mockClear();
+
+    await engine.disconnect();
+
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(upsertChats).toHaveBeenCalledWith([update]);
+    expect(release.mock.invocationCallOrder[0]).toBeLessThan(
+      Math.min(...sock.removeAllListenersSpy.mock.invocationCallOrder),
+    );
+  });
+
+  it('still detaches every listener when the buffer cannot release them, and says so', async () => {
+    const sock = makeFakeSock();
+    const warn = jest.fn();
+    const logger = { log: jest.fn(), warn, error: jest.fn(), debug: jest.fn() };
+    const { engine } = await initLifecycleWithSocks([sock], { logger } as unknown as Partial<BaileysLifecycleHost>);
+    Object.assign(sock.ev, {
+      releaseFirstSyncChatUpdates: () => {
+        throw new Error('buffer gone');
+      },
+    });
+    sock.removeAllListenersSpy.mockClear();
+
+    await engine.disconnect();
+
+    expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(20);
+    expect(warn).toHaveBeenCalledWith('Could not keep the chat states of the first sync', {
+      error: 'buffer gone',
+    });
+  });
+
+  it('hands the dated app-state actions to the store, and settles the deletions of a sync whose end goes unheard', async () => {
+    const noteSyncAction = jest.fn();
+    const settleSyncedDeletions = jest.fn();
+    const endSyncActions = jest.fn();
+    const sock = makeFakeSock();
+    const { engine } = await initLifecycleWithSocks([sock], { noteSyncAction, settleSyncedDeletions, endSyncActions });
+    const action = { type: 'deleteChat', id: '628111@s.whatsapp.net', at: 1_765_000_000_123, initial: true };
+
+    sock.ev.emit('openwa.sync-action', action);
+    sock.ev.emit('openwa.sync-actions.done', {});
+
+    expect(noteSyncAction).toHaveBeenCalledWith(action);
+    expect(settleSyncedDeletions).toHaveBeenCalledTimes(1);
+    expect(endSyncActions).not.toHaveBeenCalled();
+    // A stop ends the socket before the resync that is still running reports its end.
+    await engine.disconnect();
+    expect(endSyncActions).toHaveBeenCalledWith(true);
+    expect(sock.removeAllListenersSpy).toHaveBeenCalledWith('openwa.sync-action');
+    expect(sock.removeAllListenersSpy).toHaveBeenCalledWith('openwa.sync-actions.done');
+  });
+
+  it("drops what a refused link's app-state sync left pending, settling none of it", async () => {
+    const endSyncActions = jest.fn();
+    const sock = makeFakeSock();
+    const { engine } = await initLifecycleWithSocks([sock], { endSyncActions });
+
+    await engine.logout({ refusedLink: true });
+
+    expect(endSyncActions).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps nothing of a refused link's first sync: none of its account's chat states reaches the store", async () => {
+    const sock = makeFakeSock();
+    const { engine, upsertChats } = await initLifecycleWithSocks([sock]);
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: jest.fn(() => sock.ev.emit('chats.update', [update])) });
+
+    await engine.logout({ refusedLink: true });
+
+    expect(upsertChats).not.toHaveBeenCalledWith([update]);
+  });
+
+  it('tells the store when WhatsApp linked this device, from the identity the pairing stored in the credentials', async () => {
+    const setLinkedAt = jest.fn();
+    const sock = makeFakeSock();
+    const details = Uint8Array.of(1, 2, 3);
+    const account = { details };
+    sock.authState.creds.account = account;
+    const { engine } = await initLifecycleWithSocks([sock], { setLinkedAt });
+    const decode = jest.fn(() => ({ timestamp: 1_765_180_000 }));
+    (engine as unknown as { lib: unknown }).lib = { ...BaileysLib, proto: { ADVDeviceIdentity: { decode } } };
+
+    sock.ev.emit('connection.update', { connection: 'open' });
+
+    expect(decode).toHaveBeenCalledWith(details);
+    expect(setLinkedAt).toHaveBeenLastCalledWith(1_765_180_000_000);
+    // Credentials that hold no device identity name no link time.
+    sock.authState.creds.account = {};
+    sock.ev.emit('connection.update', { connection: 'open' });
+    expect(setLinkedAt).toHaveBeenLastCalledWith(undefined);
   });
 
   it('ignores stale socket connection.update and ws events, and ignores non-close updates during intentionalClose', async () => {
@@ -717,7 +816,7 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       expect(engine.getStatus()).toBe(EngineStatus.FAILED);
       expect(engine.sock).toBeNull();
       expect(onError).toHaveBeenCalledTimes(1);
-      expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(18);
+      expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(20);
       expect(sock.end).toHaveBeenCalledWith(undefined);
       const lastDetachOrder = Math.max(...sock.removeAllListenersSpy.mock.invocationCallOrder);
       expect(lastDetachOrder).toBeLessThan(sock.end.mock.invocationCallOrder[0]);

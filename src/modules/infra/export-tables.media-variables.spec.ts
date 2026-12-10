@@ -2,6 +2,7 @@ import 'reflect-metadata';
 import { randomUUID } from 'crypto';
 import { DataSource } from 'typeorm';
 import { InfraDataService } from './infra-data.service';
+import * as exportSnapshot from './export-snapshot';
 import { readExport } from '../../../test/helpers/read-export';
 import { EXPORT_TABLES } from './export-tables';
 import { Session, SessionStatus } from '../session/entities/session.entity';
@@ -21,6 +22,7 @@ import { IntegrationDeliveryFailure } from '../integration/entities/integration-
 import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import * as templateRender from '../../common/utils/template-render';
 import { renderTemplate } from '../../common/utils/template-render';
 
@@ -41,6 +43,7 @@ const entities = [
   IntegrationDeliveryFailure,
   StatusUpdate,
   AutomationRule,
+  PacingChatSpelling,
   SendIdempotencyKey,
 ];
 
@@ -329,19 +332,23 @@ describe('real SQLite export reads templated batch payloads', () => {
     process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES = '100';
     const kept = await seedBatch(1);
     const deleted = await seedBatch(2);
-    // The writes start when the export prepares its first read of the table, on any connection.
+    // The writes start when the export first reads the table.
     let written: Promise<string> | undefined;
-    const connection = (ds.driver as unknown as { databaseConnection: object }).databaseConnection;
-    const proto = Object.getPrototypeOf(connection) as { prepare: (sql: string) => unknown };
-    const prepare = proto.prepare;
-    const spy = jest.spyOn(proto, 'prepare').mockImplementation(function (this: unknown, sql: string) {
-      if (sql.startsWith('SELECT id, "created_at"')) {
-        written ??= ds
-          .getRepository(MessageBatch)
-          .delete({ id: deleted })
-          .then(() => seedBatch(3));
-      }
-      return prepare.call(this, sql);
+    const open = exportSnapshot.openExportSnapshot;
+    const spy = jest.spyOn(exportSnapshot, 'openExportSnapshot').mockImplementation(async (...args) => {
+      const snapshot = await open(...args);
+      return {
+        ...snapshot,
+        scan: async (sql: string, rows: number) => {
+          if (sql.startsWith('SELECT id, "created_at"')) {
+            written ??= ds
+              .getRepository(MessageBatch)
+              .delete({ id: deleted })
+              .then(() => seedBatch(3));
+          }
+          return snapshot.scan(sql, rows);
+        },
+      };
     });
     try {
       const dump = await readExport(service.exportData());

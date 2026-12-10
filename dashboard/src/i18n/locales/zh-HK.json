@@ -221,6 +221,13 @@
     "today": "今天",
     "switchSession": "切換工作階段",
     "searchMessages": "搜尋訊息",
+    "alerts": {
+      "toggle": "此工作階段的新訊息提示",
+      "blocked": "此網站的通知已被封鎖，因此只會播放提示音。請在瀏覽器的網站設定中允許通知，以查看是誰傳來的訊息。",
+      "unsupported": "此瀏覽器無法顯示通知，因此只會播放提示音。",
+      "insecure": "瀏覽器通知需要透過 HTTPS 或在 localhost 上開啟控制面板，因此只會播放提示音。"
+    },
+    "tooManySubscriptions": "部分即時更新和提示缺失：此金鑰允許的聊天清單對單一連線來說過長。請縮短清單，或關閉其他工作階段的提示。",
     "clearSearch": "清除搜尋",
     "filters": {
       "label": "篩選聊天",
@@ -713,6 +720,7 @@
       "presence.update": "已訂閱的聊天上線、正在輸入或離線時",
       "event.response": "嘉賓回覆 WhatsApp 活動邀請時（參加、不參加、可能參加）（僅限 Baileys）",
       "poll.vote": "有人在投票中選擇或取消選項時",
+      "chat.update": "聊天被設為靜音、取消靜音、封存或取消封存時",
       "group.join": "有成員加入或被加入群組時",
       "group.leave": "有成員退出或被移出群組時",
       "group.update": "群組名稱、描述或設定變更時",
@@ -877,7 +885,9 @@
       "restricted": "已選 {{count}} 個",
       "save": "儲存",
       "choose": "選擇工作階段",
-      "leaveAll": "保留為全部工作階段"
+      "leaveAll": "保留為全部工作階段",
+      "tooMany": "工作階段過多（{{count}}）：一個金鑰最多可列出 {{max}} 個。",
+      "invalid": "不是金鑰可以包含的工作階段 ID：{{value}}。請取消勾選。"
     },
     "edit": {
       "title": "編輯金鑰存取權限",
@@ -894,7 +904,12 @@
     "ips": {
       "label": "允許的 IP 位址（選填）",
       "hint": "每行一個 IP 位址或 CIDR 範圍。留空則接受任何位址。",
-      "invalid": "不是 IPv4 位址或 CIDR 範圍：{{value}}"
+      "invalid": "不是 IPv4 位址或 CIDR 範圍：{{value}}",
+      "ownCreateHint": "每行一個 IP 位址或 CIDR 範圍，須在目前 API 金鑰的清單之內。留空則沿用該清單。",
+      "ownCreateNamedHint": "每行一個 IP 位址或 CIDR 範圍，須在目前 API 金鑰的清單之內。該清單超出新金鑰可沿用的長度，因此此欄不能留空。",
+      "ownEditHint": "每行一個 IP 位址或 CIDR 範圍，須在目前 API 金鑰的清單之內。此金鑰的清單不能留空。",
+      "outsideOwn": "不在目前 API 金鑰的清單之內：{{value}}",
+      "tooMany": "IP 位址和範圍過多（{{count}}）：一個金鑰最多可列出 {{max}} 個。"
     },
     "chats": {
       "label": "聊天存取（選填）",
@@ -907,7 +922,10 @@
       "label": "到期時間（選填）",
       "hint": "使用此瀏覽器的時區。留空則金鑰永不過期。",
       "clear": "移除到期時間",
-      "invalid": "請填寫不晚於 9999 年的完整日期和時間，或清空此欄位使金鑰永不過期。"
+      "invalid": "請填寫不晚於 9999 年的完整日期和時間，或清空此欄位使金鑰永不過期。",
+      "ownCreateHint": "使用此瀏覽器的時區，不得晚於目前 API 金鑰的到期時間。留空則沿用該到期時間。",
+      "ownEditHint": "使用此瀏覽器的時區，不得晚於目前 API 金鑰的到期時間。無法移除此金鑰的到期時間。",
+      "ownInvalid": "請填寫不晚於目前 API 金鑰到期時間的完整日期和時間。"
     }
   },
   "logs": {

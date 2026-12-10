@@ -7,20 +7,175 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Upgrade notes (behavior changes)
-
-- An ADMIN key with blocked capabilities (`deniedPermissions`) is refused with `403` when it revokes or deletes a key that does not carry all of its limits, clears or widens its own `allowedIps`, clears or extends its own `expiresAt`, or creates or updates a key that reaches outside either. A key it creates takes its IP list and expiry when the request names none. Keys that block no capability are unaffected.
-- An id or number with a leading 0 or more than 20 digits is refused with `400` wherever a request names a person (group participants and membership requests, a channel admin to demote or a new owner, `mentions`, contact block and addressbook writes); Baileys passed them on, so a request naming one alongside valid ids now fails as a whole.
-
 ### Added
 
-- whatsapp-web.js: a warning when an inbound message reaches the gateway more than 60 s after it was sent (`action: inbound_message_late` with `lagSeconds`, then `inbound_messages_late` with `count` and `maxLagSeconds`, at most one line a minute), so a session that receives its messages late while it still reads connected leaves a trace ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174)).
-- whatsapp-web.js: every change of WhatsApp Web's own connection state is logged (`action: wa_state_changed` with `state`), which tells a dropped connection from a page that held messages while connected ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174))
-- MCP: five tools manage message templates with the fields, length caps and OPERATOR role of the REST routes: `TemplateFindAll` and `TemplateFindOne` on the default read-only mount (25 to 27 tools), and `TemplateCreate`, `TemplateUpdate` and `TemplateDelete` on a write mount (53 to 58) ([#2200](https://github.com/rmyndharis/OpenWA/issues/2200)). Thanks @saraivaruas.
+- Dashboard: Chats can announce new incoming messages with a tone and a browser notification, turned on per session with the bell in the chat list header; a click opens the message in its session ([#2233](https://github.com/rmyndharis/OpenWA/issues/2233)). Thanks @nniejadlik.
+- WebSocket: `unsubscribe` takes an optional `events` list and then leaves only the rooms of those events; with `events` absent, `null` or empty it still leaves every room of the session.
+- Report a chat's mute and archive changes as a `chat.update` webhook and WebSocket event on both engines, with a `changedAt` time to order two updates that arrive out of order; the JavaScript, Python, Go and Java SDKs list the event name.
 
 ### Changed
 
-- whatsapp-web.js: a new browser profile stores IndexedDB in LevelDB instead of the SQLite backend Chrome for Testing selects, where one long write held inbound messages back for every chat ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174))
+- Baileys engine: `@whiskeysockets/baileys` 7.0.0-rc14 to 7.1.1 and `libsignal` 6.0.0 to 7.0.0; the media stream, media signal and app-state patches are removed, as the library carries those fixes. Thanks @Purushotham-Prajapati-24.
+- Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` after a minute, with nothing sent and a keyed send's `Idempotency-Key` freed.
+- Baileys: editing or deleting a channel message waits for WhatsApp's acknowledgement, answering `403` when WhatsApp refuses it and `503` when none arrives within a minute; deleting a post the gateway holds no server id of, such as one made before this version, answers `503` without sending anything.
+- Baileys: `scripts/patch-baileys-ciphertext-retry.js` lets a message that decrypts only on a retry update its chat and report its RSVP, which 7.1.1 skips as a repeat.
+- Baileys: `scripts/patch-baileys-status-ack.js` replaces the `<status>` handler the library now registers, keeping one plain ack for every outcome.
+- Baileys: `scripts/patch-baileys-sync-actions.js` passes on the date of each app-state chat action and the messages a chat deletion covered, which 7.1.1 drops.
+
+### Fixed
+
+- Baileys: an RSVP from the event's own poster, the account's answer from its phone included, is reported as `event.response`; it was dropped in a 1:1 chat, and in a group when the RSVP did not name its poster.
+- Baileys: the mute and pin a newly linked account syncs for a chat its recent history does not carry are kept, and so is its archive while the account keeps chats archived; the chat is listed with them.
+- Baileys: a chat's mute, archive or pin change made while linking still synced is applied at once, not held until the chat's history arrives.
+- Baileys: a chunk of a full history sync no longer overwrites a chat's newer mute, archive or pin.
+- whatsapp-web.js: a chat deleted on the phone or through the API no longer comes back as an empty chat in the chat list.
+- Baileys: a chat deleted on the phone while the session was unlinked is no longer listed after it links again.
+- Baileys: a chat deletion is dated by the newest message it removed, so a message sent after it re-creates the chat however late it arrives.
+
+### Security
+
+- Baileys: a Signal session opened, closed or pruned is no longer printed to the process output.
+- Baileys: a retry receipt is answered only with a message the account sent.
+- Baileys: the server's certificate is verified in the Noise handshake.
+- Baileys: a downloaded media file is checked against its MAC and fetched from WhatsApp media hosts only, redirects included; a file that fails the check or is cut short is not delivered with its message.
+- Baileys on Windows: a backslash in a key id is mapped in the auth file name like a slash.
+- Override `unzipper` to `^0.12.5` (0.12.5 installed), closing GHSA-2756-j7rr-9464, a path traversal on archive extraction; `whatsapp-web.js` 1.34.8 pins 0.12.3 for its `RemoteAuth` strategy, which OpenWA does not use.
+
+## [0.36.0] - 2026-12-08
+
+### Upgrade notes (behavior changes)
+
+- Uninstalling a plugin deletes its conversation mappings with its storage, where it kept their chat ids with no way left to remove them; an adapter that keeps its chat links only in `ctx.mappings` links each chat again after a reinstall.
+- Plugins: the `message:sending`, `message:persisted` and `message:failed` hooks get a send's chat id as it is filed, and so do `message:sending` for an edit's chat and `message:sending` and `message:failed` for a forward's source chat (trimmed and in lower case, a phone, privacy, group, channel or broadcast id without anything after a `:`, a phone or privacy id also without the `.0` agent suffix, and a hosted one as its account's `<n>@c.us` or `<n>@lid`), where they got the id as the request wrote it.
+- Bulk messages: each `messages[].chatId` is kept, and reported in the batch status, in the form a send first files it under, so entries that differ only in letter case or in a suffix the send drops, and a hosted id and its account's `@c.us` or `@lid` id, collapse as exact duplicates. A message to a number WhatsApp holds under other digits is filed under those digits, or on whatsapp-web.js under the contact's privacy id when WhatsApp answers only that, while its status entry keeps the requested number.
+- Messages: a send to an id in upper case, with a suffix after a `:`, with the `.0` agent suffix or in its hosted form is filed under the id WhatsApp writes, where an earlier version filed it under the id as written. Read such a chat's history by that id; the messages an earlier version sent stay where it filed them, and send pacing does not count those left under a `.0` id as history of the number.
+- whatsapp-web.js: a send to a phone, privacy, group, channel or broadcast id with a suffix after a `:` that WhatsApp Web refuses, such as `<n>:abc@c.us` or `<id>:5@g.us`, or to a hosted id without its `:99`, or to a phone or privacy id that repeats the `.0` agent suffix, such as `<n>.0.0.0@c.us`, goes to the chat the id names, as on Baileys, where it answered `400`, and so do an action on that chat or one of its messages, a read of its history or labels, a label change and a typing state; one naming an account, group or channel WhatsApp Web refuses still answers `400`.
+- API keys: a key restricted to `<n>@c.us` or `<n>@lid` reaches `<n>.0@c.us` or `<n>.0@lid`, the `.0` written once or more, which name the same account, where it was refused with `403`.
+- Contacts and messages: a phone id with a `.` or `_` in its user part besides the `.0` agent suffix, such as `62.812.3456.7890@c.us` or `<n>.1@c.us`, names no number: the number check and a Baileys send answer `400`, the LID and phone lookups `null`, and a contact card carries an empty `waid`. Write the number in digits only, such as `6281234567890@c.us`.
+- Plugins: each start and each data import hands back a loaded plugin's takeovers in any session it no longer runs on, no instance of it binds and no other node still holds on a live lease once `SESSION_LEASE_TTL_MS` has passed, as an earlier version left them or a backup restores them, so those chats go back to the bot; a global plugin, and one that is not loaded, keep theirs. An earlier version wrote a narrower session list for a plugin that had none recorded, at a restart, a data import or an instance change with a session-restricted key, and that list is kept: before upgrading, read `activeSessions` in `GET /api/plugins/:id`, and to keep such a plugin and its takeovers on every session, send `PUT /api/plugins/:id/sessions` with `{"sessions": ["*"]}`.
+- Plugins: a chat a plugin had taken over stays with the bot when the plugin comes back to its session, as when an instance moves away and back or `PUT /api/plugins/:id/sessions` drops the session and adds it again.
+- Plugins: a takeover held by a plugin not installed on the gateway running the session, as one a version before 0.25.0 left at an uninstall, no longer keeps the other plugins from its chat; one held by a plugin installed but not running still does.
+- Plugins: the conversation mappings an earlier version left at an uninstall count again once that plugin is installed again; install and uninstall it to delete them.
+- Integrations: a restart or a data import keeps a plugin with no recorded session activation, as after a reinstall, on every session and adds its enabled instances' sessions, where it narrowed the plugin to those sessions; an import that restores no enabled all-sessions instance of such a plugin that had one leaves it only on the sessions its restored enabled instances bind, as deleting its all-sessions instances does.
+- Integrations: an instance update or delete answers `409` and changes nothing while its plugin is installed but not loaded with its sessions or config recorded, where one without config was carried out and the plugin loaded again still bound to the instance's session and config.
+- Integrations: an instance create, update, secret regeneration or delete sent while `POST /api/infra/import-data` runs waits for the import to end and rebind its plugins, then acts on the instances it left; an update, regeneration or delete of one the restore dropped, or moved off the key's sessions, answers `404`.
+- Integrations: an instance create, update or delete whose plugin binding the database cannot serve answers `503` and puts the instance back as it was, or says that it could not, where it answered success with the binding applied only at the next start, and for a delete never retired.
+- Plugins: on PostgreSQL, a `PUT /api/plugins/:id/sessions` sent while `POST /api/infra/import-data` runs that takes a plugin off a session where it holds a taken-over chat waits for the restore to commit, at most `DATABASE_STATEMENT_TIMEOUT_MS`, before it answers.
+- Plugins: a config change that moves a host key while `POST /api/infra/import-data` runs holds the plugin's ingress routes, event dispatch and outbound requests until the restore has ended and the secrets that inherit the key are stripped.
+- API keys: `allowedIps` holds at most 2000 entries, as `allowedChats` does; a create or update with more answers `400`, and the dashboard's key form names the limit before sending. A key that already holds more keeps working, and the startup log names it in a warning (`api_key_list_over_limit`); `PUT /api/auth/api-keys/:id` replaces its list only with one of 2000 entries or fewer. A key with blocked capabilities that holds more must name `allowedIps` for a key it creates, which cannot take its list, and the dashboard's key form asks for one.
+- API keys: `allowedSessions` holds at most 2000 entries, as `allowedIps` and `allowedChats` do; a create or update with more answers `400`, and the dashboard's key form names the limit before sending. A key that already holds more keeps working, and the startup log names it as for `allowedIps`; `PUT /api/auth/api-keys/:id` replaces its list only with one of 2000 entries or fewer.
+- PostgreSQL: a database restore and a session delete no longer run at once, where they could deadlock and fail either one: a restore asked for while a session is being deleted answers `409` (`IMPORT_SESSION_DELETE_RUNNING`), and a delete asked for while a restore replaces the database answers `503`; retry either.
+- PostgreSQL: a data import and the takeover of a lapsed node's session could deadlock and fail either one. No such session is taken over while an import replaces the database now: a stop or delete of it answers `503`, a start does too unless the import ends while it still waits, and the takeover sweep tries again.
+- Data export: an export that prepares for more than 20 s sends a space first, so a later failure cuts the connection instead of answering with a status. The 60-minute limit cuts it too: `503` `EXPORT_TIMED_OUT` is gone.
+- Baileys: on SQLite with the data database in WAL mode, a session start whose read of its stored chats takes more than 10 s goes on without them, as on PostgreSQL, and the chat list fills as messages arrive, where the read held the whole gateway until it ended.
+
+### Fixed
+
+- SQLite: with the data database in WAL mode (the default), statistics, search, message lists, media downloads, batch status and the chat list after a restart read message rows on a worker thread, where the dashboard's statistics over a large history on a slow disk held the whole gateway for minutes.
+- SQLite: with the data database in WAL mode, receipts, reactions, edits, deletes, history syncs, chat purges, session deletes, data restores and the chat media retention purge read the message and payload rows they change on a worker thread first.
+- SQLite: the delivery failure, outbox, dead letter and ingress prunes and the chat media retention purge go through their rows in statements bounded by payload bytes, like the message prunes.
+- SQLite: with the data database in WAL mode, webhook deliveries, the sweep of stranded deliveries and webhook redrives read their stored rows, inline media included, on a worker thread first.
+- SQLite: a message edited or deleted no longer reads the payload of every other open webhook delivery of its session.
+- Webhooks: a message edited or deleted finds what the engine reported for its failed deliveries by index, where it read every outbox row.
+- Data export: while it prepares for more than 20 s, as with a large history on a slow disk, it sends spaces between the document's tokens, so a proxy or a browser waiting for bytes no longer gives the download up.
+- Data export: a Baileys unlink whose rows are cleared while the export opens no longer leaves the previous account's rows in the archive.
+- Sessions: on SQLite, a session delete, message retention and a chat clear remove rows that keep large media inline in smaller statements, and a chat clear pauses between them, so they no longer hold the gateway for long.
+- whatsapp-web.js: a browser closed while the WhatsApp Web page loads no longer leaves an unhandled promise rejection.
+- whatsapp-web.js: a browser handed over after its session was torn down mid-launch is killed, where it kept running and the next start was refused as already running.
+- Data export: on SQLite the database is read on a worker thread, so an export of a large history no longer holds the gateway for seconds at a time.
+- Data export: outside WAL mode the database copy is written in smaller steps while the disk is slow, so a step no longer holds the gateway for seconds.
+- Sessions: a liveness probe that failed while the gateway itself was held up (a long synchronous database read, a suspended host) no longer counts against the session, where two of them disconnected a healthy one.
+- Send pacing: the number WhatsApp resolved a written one to is kept across restarts, in the data database and its backup, where after a restart the next send to the written number could count as a new conversation; so is an id an earlier version filed sends under as written. One the database refuses is kept and stored once it answers.
+- Sessions: a stop whose record PostgreSQL cancels on the statement timeout, as while a data import holds the session row, answers `503` where it answered `500`.
+- PostgreSQL: any other request that had not acted yet when the database canceled its statement past `DATABASE_STATEMENT_TIMEOUT_MS`, as an integration instance change waiting for another gateway's data import, answers the retryable `503` where it answered `500`.
+- PostgreSQL: a request whose transaction the database aborted on a deadlock answers the retryable `503` where it answered `500`.
+- PostgreSQL: a write the gateway keeps while the database is away, as a received message or a chat purge, is kept too when the database aborts it on a deadlock, and tried again, where it was dropped at once or given up after three deadlocks.
+- PostgreSQL: a write the gateway keeps while the database is away, as a received message or its receipt, a session's status or a chat purge, is kept too when the database cancels it past `DATABASE_STATEMENT_TIMEOUT_MS`, where it was dropped at once or after three canceled retries. While a data import runs, a canceled retry counts against nothing, though what has an age limit, as a received message, is still given up at that age; with no import running, a write whose retries are canceled for an hour is given up within three more tries.
+- PostgreSQL: a message whose webhook lookup or commit the database cancels past `DATABASE_STATEMENT_TIMEOUT_MS` is tried once more, where it was stored without its webhook outbox rows.
+- PostgreSQL: a date before year 1 or past year 9999 is read as UTC on a host in another time zone, like any other date, where it was read in the host's zone.
+- PostgreSQL: a server, database or role whose default `DateStyle` is not ISO no longer has every timestamp read as null: each connection sets the ISO style along with its time zone.
+- Integrations: on PostgreSQL, an ingress event whose read the database cancels past `DATABASE_STATEMENT_TIMEOUT_MS` is read again when the reconcile walk comes back to it, where it was set aside for an hour.
+- Webhooks: on PostgreSQL, a stranded delivery whose read the database cancels past `DATABASE_STATEMENT_TIMEOUT_MS` is read again by the next sweep, where it was left out for an hour.
+- Recovery: a kept write that left the queue while a try of it was failing, as when its session was deleted meanwhile, no longer stays in memory until the gateway stops.
+- Recovery: a newer refused write of the same row or chat that replaces a kept one goes on with its failed and canceled tries, where each replacement counted afresh and a write that kept failing for a reason of its own was never given up.
+- Recovery: what the shutdown pass leaves in the journal for the next start is no longer tried once the pass's budget is spent, where a pass still under way, or the shutdown pass behind it, counted the database closing under it and could give up a kept change and take it out of the journal.
+- Recovery: a pass counts a kept write's failure once, however many of its steps fail, where a kept revoke or edit whose outbox step failed for a reason of its own was counted for that step and again for its try, three times in the first pass after an outage, and could be given up in that one pass, leaving a revoked message's text in the API, and the text from before the change in its pending webhook deliveries.
+- Recovery: a kept write given up while a try of it is under way is logged as lost only if that try fails or has not ended by exit, where it was logged as lost though the try stored it.
+- Sessions: a session row write the database refuses right after a kept write of the same column landed, before the session's claim is handed back or at start, is kept until it lands, where it was dropped unwritten.
+- Integrations: shutdown waits up to a second for an ingress retention prune under way, where on PostgreSQL its statement was cut when the database closed and logged an error.
+- Chats: when two clears or deletes of the same chat overlap, the removal kept to run later goes up to the later of their cutoffs, where the one ending last could leave in the API the messages the other removed.
+- Chats: a kept removal of a cleared chat's messages gets its try in the shutdown pass and none after it, where on PostgreSQL the database closing under it counted against it and could give it up, leaving those messages in the API after the restart.
+- Data import: a `409` raised after `stopOrphans` had stopped engines now names them, any whose teardown failed, and the starts and relaunches it cancelled.
+- whatsapp-web.js: the `400` for a refused group, privacy or channel id, or a chat id written without its server, no longer explains the format of a phone id, which only a phone id needs.
+- Channels: both channel reads answer `404` again for an id that is not a channel id, without asking the engine (whatsapp-web.js answered `400` for a bare id), and every channel route takes `@newsletter` in any case.
+- whatsapp-web.js: the phone lookup answers a privacy id written in upper case or with a device suffix with its account's phone, where one in upper case or with a suffix WhatsApp Web refuses answered `null`.
+- whatsapp-web.js: channel admin demote and ownership transfer answer `400` for an id WhatsApp Web refuses.
+- Plugins: `ctx.engine.checkNumberExists` answers `false` for a group, channel or privacy id without asking WhatsApp, where whatsapp-web.js asked about its digits as a phone number, as Baileys did for all of them but a privacy id ending in lower-case `@lid`.
+- Contacts and messages: a phone id with the `.0` agent suffix (`<n>.0@c.us`) names the number `<n>`, not `<n>0`, in number checks, LID lookups, contact cards and sends, where whatsapp-web.js sent to `<n>0` when WhatsApp held that number and Baileys could answer `400` as not registered, and the phone lookup answers `<n>` on both engines.
+- Contacts: a phone id repeating the `.0` agent suffix, such as `<n>.0.0@c.us`, names the number `<n>` in number checks, LID lookups and contact cards, where they read `<n>00`, and the phone lookup answers `<n>` on both engines.
+- Contacts: a phone id naming an agent other than `.0`, such as `<n>.1@c.us` or `<n>_1@c.us`, names no number: the number check answers `400` and the LID and phone lookups `null` without asking WhatsApp, where the number check, the LID lookups and the whatsapp-web.js phone lookup read it as `<n>1`, and a contact card gives it an empty `waid`.
+- Contacts: a contact read and its profile picture take a bare number as `<n>@c.us`, as the contact writes do, where whatsapp-web.js answered `400` and Baileys found no contact or picture.
+- whatsapp-web.js: a contact read and its profile picture take a hosted id as its account's `<n>@c.us` or `<n>@lid`, as the contact writes do, where one without its `:99` answered `400`.
+- A phone or privacy id with the `.0` agent suffix, written once or more, names the account without it in chat filters, `allowedChats`, stored LID mappings and chat and message actions, and contact, group member, channel admin and mention routes take it where they answered `400`.
+- Messages: a send to a phone, privacy, group, channel, broadcast list or status id in upper case or with a suffix after a `:`, or to a phone or privacy id with the `.0` agent suffix or in its hosted form, is filed and paced under the id WhatsApp writes, so the chat's history shows it.
+- Baileys: a message, reaction, edit, delete, pin or unpin addressed to a group, channel or status id in upper case no longer goes out as a one-to-one message, and sends, message actions, typing states and presence subscriptions hand WhatsApp a group, channel, broadcast list or status id in lower case however it is written.
+- Baileys: chat actions, contact picture and phone lookups and plugin group reads reach a phone, group or privacy id written in upper case.
+- Baileys: the phone lookup answers a phone id with the number it names, and `null` for one that names none, as whatsapp-web.js does, where it answered the id's local part as written, such as `+6281234567890` for `+6281234567890@c.us`.
+- Dashboard: for an admin key with blocked capabilities and its own IP list or expiry, the API key form says a key must stay within them, that a new key left without either takes them and that an edit cannot clear them, instead of promising any address or no expiry.
+- Dashboard: under such an admin key, the API key form holds Save while an edit empties a key's IP list, and names the admin's expiry as the limit for an edit that removes a key's expiry and for a key or edit that expires later, where it sent requests the gateway refuses with `403`.
+- Dashboard: under an admin key with blocked capabilities and an expiry, the API key editor no longer offers Remove expiry, which the gateway refuses with `403`.
+- Dashboard: under an admin key with blocked capabilities and its own IP list or expiry, the API key list offers Edit, Revoke and Delete only on keys within that list and expiry, and on the signed-in key, where it offered them on keys the gateway refuses with `403`.
+- Dashboard: under such a key with its own IP list, the key forms name an address outside that list and hold Create and Save, where they sent a request the gateway refused with `403`.
+- Dashboard: where the expiry field and Remove expiry do not both fit the key editor, the button moves below the field, where it ran past the dialog's edge on phones and, in Indonesian, on desktops.
+- Dashboard: the API key editor drops repeated ids from a key's session list and names an id the gateway refuses, as a blank or padded one, holding Save until it is unticked, where a change to such a list, as a key written before 0.23.4 can hold, answered `400`.
+- API keys: a `403` refusing a capability-restricted admin's key create, update, revoke or delete is audited as `api_key_auth_failed`, naming the target key of an update, revoke or delete, as the guard's refusals are.
+- API keys: when a capability-restricted ADMIN key creates, updates, revokes or deletes a key, that key's `allowedIps` are matched against the networks of the admin's own list by prefix length; the answers are unchanged.
+- MCP: `TemplateCreate` takes a null `header` or `footer` as none, as the REST route does, where it refused the whole call.
+- Taking a plugin off a session, by moving, narrowing, disabling or deleting an integration instance or with `PUT /api/plugins/:id/sessions`, hands back the chats it had taken over there unless one of its instances, enabled or not, still binds that session or another node still holds it on a live lease once `SESSION_LEASE_TTL_MS` has passed; a plugin that keys its conversation mappings by session, as chatwoot-adapter does, kept every other plugin silent on those chats.
+- Integrations: an instance created, moved, disabled or deleted with an unrestricted key no longer takes a plugin with no recorded session activation off the sessions of its other enabled instances until the next restart.
+- Integrations: an instance update that changes neither its session nor whether it is enabled, such as a config edit in the dashboard, no longer narrows a plugin running on all sessions to its instances' sessions, as it did with a key not restricted to sessions.
+- Integrations: editing, moving or deleting a disabled instance leaves its plugin on the sessions it runs on, where it took the plugin off the instance's session and narrowed a plugin running on every session to its enabled instances' sessions, or took it off every session when none was enabled.
+- Integrations: a plugin binding that fails during an instance create or delete is audited as `integration_instance_created` or `integration_instance_deleted`, where it was always `integration_instance_updated`.
+- Integrations: deleting an instance named like a session it does not serve no longer hands back the takeovers a plugin that keys its rows by session, such as chatwoot-adapter, holds on that session.
+- Integrations: deleting or moving an instance while another request creates or moves it, or while a data import rebinds the plugins, no longer leaves the plugin running on a session the instance has left, with the instance's config.
+- Infrastructure: an integration instance created, updated, deleted or given a new secret while `POST /api/infra/import-data` runs waits for the import to end and acts on the instances it left; on PostgreSQL one created or moved meanwhile left its plugin running on the instance's session, with its config, after the restore dropped it.
+- Infrastructure: a plugin config change that moves a host key while `POST /api/infra/import-data` runs strips the secrets of the instances the import restores, where it could write the config it had read before the restore over one of them.
+- Plugins: a config write that points a `net.allowConfigHosts` key at another origin answers the retryable `503` when the database cannot serve the clearing of the secrets the plugin's instances inherit from it, where it answered `500`.
+- Plugins: a config write that points a `net.allowConfigHosts` key at another origin clears the secrets the plugin's instances inherit in one transaction, so a failure part way changes no instance, where those cleared before it lost their secrets though the write was refused.
+- Infrastructure: `POST /api/infra/import-data` names in a notice, with `restartRequired: true`, a plugin that is installed but not loaded when the restore drops, changes or adds the scope or config of one of its enabled instances, which cannot be applied to it, where it said nothing.
+- Integrations: an instance update with `"config": null` answers `409` while its plugin is not loaded, as any config write does, where it cleared the instance's config once the plugin was uninstalled.
+- Integrations: on PostgreSQL, an instance update, secret regeneration or delete, and a host key move's secret strip, take the instance table as a data import's restore does, so one that overlaps a restore acts on the rows the restore left.
+- Infrastructure: when `POST /api/infra/import-data` cannot re-apply the plugin bindings, its notice names `PUT /api/plugins/:id/config/:sessionId` with `{"config": {}}` to clear the config, secrets included, that a dropped instance left on a session, where it named no route that can.
+- Infrastructure: `POST /api/infra/restart` starts or stops a profile it names twice once, where it did so for each mention.
+- Dashboard: a marker pair with nothing between them, such as `**` in `a ** b`, stays as text in a chat bubble, where it rendered as an empty bold, italic or strikethrough span and its two characters disappeared. Thanks @SelmanBoray.
+- Dashboard: two backticks, or two triple backticks, with nothing between them stay as text in a chat bubble, where they rendered as an empty code span or block and disappeared.
+- Dashboard: every session list and picker, the webhook list and the Message Tester's group list load every page, where they showed only the first 1000 sessions, webhooks or groups.
+- Storage: an archive import whose store refuses an entry before reading it, such as one whose path leaves the storage root, counts the entry as failed, where it could end the gateway process.
+- Storage: an archive import that cannot create its temporary directory closes the archive file, where it left it open, and no longer ends the process when that file cannot be opened either.
+- Storage: an archive import into S3 counts an entry whose temporary file fails to read as failed at once, where a read error of that file, before or during the upload, ended the gateway process.
+
+### Security
+
+- Integrations: an instance created, moved, disabled or deleted with a session-restricted key no longer narrows a plugin with no recorded session activation, which the API lists as `["*"]`, to that key's session or takes it off every session; it stays on every session, as with an explicit `["*"]`.
+- Integrations: an instance deleted with a session-restricted key hands back only the takeovers in that key's sessions, where it reached those of any session filed under the instance's id.
+- Integrations: a session-restricted key's update, secret regeneration or delete of an instance, sent while another request moves the instance off that key's sessions, answers `404`, where it was carried out.
+
+## [0.35.0] - 2026-12-03
+
+### Upgrade notes (behavior changes)
+
+- An ADMIN key with blocked capabilities (`deniedPermissions`) is refused with `403` when it revokes or deletes a key that does not carry all of its limits, clears or widens its own `allowedIps`, clears or extends its own `expiresAt`, or creates or updates a key that reaches outside either. A key it creates takes its IP list and expiry when the request names none. Keys that block no capability are unaffected.
+- A phone id or number starting with 0 or 10, or with more than 20 digits, is refused with `400` wherever a request names a person (group participants and membership requests, a channel admin to demote or a new owner, `mentions`, contact block and addressbook writes, status `recipients`, where fewer than 5 digits is refused too); Baileys passed them on, so a request naming one alongside valid ids now fails as a whole.
+
+### Added
+
+- whatsapp-web.js: a warning when an inbound message reaches the gateway more than 60 s after it was sent (`action: inbound_message_late` with `lagSeconds`, then `inbound_messages_late` with `count` and `maxLagSeconds`, at most two lines a minute), so a session that receives its messages late while it still reads connected leaves a trace ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174)).
+- whatsapp-web.js: once a session is ready, every change of WhatsApp Web's own connection state is logged (`action: wa_state_changed` with `state`), which tells a dropped connection from messages that arrive late while it stays up ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174)).
+- MCP: five tools manage message templates with the fields, length caps and OPERATOR role of the REST routes, though a cap counts Unicode code points as the published schema does, so an emoji's variation selector counts where REST skips it, and `TemplateCreate` refuses a null `header` or `footer` that REST takes as none: `TemplateFindAll` and `TemplateFindOne` on the default read-only mount (25 to 27 tools), and `TemplateCreate`, `TemplateUpdate` and `TemplateDelete` on a write mount (53 to 58) ([#2200](https://github.com/rmyndharis/OpenWA/issues/2200)). Thanks @saraivaruas.
+
+### Changed
+
+- whatsapp-web.js: a new browser profile stores IndexedDB in LevelDB instead of the SQLite backend Chrome for Testing selects, where one long write held inbound messages back for every chat ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174)).
 - whatsapp-web.js: a session linked before this release keeps its SQLite store until it is logged out and linked again.
 - whatsapp-web.js: an inbound message no longer makes the page send the whole chat to the gateway and read it back for the library's `unread_count` event, which OpenWA does not use (about 250 kB per message, measured on a small group) ([#2174](https://github.com/rmyndharis/OpenWA/issues/2174)). Thanks @hamzaswed for the report.
 - The amd64 image's Chrome for Testing 158.0.8127.91 to 158.0.8127.107, the current Stable; the arm64 image keeps the chromium package Debian ships.
@@ -28,9 +183,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Dashboard: the Number Checker shows the number WhatsApp answered when it differs from the digits typed (a number entered without its country code can come back under the full one), instead of the typed digits behind a `+` ([#2208](https://github.com/rmyndharis/OpenWA/issues/2208)). Thanks @pmhksteve for the report.
-- Contacts: digits that can be no phone number with its country code (a leading 0, fewer than 5 digits or more than 20) answer `lid: null` on `GET /api/sessions/{sessionId}/contacts/{number}/lid` without a query, and on whatsapp-web.js `exists: false` on `GET /api/sessions/{sessionId}/contacts/check/{number}`. whatsapp-web.js answered `500` for them, and the LID lookup on Baileys `503` after 30 seconds.
-- Contacts: blocking or unblocking such digits on whatsapp-web.js answers `400` instead of `500`.
-- whatsapp-web.js: a send to a phone id whose digits can be no phone number (a leading 0, fewer than 5 digits or more than 20) answers `400` before anything is sent, instead of failing inside WhatsApp Web.
+- Contacts: digits that can be no phone number with its country code (a leading 0 or 10, fewer than 5 digits or more than 20) answer `lid: null` on `GET /api/sessions/{sessionId}/contacts/{number}/lid` without a query, and on whatsapp-web.js `exists: false` on `GET /api/sessions/{sessionId}/contacts/check/{number}`. whatsapp-web.js answered `500` for them, and the LID lookup on Baileys `503` after 30 seconds for a number with a leading 0.
+- whatsapp-web.js: an id WhatsApp Web refuses (a phone id starting with 0 or 10, of fewer than 5 or more than 20 digits or holding a `+`, space or hyphen, a privacy id over 15 digits or starting with 0, a malformed group or channel id) answers `400` before anything reaches WhatsApp, where most routes answered a `500` naming only a minified error, which on a send counted toward the send breaker and held the `Idempotency-Key`, and a few `404`, `503` or `200`; a plugin's read of such an id rejects where it answered null.
+- whatsapp-web.js: an id in upper case or with surrounding spaces is handed to WhatsApp Web trimmed and in lower case, as the gateway reads it elsewhere. Neither this nor the `400` above covers the channel admin demote and ownership transfer, or the phone lookup (`GET /api/sessions/{sessionId}/contacts/{contactId}/phone`), which answers a phone id with its digits without asking WhatsApp Web, refused or not, and `phone: null` for a privacy id in upper case or one WhatsApp Web refuses and for an id of any other kind.
+- whatsapp-web.js: a plugin's number check asks about the digits of a number, as the REST route does, instead of failing inside WhatsApp Web on a `+`, space or hyphen; it also asks about the digits of a privacy, group or channel id, which the REST route refuses.
+- Baileys: a send to a number written with a leading 0 no longer waits on a LID lookup WhatsApp leaves unanswered, 60 seconds with typing simulation on (the default), otherwise 30 seconds and then `503`; the recipient check answers at once, `400` when WhatsApp holds no account for the digits. Typing and presence requests skip the lookup too.
 
 ### Security
 

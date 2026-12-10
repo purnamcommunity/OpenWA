@@ -39,6 +39,7 @@ import { IngressEvent } from '../integration/entities/ingress-event.entity';
 import { IntegrationDeliveryFailure } from '../integration/entities/integration-delivery-failure.entity';
 import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { InfraDataService, type InfraExportDataResult } from '../infra/infra-data.service';
 import { TABLE_IMPORTERS } from '../infra/table-importers';
 import { BuiltInFtsProvider } from '../search/providers/builtin-fts.provider';
@@ -50,6 +51,7 @@ import { EventsGateway } from '../events/events.gateway';
 import { StatusStoreService } from '../status-store/status-store.service';
 import { SessionLidResolver } from './session-lid-resolver.service';
 import { LoggerService } from '../../common/services/logger.service';
+import { stopRecovery } from '../../../test/helpers/recovery-queue';
 import { waitUntil } from '../../../test/helpers/wait-until';
 import type { IncomingMessage, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 
@@ -128,6 +130,7 @@ describe('MessageProjector + WebhookOutbox transactional atomicity (SQLite)', ()
         StatusUpdate,
         SendIdempotencyKey,
         AutomationRule,
+        PacingChatSpelling,
       ],
       synchronize: true,
     }).initialize();
@@ -205,6 +208,7 @@ describe('MessageProjector + WebhookOutbox transactional atomicity (SQLite)', ()
     await reconciler.onModuleDestroy();
     await outbox.onModuleDestroy();
     await ds.destroy();
+    stopRecovery(projector.recoveryQueue());
     jest.restoreAllMocks();
   });
 
@@ -329,6 +333,34 @@ describe('MessageProjector + WebhookOutbox transactional atomicity (SQLite)', ()
     expect(stored).toHaveLength(1);
     expect(persisted.map(row => row.id)).toEqual([stored[0].id]);
     expect(eventsGateway.emitMessage).toHaveBeenCalledTimes(1);
+    expect(await ds.getRepository(WebhookOutboxEvent).count({ where: { sessionId } })).toBe(1);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
+
+  // A statement PostgreSQL canceled on its time limit, as one waiting for a lock a data import holds, changed nothing,
+  // as a busy database's did. Stored alone, the row would go without its outbox rows, and its webhooks with no record
+  // to deliver them again.
+  it('asks once more for a commit of row and outbox rows the database canceled, and keeps the outbox rows', async () => {
+    await seedWebhook(['message.received']);
+    const msg = incomingMsg({ id: 'WA-CANCELED-1' });
+    const realOpenBatch = outbox.openBatch.bind(outbox);
+    let canceled = false;
+    const openBatch = jest.spyOn(outbox, 'openBatch').mockImplementation((rows, manager) => {
+      if (!manager || canceled) return realOpenBatch(rows, manager);
+      canceled = true;
+      return Promise.reject(
+        Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }),
+      );
+    });
+
+    const receipt = projector.handleInboundMessage(sessionId, engine, msg);
+    await receipt?.settled;
+    await waitFor(() => mockFetch.mock.calls.length === 1);
+    await waitFor(outboxRowDispatched);
+    await flush();
+
+    expect(openBatch.mock.calls.map(([, manager]) => manager !== undefined)).toEqual([true, true]);
+    expect(await ds.getRepository(Message).count({ where: { sessionId } })).toBe(1);
     expect(await ds.getRepository(WebhookOutboxEvent).count({ where: { sessionId } })).toBe(1);
     expect(mockFetch).toHaveBeenCalledTimes(1);
   });
@@ -3083,6 +3115,7 @@ describe('MessageProjector + WebhookOutbox transactional atomicity (SQLite)', ()
           },
         ],
         [AutomationRule, { sessionId, name: 'greeting', replyText: 'Hi' }],
+        [PacingChatSpelling, { sessionId, written: '15550000001@c.us', filed: '15550000002@c.us' }],
       ];
       for (const [entity, row] of rows) await ds.getRepository(entity).save(ds.getRepository(entity).create(row));
     };

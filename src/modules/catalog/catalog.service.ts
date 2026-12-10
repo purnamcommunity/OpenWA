@@ -8,6 +8,7 @@ import type {
 } from '../../engine/interfaces/whatsapp-engine.interface';
 import { SendPacingService, countsTowardSendBreaker, sentNothing } from '../message/send-pacing.service';
 import { HookManager, applySendingGate } from '../../core/hooks';
+import { sendChatId } from '../../engine/identity/wa-id';
 
 @Injectable()
 export class CatalogService {
@@ -53,8 +54,13 @@ export class CatalogService {
    * that row lands. Until then its pacing admission is held: for as long as the engine call runs, and for
    * the hold window after it returns.
    */
-  async sendProduct(sessionId: string, chatId: string, productId: string, body?: string): Promise<MessageResult> {
-    const settle = await this.pacing.assertSendAllowed(sessionId, chatId, { untilSettled: true });
+  async sendProduct(sessionId: string, to: string, productId: string, body?: string): Promise<MessageResult> {
+    const chatId = sendChatId(to);
+    const settle = await this.pacing.assertSendAllowed(
+      sessionId,
+      chatId,
+      to === chatId ? { untilSettled: true } : { untilSettled: true, writtenAs: to },
+    );
     let engineAsked = false;
     try {
       const gated = await applySendingGate(
@@ -81,7 +87,7 @@ export class CatalogService {
       engineAsked = true;
       const result = await this.recordedSend(sessionId, () => engine.sendProduct(chatId, gatedProductId, gatedBody));
       settle?.(true);
-      if (result.resolvedChatId) this.pacing.rememberResolvedNumber(sessionId, chatId, result.resolvedChatId);
+      if (result.resolvedChatId) this.pacing.noteResolvedNumber(sessionId, chatId, result.resolvedChatId);
       // The answer of the route, named field by field: what else the engine result carries (the number WhatsApp
       // resolved, for the row a send stores) is not part of it, and no row is stored here.
       return { id: result.id, timestamp: result.timestamp };

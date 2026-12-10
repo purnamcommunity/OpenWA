@@ -226,6 +226,13 @@
     "today": "Oggi",
     "switchSession": "Cambia sessione",
     "searchMessages": "Cerca messaggi",
+    "alerts": {
+      "toggle": "Avvisi di nuovi messaggi per questa sessione",
+      "blocked": "Le notifiche sono bloccate per questo sito, quindi viene riprodotto solo il suono. Consentile nelle impostazioni del sito del browser per vedere chi ha scritto.",
+      "unsupported": "Questo browser non può mostrare notifiche, quindi viene riprodotto solo il suono.",
+      "insecure": "Le notifiche del browser richiedono la dashboard su HTTPS o su localhost, quindi viene riprodotto solo il suono."
+    },
+    "tooManySubscriptions": "Mancano alcuni aggiornamenti in tempo reale e avvisi: l'elenco delle chat consentite di questa chiave è troppo lungo per una sola connessione. Accorcia l'elenco o disattiva gli avvisi delle altre sessioni.",
     "clearSearch": "Cancella ricerca",
     "filters": {
       "label": "Filtra chat",
@@ -719,6 +726,7 @@
       "presence.update": "Quando una chat seguita va online, scrive o va offline",
       "event.response": "Quando un invitato risponde a un evento WhatsApp (partecipa, non partecipa, forse) (solo Baileys)",
       "poll.vote": "Quando qualcuno seleziona o deseleziona opzioni di un sondaggio",
+      "chat.update": "Quando una chat viene silenziata, riattivata, archiviata o rimossa dall'archivio",
       "group.join": "Quando dei partecipanti entrano in un gruppo o vengono aggiunti",
       "group.leave": "Quando dei partecipanti lasciano un gruppo o vengono rimossi",
       "group.update": "Quando cambiano il nome, la descrizione o le impostazioni di un gruppo",
@@ -883,7 +891,9 @@
       "restricted": "{{count}} selezionate",
       "save": "Salva",
       "choose": "Scegli sessioni",
-      "leaveAll": "Lascia per tutte le sessioni"
+      "leaveAll": "Lascia per tutte le sessioni",
+      "tooMany": "Troppe sessioni ({{count}}): una chiave può elencarne al massimo {{max}}.",
+      "invalid": "Non è un ID di sessione che una chiave può contenere: {{value}}. Deselezionalo."
     },
     "edit": {
       "title": "Modifica l'accesso della chiave",
@@ -900,7 +910,12 @@
     "ips": {
       "label": "Indirizzi IP consentiti (facoltativo)",
       "hint": "Un indirizzo IP o un intervallo CIDR per riga. Lascia vuoto per accettare qualsiasi indirizzo.",
-      "invalid": "Non è un indirizzo IPv4 né un intervallo CIDR: {{value}}"
+      "invalid": "Non è un indirizzo IPv4 né un intervallo CIDR: {{value}}",
+      "ownCreateHint": "Un indirizzo IP o un intervallo CIDR per riga, compreso nell'elenco della tua chiave API corrente. Lascia vuoto per usare quell'elenco.",
+      "ownCreateNamedHint": "Un indirizzo IP o un intervallo CIDR per riga, compreso nell'elenco della tua chiave API corrente. Quell'elenco è più lungo di quanto una nuova chiave possa prendere, quindi questo campo non può restare vuoto.",
+      "ownEditHint": "Un indirizzo IP o un intervallo CIDR per riga, compreso nell'elenco della tua chiave API corrente. L'elenco di questa chiave non può restare vuoto.",
+      "outsideOwn": "Fuori dall'elenco della tua chiave API corrente: {{value}}",
+      "tooMany": "Troppi indirizzi IP e intervalli ({{count}}): una chiave può elencarne al massimo {{max}}."
     },
     "chats": {
       "label": "Accesso alle chat (facoltativo)",
@@ -913,7 +928,10 @@
       "label": "Scade il (facoltativo)",
       "hint": "Nel fuso orario di questo browser. Lascia vuoto per una chiave che non scade mai.",
       "clear": "Rimuovi scadenza",
-      "invalid": "Inserisci data e ora complete, non oltre l'anno 9999, oppure svuota il campo per una chiave che non scade mai."
+      "invalid": "Inserisci data e ora complete, non oltre l'anno 9999, oppure svuota il campo per una chiave che non scade mai.",
+      "ownCreateHint": "Nel fuso orario di questo browser, non oltre la scadenza della tua chiave API corrente. Lascia vuoto per usare quella scadenza.",
+      "ownEditHint": "Nel fuso orario di questo browser, non oltre la scadenza della tua chiave API corrente. La scadenza di questa chiave non può essere rimossa.",
+      "ownInvalid": "Inserisci data e ora complete, non oltre la scadenza della tua chiave API corrente."
     }
   },
   "logs": {

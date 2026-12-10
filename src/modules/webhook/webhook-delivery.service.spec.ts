@@ -39,6 +39,7 @@ import { QUEUE_NAMES } from '../queue/queue-names';
 import { producerConnectWaitMs } from '../queue/redis-connection';
 import { getWebhookDeliveryFailuresTotal } from '../../common/metrics/webhook-delivery-metrics';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
+import { stopRecovery } from '../../../test/helpers/recovery-queue';
 
 const storedWebhooks = new Map<string, Webhook>();
 function createMockWebhook(overrides: Partial<Webhook> = {}): Webhook {
@@ -227,6 +228,8 @@ describe('WebhookDeliveryService', () => {
 
     service = module.get<WebhookDeliveryService>(WebhookDeliveryService);
   });
+
+  afterEach(() => stopRecovery(service.recoveryQueue()));
 
   it.each(['message.edited', 'message.reaction', 'session.status'])(
     'keeps separate %s occurrences distinct within one clock millisecond',
@@ -2140,6 +2143,8 @@ describe('WebhookDeliveryService', () => {
 
       expect(webhookQueue.getJob).toHaveBeenCalledWith('d');
       expect(forget.mock.calls).toStrictEqual(dropped ? [['wh-1', 'k', 'message.received']] : []);
+      // The start set the timer that drops such copies every ten minutes, which would outlive the file.
+      await queueService.onModuleDestroy();
     });
 
     // A worker of another node has no copy of a job this node queued with no outbox row: the job tells it instead.

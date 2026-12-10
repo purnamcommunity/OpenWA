@@ -937,6 +937,20 @@ export interface PollVoteEvent {
 }
 
 /**
+ * A chat's mute and archive state after one of them changed, from the phone, another client or this API.
+ * Always both flags in full, with the same meaning as on {@link ChatSummary}, so a consumer replaces what it
+ * holds for the chat rather than merging a partial update.
+ */
+export interface ChatUpdateEvent {
+  /** Neutral id of the chat. */
+  chatId: string;
+  muted: boolean;
+  /** Epoch MILLISECONDS the mute ends, `0` for a mute with no end; absent when not muted. */
+  muteExpiration?: number;
+  archived: boolean;
+}
+
+/**
  * A group membership or metadata change, mapped at the adapter boundary to this neutral
  * shape so consumers never see engine-specific payloads:
  *  - whatsapp-web.js: `group_join` / `group_leave` / `group_update` /
@@ -945,7 +959,7 @@ export interface PollVoteEvent {
  *    surfaced), `groups.update` (subject/desc/announce/restrict), `groups.upsert` (this
  *    session added to or joining a group; participantIds is the session's own id) and `group.join-request`
  *    (action 'created' only — the wwebjs event has no revoke/reject counterpart, so only
- *    the shared signal is surfaced; rc14 itself emits the event only for non-admin-add
+ *    the shared signal is surfaced; 7.1.1 itself emits the event only for non-admin-add
  *    requests — the direct self-request stub 144 is unhandled upstream, marked TODO at
  *    Utils/process-message.js — so an invite-link self-request may not fire on Baileys).
  * All ids are in the neutral dialect (`@g.us` / `@c.us`; a lid stays `<id>@lid` when the
@@ -1259,6 +1273,12 @@ export interface EngineEventCallbacks {
   /** Whether the session keeps the copy of `messageId` to be written (see onStoredCopyRefused). Baileys only. */
   isStoredCopyKept?: (messageId: string) => boolean;
   /**
+   * Fired when the engine learns more of a message than it knew when the session kept its copy (see onStoredCopyRefused):
+   * `revise` takes the kept `raw` and returns it with that added, for the session to keep in its place and hand back.
+   * Nothing changes when no copy of `messageId` is kept. Baileys only.
+   */
+  reviseStoredCopy?: (messageId: string, revise: (raw: string) => string) => void;
+  /**
    * Fired when a change of the engine's copy of `messageId` could not be written because the database could not answer
    * (`changeId` names the message that made it; `kind` a delete, `blank`, an edit, `text`, or the removal of a copy a
    * conflicting delivery stored, `remove`): `raw` is the change, for the session to keep and hand back once it answers,
@@ -1296,6 +1316,11 @@ export interface EngineEventCallbacks {
    * the session message store.
    */
   onPollVote?: (event: PollVoteEvent) => void;
+  /**
+   * Fired when a chat's mute or archive state changes (consumers emit `chat.update`). Not fired for the
+   * state a history sync or a pairing brings in. Baileys does not fire it when a timed mute runs out.
+   */
+  onChatUpdate?: (event: ChatUpdateEvent) => void;
   /**
    * Fired on group membership changes (join/leave), group metadata updates
    * (subject/description/announce/locked), and pending join requests. The `kind` selects the

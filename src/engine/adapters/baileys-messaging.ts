@@ -57,8 +57,14 @@ import {
   markOutcomeUnknown,
   provesNothingSent,
 } from '../../common/errors/engine-not-sent.error';
-import { isIndividualWid, parseWaId, userPart } from '../identity/wa-id';
-import { BAILEYS_QUERY_BUDGET_MS, confirmedWrite, guardLookup, withQueryDeadline } from './baileys-query-deadline';
+import { canBePhoneNumber, isIndividualWid, parseWaId, phoneDigits, userPart } from '../identity/wa-id';
+import {
+  BAILEYS_QUERY_BUDGET_MS,
+  confirmedWrite,
+  guardLookup,
+  isUnansweredQuery,
+  withQueryDeadline,
+} from './baileys-query-deadline';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 import { describeAudio, describeVideo } from './baileys-audio-probe';
 
@@ -384,14 +390,62 @@ export const CONNECTION_LOST_DURING_MESSAGE_CHANGE =
  * encoding anything, and a query still pending when the WebSocket closes rejects with the bare close
  * code. Either way nothing reached WhatsApp, so it is EngineNotSentError, which a retry may repeat.
  * Every other failure is returned untouched: a write the socket itself failed may have left.
+ *
+ *
+ * So is a query WhatsApp never answered (isUnansweredQuery): every query a send makes is one of those awaited before
+ * the stanza is written, so the lookup of the recipient's devices, keys or group members failed and nothing went out.
  */
 export function mapSendRefusal(error: unknown): unknown {
+  if (isUnansweredQuery(error)) {
+    return new EngineNotSentError('WhatsApp did not answer a lookup of the recipient the send depends on');
+  }
   const code = refusedStatusCode(error);
   if (code === 429) return new EngineThrottledError('WhatsApp rate-limited the send (code 429)');
   if (code === 408) return new EngineTransportError('WhatsApp timed out a query the send depends on (code 408)');
   const boom = error as { isBoom?: unknown; output?: { statusCode?: unknown } } | null;
   if (typeof error === 'number' || (boom?.isBoom === true && boom.output?.statusCode === CONNECTION_CLOSED)) {
     return new EngineNotSentError('The WhatsApp connection closed before the message was sent');
+  }
+  return error;
+}
+
+/** Baileys' message for a channel acknowledgement that carried an error: the Boom's status is WhatsApp's code. */
+const CHANNEL_CHANGE_REJECTED = 'Server rejected the message';
+
+/** What Baileys says, before writing anything, of a channel delete that names no server id for the post. */
+const CHANNEL_DELETE_NEEDS_SERVER_ID = 'Channel deletes require the original server ID';
+
+/**
+ * The failure of a channel message edit or delete. Since Baileys 7.1 one waits for WhatsApp's acknowledgement AFTER
+ * writing the change (`newsletterMutation`), so a connection that closed and an acknowledgement that never came prove
+ * nothing either way. What the acknowledgement says is WhatsApp's verdict, and a refused change was not applied.
+ * Baileys also turns a change away unwritten, with a 409 of its own, while an earlier change of the same message
+ * still waits for its acknowledgement.
+ */
+export function mapChannelChangeFailure(error: unknown): unknown {
+  if (isUnansweredQuery(error)) return mapSendRefusal(error);
+  const boom = error as { isBoom?: unknown; message?: unknown; output?: { statusCode?: unknown } } | null;
+  const status = boom?.isBoom === true ? boom.output?.statusCode : undefined;
+  const rejected = boom?.message === CHANNEL_CHANGE_REJECTED && typeof status === 'number';
+  if (status === 409 && !rejected) {
+    return new EngineNotSentError(
+      'An earlier change of this channel message is still waiting for WhatsApp to confirm it',
+    );
+  }
+  if (status === 400 && typeof boom?.message === 'string' && boom.message.startsWith(CHANNEL_DELETE_NEEDS_SERVER_ID)) {
+    return new EngineNotSentError(
+      "The gateway does not hold this channel post's server id, which a delete needs and WhatsApp sends with its " +
+        'acknowledgement of the post. Retry shortly after posting; a post made before the gateway kept the id cannot ' +
+        'be deleted from here',
+    );
+  }
+  const code = refusedStatusCode(error) ?? (rejected ? status : undefined);
+  if (code === 429) return new EngineThrottledError('WhatsApp rate-limited the channel message change (code 429)');
+  if (code !== undefined && code !== 408 && (rejected || (code >= 400 && code < 500))) {
+    return new EngineRefusedError(`WhatsApp refused the channel message change (code ${code})`);
+  }
+  if (typeof error === 'number' || status === CONNECTION_CLOSED || status === 408 || code === 408) {
+    return new EngineTransportError('WhatsApp did not confirm the channel message change, which may have been applied');
   }
   return error;
 }
@@ -698,17 +752,21 @@ export class BaileysMessaging {
 
   async getNumberId(number: string): Promise<string | null> {
     this.host.ensureReady();
+    // An id of another kind names no phone, nor does a phone id with no number in it or naming an agent other than
+    // `.0`, and Baileys would ask WhatsApp about its digits as a phone number.
+    if (number.includes('@') && (parseWaId(number).kind !== 'user' || !phoneDigits(number))) return null;
+    // Baileys asks about everything before the `@`, which keeps the `.0` agent suffix as part of the number.
+    const asked = number.includes('@') ? `${phoneDigits(number)}@s.whatsapp.net` : number;
     const results = await guardLookup(
       withQueryDeadline(
-        this.sock().onWhatsApp(number),
+        this.sock().onWhatsApp(asked),
         this.queryBudgetMs,
         'WhatsApp did not answer the number-check query in time',
       ),
       'The number check',
     );
-    // onWhatsApp has no else branch after `if (results)`, so it resolves undefined when the usync
-    // query goes unanswered — and Baileys' query() swallows its own timeout rather than throwing.
-    // An empty ARRAY is a real answer; undefined is the absence of one, and coalescing the two
+    // onWhatsApp has no else branch after `if (results)`, so it resolves undefined for a usync answer
+    // that is not a result. An empty ARRAY is a real answer; undefined is the absence of one, and coalescing the two
     // turns "we never heard back" into "this number is not on WhatsApp", which the caller then
     // acts on. The two are distinguishable here, so they are distinguished.
     if (results === undefined) {
@@ -743,10 +801,8 @@ export class BaileysMessaging {
    * failure surfaces instead of leaving the account silently online (#871).
    *
    * Baileys resolves this call without sending anything when `creds.me.name` is unset (it logs
-   * "no name present, ignoring presence update request" and returns). It reads the live credentials,
-   * so this does too: `sock.user` is a copy of creds.me made when the socket was built, and a newly
-   * linked account's name syncs after that. Refusing here keeps PUT /presence from reporting success
-   * for an update that never left.
+   * "no name present, ignoring presence update request" and returns). Reading the live credentials
+   * keeps PUT /presence from reporting success for an update that never left.
    */
   async setOnlinePresence(available: boolean): Promise<void> {
     this.host.ensureReady();
@@ -1297,8 +1353,13 @@ export class BaileysMessaging {
     const sock = this.sock(expected);
     const { kind, userPart: user } = parseWaId(chatId);
     if (kind === 'lid') return `${user}@lid`;
-    if (kind !== 'user') return chatId;
+    // Baileys reads a group by its exact server, and relays one written `@G.US` as a one-to-one chat.
+    if (kind === 'group') return `${user}@g.us`;
+    if (kind !== 'user') return this.host.toEngineJid(chatId);
     const pn = this.host.toEngineJid(chatId);
+    // WhatsApp leaves the LID query unanswered for digits that can be no phone number, holding the caller for the
+    // whole budget; the recipient check that follows answers for them at once.
+    if (!canBePhoneNumber(phoneDigits(chatId))) return pn;
     try {
       const lid = await withQueryDeadline(
         Promise.resolve(sock.signalRepository?.lidMapping?.getLIDForPN(pn)),
@@ -1543,8 +1604,10 @@ export class BaileysMessaging {
     const sock = this.sock(expected);
     const recipient = parseWaId(jid);
     // An id with a stray '@' or no user before it parses as unknown with no user part, which would skip the
-    // registered-recipient check below and hand the raw id to the socket.
-    if (recipient.kind === 'unknown' && !recipient.userPart && jid.includes('@')) {
+    // registered-recipient check below and hand the raw id to the socket. A phone id with no number in it, or naming
+    // an agent other than `.0`, names no account for that check to ask about.
+    const unnamed = recipient.kind === 'unknown' && !recipient.userPart && jid.includes('@');
+    if (unnamed || (recipient.kind === 'user' && !phoneDigits(jid))) {
       throw markNothingSent(new BadRequestException(`Recipient ${jid} is not a valid WhatsApp id`));
     }
     let numberIdCacheKey: string | undefined;
@@ -1607,7 +1670,9 @@ export class BaileysMessaging {
                   : CONNECTION_LOST_DURING_SEND_MESSAGE,
               ),
             );
-      throw mapSendRefusal(error);
+      throw jid.endsWith('@newsletter') && ('edit' in message || 'delete' in message)
+        ? mapChannelChangeFailure(error)
+        : mapSendRefusal(error);
     }
     // Mutations are announced by their library echo; no local callback replaces it.
     if (!('react' in message || 'delete' in message || 'edit' in message)) this.host.rememberOwnSend(sent?.key?.id);

@@ -9,18 +9,19 @@ import {
   Req,
   HttpCode,
   HttpStatus,
+  BadRequestException,
   ForbiddenException,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse } from '@nestjs/swagger';
 import type { Request } from 'express';
 import { AuthService } from './auth.service';
-import { CreateApiKeyDto, UpdateApiKeyDto, ApiKeyResponseDto, ApiKeyCreatedResponseDto } from './dto';
+import { ALLOWED_IPS_MAX, CreateApiKeyDto, UpdateApiKeyDto, ApiKeyResponseDto, ApiKeyCreatedResponseDto } from './dto';
 import { Capability, RequireRole, CurrentApiKey, RequireUnscopedKey } from './decorators/auth.decorators';
 import { apiKeyDeniedCapabilities, ApiKeyCapability, normalizeDeniedCapabilities } from '../auth/api-key-permissions';
 import { type ApiKey, ApiKeyRole } from './entities/api-key.entity';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from './../audit/entities/audit-log.entity';
-import { ipEntryWithin } from '../../common/utils/ip';
+import { ipEntriesWithin } from '../../common/utils/ip';
 
 // A key stored before expiresAt was validated can hold an unparseable expiry, which SQLite reads back as
 // an Invalid Date. The gateway refuses such a key as expired, but JSON would serialize the expiry as null
@@ -99,12 +100,8 @@ export class AuthController {
     if (!own.every(c => key.blocks.includes(c))) return 'blocks';
     const ownIps = actor.allowedIps ?? [];
     const ips = key.allowedIps ?? [];
-    if (
-      ownIps.length > 0 &&
-      !(ips.length > 0 && ips.every(ip => ownIps.some(mine => ip === mine || ipEntryWithin(ip, mine))))
-    ) {
-      return 'ips';
-    }
+    // The list a created key takes from the actor is the actor's own, so it is not compared with itself.
+    if (ownIps.length > 0 && ips !== ownIps && !(ips.length > 0 && ipEntriesWithin(ips, ownIps))) return 'ips';
     const expiresAt = readableExpiry(key.expiresAt ?? null);
     if (actor.expiresAt && !(expiresAt && expiresAt.getTime() <= actor.expiresAt.getTime())) return 'expiry';
     return undefined;
@@ -150,6 +147,12 @@ export class AuthController {
         actor,
       ),
     );
+    // A list stored before the bound can be longer than a request may name; a key created under it does not take it.
+    if (allowedIps && allowedIps.length > ALLOWED_IPS_MAX) {
+      throw new BadRequestException(
+        `This API key's own IP list holds ${allowedIps.length} entries, more than the ${ALLOWED_IPS_MAX} a key may hold, so a key it creates must name allowedIps`,
+      );
+    }
     return confined;
   }
 
@@ -193,6 +196,30 @@ export class AuthController {
     }
   }
 
+  /**
+   * Runs a fence check and records its refusal as the guard records a refused request of a stored key, so an attempt to
+   * reach past a restricted admin's limits leaves a trail. The row names the target key, never the request body.
+   */
+  private async fenced<T>(
+    req: Request,
+    actor: ApiKey | undefined,
+    targetKeyId: string | undefined,
+    check: () => T,
+  ): Promise<T> {
+    try {
+      return check();
+    } catch (error) {
+      if (error instanceof ForbiddenException) {
+        await this.auditService.logWarn(AuditAction.API_KEY_AUTH_FAILED, {
+          ...this.auditContext(req, actor),
+          errorMessage: error.message,
+          ...(targetKeyId ? { metadata: { targetKeyId } } : {}),
+        });
+      }
+      throw error;
+    }
+  }
+
   @Capability(ApiKeyCapability.APIKEYS_MANAGE)
   @Post()
   @RequireRole(ApiKeyRole.ADMIN)
@@ -202,13 +229,19 @@ export class AuthController {
     description: 'API key created',
     type: ApiKeyCreatedResponseDto,
   })
-  @ApiResponse({ status: 400, description: 'Validation failed, or the body carries a field the DTO does not declare.' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Validation failed, the body carries a field the DTO does not declare, or it names no allowedIps while the ' +
+      'calling key, which blocks capabilities, holds an IP list longer than a key may hold.',
+  })
   async create(
     @Body() dto: CreateApiKeyDto,
     @Req() req: Request,
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyCreatedResponseDto> {
-    const { apiKey, rawKey } = await this.authService.createApiKey(this.confineToActor(dto, actor));
+    const confined = await this.fenced(req, actor, undefined, () => this.confineToActor(dto, actor));
+    const { apiKey, rawKey } = await this.authService.createApiKey(confined);
     await this.auditService.logInfo(AuditAction.API_KEY_CREATED, {
       ...this.auditContext(req, actor),
       metadata: {
@@ -268,7 +301,7 @@ export class AuthController {
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyResponseDto> {
     const before = await this.authService.findOne(id);
-    this.assertWithinOwnFence(before, dto, actor);
+    await this.fenced(req, actor, id, () => this.assertWithinOwnFence(before, dto, actor));
     const k = await this.authService.update(id, dto);
     await this.auditService.logInfo(AuditAction.API_KEY_UPDATED, {
       ...this.auditContext(req, actor),
@@ -295,7 +328,7 @@ export class AuthController {
   })
   async delete(@Param('id') id: string, @Req() req: Request, @CurrentApiKey() actor?: ApiKey): Promise<void> {
     const target = await this.authService.findOne(id);
-    this.assertMayRemove(target, actor);
+    await this.fenced(req, actor, id, () => this.assertMayRemove(target, actor));
     await this.authService.delete(id);
     await this.auditService.logInfo(AuditAction.API_KEY_DELETED, {
       ...this.auditContext(req, actor),
@@ -319,7 +352,8 @@ export class AuthController {
     @Req() req: Request,
     @CurrentApiKey() actor?: ApiKey,
   ): Promise<ApiKeyResponseDto> {
-    this.assertMayRemove(await this.authService.findOne(id), actor);
+    const target = await this.authService.findOne(id);
+    await this.fenced(req, actor, id, () => this.assertMayRemove(target, actor));
     const k = await this.authService.revoke(id);
     await this.auditService.logInfo(AuditAction.API_KEY_REVOKED, {
       ...this.auditContext(req, actor),

@@ -86,6 +86,16 @@ interface SessionRestrictionEvent {
   timestamp: string;
 }
 
+/** A chat's mute and archive state after it changed anywhere: the phone, another client, the API (`chat.update`). */
+export interface ChatUpdateEvent {
+  sessionId: string;
+  chatId: string;
+  muted: boolean;
+  // When the mute ends (epoch ms), 0 for one with no end; absent when the chat is not muted.
+  muteExpiration?: number;
+  archived: boolean;
+}
+
 /** Ack frame answering a client `subscribe` request (`{type: 'subscribed'}`). */
 interface SubscribedEvent {
   sessionId: string;
@@ -108,6 +118,7 @@ interface WebSocketEvents {
   onMessageEdited?: (event: MessageEditedEvent) => void;
   onStatusReceived?: (event: StatusReceivedEvent) => void;
   onSessionRestriction?: (event: SessionRestrictionEvent) => void;
+  onChatUpdate?: (event: ChatUpdateEvent) => void;
   onSubscribed?: (event: SubscribedEvent) => void;
   onServerError?: (event: ServerErrorEvent) => void;
 }
@@ -243,16 +254,20 @@ export function useWebSocket(events: WebSocketEvents = {}) {
     [sendSubscribe],
   );
 
-  const unsubscribe = useCallback((sessionId: string) => {
+  // Leaves every room of the session, or with `eventsList` only the rooms of those events. A subscribe of the session
+  // still waiting or out is dropped when it names any of them: the gateway leaves its rooms of those events out, and a
+  // retry would join them again.
+  const unsubscribe = useCallback((sessionId: string, eventsList?: string[]) => {
+    const overlaps = (subscribed: string[]) => !eventsList || subscribed.some(event => eventsList.includes(event));
     for (const retries of [retryQueue.current, retryDue.current]) {
       for (const [key, queued] of retries) {
-        if (queued.sessionId !== sessionId) continue;
+        if (queued.sessionId !== sessionId || !overlaps(queued.events)) continue;
         retries.delete(key);
         retryGaps.current.add(key);
       }
     }
     for (const [requestId, pending] of pendingSubscribes.current) {
-      if (pending.sessionId !== sessionId) continue;
+      if (pending.sessionId !== sessionId || !overlaps(pending.events)) continue;
       pendingSubscribes.current.delete(requestId);
       // The gateway cancels a subscribe an unsubscribe overtakes, so a retry in flight never joined either.
       if (pending.retried) retryGaps.current.add(subscriptionKey(pending));
@@ -261,6 +276,7 @@ export function useWebSocket(events: WebSocketEvents = {}) {
       socketRef.current.emit('message', {
         type: 'unsubscribe',
         sessionId,
+        ...(eventsList ? { events: eventsList } : {}),
       });
     }
   }, []);
@@ -463,6 +479,24 @@ export function useWebSocket(events: WebSocketEvents = {}) {
           break;
         case 'session.restriction':
           events.onSessionRestriction?.({ sessionId, timestamp: msg.timestamp });
+          break;
+        case 'chat.update':
+          // A frame without the state changes nothing: the list keeps what it last loaded.
+          if (
+            typeof data.chatId !== 'string' ||
+            !data.chatId ||
+            typeof data.muted !== 'boolean' ||
+            typeof data.archived !== 'boolean'
+          ) {
+            break;
+          }
+          events.onChatUpdate?.({
+            sessionId,
+            chatId: data.chatId,
+            muted: data.muted,
+            muteExpiration: typeof data.muteExpiration === 'number' ? data.muteExpiration : undefined,
+            archived: data.archived,
+          });
           break;
         case 'message.ack':
           events.onMessageAck?.({

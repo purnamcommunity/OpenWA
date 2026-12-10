@@ -167,10 +167,11 @@ export function keyChatIds(key: {
 
 /**
  * Whether the media node Baileys' downloadMediaMessage would fetch is served from WhatsApp's media
- * hosts. Baileys builds the address from the message as the sender composed it (`url`, or
- * `https://<host of url>` + `directPath`) and fetches it with no host check of its own, so anything
- * outside https://*.whatsapp.net on the default port is refused here. The node and the address are
- * resolved exactly as rc14's downloadMediaMessage and downloadContentFromMessage resolve them.
+ * hosts. The address comes from the message as the sender composed it (`url`, or
+ * `https://<host of url>` + `directPath`), so anything outside https://*.whatsapp.net on the default
+ * port is refused here, before a fetch or a re-upload request is made for it. Baileys checks the host
+ * itself since 7.0.2 and takes a `directPath` under a `url` it does not trust to its default host;
+ * this check stays in front of it and refuses that message too.
  */
 export function isWhatsAppMediaSource(
   b: Pick<typeof BaileysLib, 'extractMessageContent' | 'getContentType'>,
@@ -206,14 +207,14 @@ export function isWhatsAppMediaSource(
 }
 
 /**
- * Re-upload requests one socket may leave unanswered. rc14 waits for the phone's answer with no timeout and
- * keeps two listeners on the socket's emitter until it comes or the connection closes; Node warns at eleven.
+ * Re-upload requests one socket may leave unanswered. Baileys 7.1.1 waits for the phone's answer with no timeout
+ * and keeps two listeners on the socket's emitter until it comes or the connection closes; Node warns at eleven.
  */
 const MAX_UNANSWERED_REUPLOADS = 5;
 
 /**
  * Whether a media fetch failed because its address expired: the host answers 404 or 410 and the
- * sender's phone has to upload the file again. rc14's downloadMediaMessage retries only an error with
+ * sender's phone has to upload the file again. In 7.1.1 downloadMediaMessage retries only an error with
  * a numeric `status`, but its own fetch throws a Boom that keeps the status in `output.statusCode`.
  */
 function isExpiredMediaAddress(error: unknown): boolean {
@@ -344,6 +345,8 @@ export interface BaileysEventsHost {
   putStoredMessage(msg: WAMessage): Promise<void> | undefined;
   /** Rewrite a stored message in place (see BaileysMessageStore.update); undefined without a store. */
   updateStoredMessage(messageId: string, change: (stored: WAMessage) => WAMessage | null): Promise<void> | undefined;
+  /** Rewrite the copy of a message the session keeps to be written once the database answers (see putStoredMessage). */
+  reviseKeptCopy?(messageId: string, revise: (raw: string) => string): void;
   /**
    * True exactly once for the id of a message this session sent through the API, whose library echo
    * is arriving; false for anything the session did not send (see OwnSendRegistry).
@@ -432,7 +435,12 @@ export interface BaileysEventsHost {
 /** The subset of a Baileys `messages.update` entry this adapter reads. */
 interface BaileysMessageUpdate {
   key?: { id?: string | null; remoteJid?: string | null; fromMe?: boolean | null };
-  update?: { status?: number | null; eventResponses?: BaileysEventResponse[] | null };
+  update?: {
+    status?: number | null;
+    eventResponses?: BaileysEventResponse[] | null;
+    /** A channel post's key as WhatsApp's acknowledgement completes it, with the server id a delete needs. */
+    key?: { server_id?: string | null } | null;
+  };
 }
 
 /** A decrypted RSVP as Baileys re-emits it under `update.eventResponses`. */
@@ -495,6 +503,12 @@ export class BaileysEvents {
 
   /** How many ids the record of deletes for everyone keeps before it forgets the oldest. */
   static readonly DELETED_FOR_EVERYONE_LIMIT = 5_000;
+
+  /** How many server ids of acknowledged channel posts are kept before the oldest is forgotten. */
+  static readonly SERVER_ID_LIMIT = 500;
+
+  /** The server id the acknowledgement of each channel post named, by message id (see {@link withServerId}). */
+  private readonly serverIds = new Map<string, string>();
 
   /**
    * Inbound messages still being processed, by id, with the key and content of the latest delivery, so
@@ -829,6 +843,9 @@ export class BaileysEvents {
       if (!rawMsg.message || !rawMsg.key?.remoteJid) {
         continue; // protocol/empty messages carry no neutral content
       }
+      // Baileys 7.1 upserts a comment again once it decrypted it, under the same id and marked with the message it
+      // comments on. The encrypted copy is dropped as non-content (BAILEYS_NON_CONTENT_TYPES), and so is this one.
+      if (rawMsg.commentMetadata) continue;
       const msg = this.withOwnStatusDirection(rawMsg);
       // A receipt that arrives while this message's own upsert is still in Baileys' event buffer is merged
       // into the upsert and raised as no message-receipt.update, which the echo skip below would then drop
@@ -1272,7 +1289,15 @@ export class BaileysEvents {
             // decryptedResponses).
             const decrypted = msg.key.id ? this.decryptedResponses.get(msg.key.id) : undefined;
             if (msg.key.id) this.decryptedResponses.delete(msg.key.id);
-            if (decrypted !== 'announced') this.keptBehind(msg, eventKey?.id, opts, decrypted === 'held');
+            const kept = decrypted !== 'announced' && this.keptBehind(msg, eventKey?.id, opts, decrypted === 'held');
+            // A key its sender calls fromMe on an event the account did not post: the library asks the store for it
+            // that way and is refused a message the account received (see getMessage in baileys-lifecycle), so it is
+            // read here (see readKeptEventResponse). Baileys 7.1 rewrites the key of another account's answer to the
+            // account's side, so this is a key as its sender wrote it; an answer to the account's own event is the
+            // library's to read, and readKeptEventResponse leaves it.
+            if (!kept && decrypted === undefined && eventKey?.fromMe) {
+              await this.readKeptEventResponse(b, msg, normalizedRoot, opts);
+            }
           }
         }
         this.host.logger.debug('Dropping a message that carries no content of its own', {
@@ -2511,6 +2536,9 @@ export class BaileysEvents {
         const chatId = u.key.remoteJid ? this.host.toNeutralJid(u.key.remoteJid) : undefined;
         this.host.getOnMessageAck()?.(u.key.id, status, chatId);
       }
+      // The library keeps a channel post's server id for this socket only, and a delete needs it.
+      const serverId = u.update?.key?.server_id;
+      if (serverId && u.key?.id) this.keepServerId(u.key.id, serverId);
       // An RSVP of an event with a change kept is read after it, from its own message (see decryptedResponses).
       const held = !!u.key?.id && this.host.isChangeKept?.(u.key.id) === true;
       for (const rsvp of u.update?.eventResponses ?? []) {
@@ -2534,12 +2562,58 @@ export class BaileysEvents {
   }
 
   /**
+   * `msg` with the server id an acknowledgement named for its id, when its own copy carries none. The acknowledgement
+   * of a channel post can be handled before the send that made the post returns, while there is no stored copy for
+   * {@link keepServerId} to change: the copy stored then takes the id from here.
+   */
+  withServerId(msg: WAMessage): WAMessage {
+    const serverId = msg.key?.id ? this.serverIds.get(msg.key.id) : undefined;
+    return serverId && !msg.key.server_id ? { ...msg, key: { ...msg.key, server_id: serverId } } : msg;
+  }
+
+  /** Keep the server id WhatsApp gave a channel post on its stored copy, so a delete can name it after a reconnect. */
+  private keepServerId(messageId: string, serverId: string): void {
+    this.serverIds.delete(messageId);
+    this.serverIds.set(messageId, serverId);
+    if (this.serverIds.size > BaileysEvents.SERVER_ID_LIMIT) {
+      const [oldest] = this.serverIds.keys();
+      this.serverIds.delete(oldest);
+    }
+    const kept = this.host.updateStoredMessage(messageId, stored =>
+      stored.key.server_id === serverId ? stored : { ...stored, key: { ...stored.key, server_id: serverId } },
+    );
+    void kept?.catch((err: unknown) =>
+      this.host.logger.warn('Failed to keep the server id of a channel post', {
+        msgId: messageId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+    // A copy the store refused is kept to be written later, with no stored one to change: it takes the id too, for an
+    // adapter that never saw this acknowledgement (after a restart, or a replaced connection) to write it with.
+    const lib = this.host.getLoadedLib?.();
+    if (!lib) return;
+    this.host.reviseKeptCopy?.(messageId, raw => {
+      try {
+        const copy = revivedInbound(lib, raw);
+        return copy.key.server_id ? raw : keptInboundRaw(lib, { ...copy, key: { ...copy.key, server_id: serverId } });
+      } catch (err) {
+        // A copy that cannot be read stays as it is: the updates after this one in the batch still need handling.
+        this.host.logger.warn('Failed to add the server id of a channel post to its kept copy', {
+          msgId: messageId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return raw;
+      }
+    });
+  }
+
+  /**
    * Baileys `message-receipt.update`: per-participant receipts, which Baileys raises only for group
    * and status messages (1:1 receipts arrive as `messages.update` instead). Only receipts for
    * messages this account sent are reported, and only for those two chat kinds whichever way the list
    * reached this handler; receipts from the account's own linked devices are dropped. The event
    * buffer can merge several receipts of one participant into one entry, so each timestamp the entry
-   * carries becomes its own event. rc14 files a `played` receipt under `readTimestamp`, so on that
+   * carries becomes its own event. 7.1.1 files a `played` receipt under `readTimestamp`, so on that
    * version a voice note that was played reports `read`. A group message's receipts also feed
    * {@link GroupAckAggregator}, which reports the `delivered` and `read` acks Baileys raises for no group message.
    */
@@ -2619,11 +2693,13 @@ export class BaileysEvents {
   }
 
   /**
-   * An RSVP kept because the library could not read the event it answers (see noteUnreadStoredMessage), handed back:
-   * decrypted here with the event's stored secret as the library would have (the creator by phone number, the
-   * responder by the key's author), then reported as an RSVP the library decrypted is (emitEventResponse). A store
-   * that still fails hands its failure back; an event it does not hold, or a response that does not read, is dropped
-   * as the library drops it.
+   * An RSVP kept because the library could not read the event it answers (see noteUnreadStoredMessage), handed back,
+   * or one whose key calls the event its sender's own: decrypted here with the event's stored secret, the creator by
+   * phone number and the responder by the key's author as the library derives them, save that the creator of an event
+   * its sender calls its own is looked for in the stored event's author too. Live, an answer to an event the account
+   * posted is the library's to read, and is left to it. Then reported as an RSVP the library decrypted is
+   * (emitEventResponse). A store that still fails hands its failure back; an event it does not hold, or a
+   * response that does not read, is dropped as the library drops it.
    */
   private async readKeptEventResponse(
     b: typeof BaileysLib,
@@ -2656,19 +2732,40 @@ export class BaileysEvents {
     }
     try {
       const me = b.jidNormalizedUser(meId);
-      const creator = eventKey.participant || eventKey.remoteJid || '';
-      const creatorPn = b.isLidUser(creator)
-        ? ((await socket?.signalRepository?.lidMapping?.getPNForLID(creator)) ?? creator)
-        : creator;
-      const eventCreatorJid = b.getKeyAuthor(
-        { remoteJid: b.jidNormalizedUser(creatorPn), fromMe: me === creatorPn },
-        me,
-      );
+      const author = async (jid: string): Promise<string> => {
+        const pn = b.isLidUser(jid) ? ((await socket?.signalRepository?.lidMapping?.getPNForLID(jid)) ?? jid) : jid;
+        return b.getKeyAuthor({ remoteJid: b.jidNormalizedUser(pn), fromMe: me === pn }, me);
+      };
+      // The creator as the library derives it, from the key as the RSVP's sender sees it.
+      const named = await author(eventKey.participant || eventKey.remoteJid || '');
+      // Live, the library reads an event the account posted, and decrypts the RSVP itself when it takes the account for
+      // its creator: a key its sender calls fromMe names the account whatever chat it carries (getKeyAuthor), and
+      // Baileys 7.1 rewrites the key of another account's answer to that form.
+      if (!opts.redelivery && stored.key.fromMe === true && (eventKey.fromMe || named === me)) return;
+      // A key its sender calls fromMe names the creator only by a participant, and its remoteJid is the other party or
+      // the group: the stored event's author is tried first, in each form it is known by.
+      const creators = eventKey.fromMe
+        ? new Set([
+            ...(await Promise.all(this.decryptionSenderForms(stored.key, this.ownBareJids()).map(author))),
+            named,
+          ])
+        : [named];
       const responderJid = b.getKeyAuthor(msg.key, me);
-      const response = b.decryptEventResponse(
-        { encPayload, encIv },
-        { eventEncKey, eventCreatorJid, eventMsgId: eventKey.id, responderJid },
-      );
+      let response: ReturnType<typeof b.decryptEventResponse> | undefined;
+      let failure: unknown;
+      for (const eventCreatorJid of creators) {
+        try {
+          response = b.decryptEventResponse(
+            { encPayload, encIv },
+            { eventEncKey, eventCreatorJid, eventMsgId: eventKey.id, responderJid },
+          );
+          break;
+        } catch (error) {
+          // Not this creator: AES-GCM authentication did not verify.
+          failure = error;
+        }
+      }
+      if (!response) throw failure;
       await this.emitEventResponse(
         eventKey,
         { eventResponseMessageKey: msg.key, senderTimestampMs: response.timestampMs, response },
@@ -2866,7 +2963,7 @@ export class BaileysEvents {
   /**
    * Baileys `group.join-request`: someone asked to join a group the account admins (join-approval
    * on). Only action 'created' maps to the neutral join_request kind — the wwebjs event has no
-   * revoke/reject counterpart, so only the shared signal is surfaced. Upstream scope caveat: rc14
+   * revoke/reject counterpart, so only the shared signal is surfaced. Upstream scope caveat: 7.1.1
    * emits this event only from the NON_ADMIN_ADD stub (172); the direct self-request stub (144) is
    * unhandled with an upstream TODO (Utils/process-message.js), so an invite-link self-request
    * may produce no event on this engine — the REST list endpoint still sees it. The pn twins are
@@ -3270,7 +3367,7 @@ export class BaileysEvents {
     // Hold the stream handle in the outer scope so the timeout can destroy it. A genuine
     // download/read error still rejects (propagating to the caller's catch as before).
     let stream: (AsyncIterable<Buffer> & { destroy?: () => void }) | undefined;
-    // AbortController cancels the underlying HTTP fetch (via patch-baileys-media-signal) and any
+    // AbortController cancels the underlying HTTP fetch (Baileys passes `options.signal` to it) and any
     // pending reuploadRequest when the deadline fires, the byte cap trips, or reading stops early.
     const abort = new AbortController();
     const abortReason = (): Error =>

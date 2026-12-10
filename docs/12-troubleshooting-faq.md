@@ -299,7 +299,7 @@ initialization deadline, without it.
 
 **Cause:** WhatsApp added a passkey (WebAuthn) step to its companion linking handshake for some
 accounts. That step is enforced server-side inside the linking frames, which live in the engine
-libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.0.0-rc14 implements it, and OpenWA passes the
+libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.1.1 implements it, and OpenWA passes the
 QR string and the pairing-code request straight through to those libraries. There is no OpenWA-side
 fix, and nothing on the client side changes the outcome: switching engine, using a pairing code instead
 of a QR, or presenting a different client identity (`BAILEYS_BROWSER_NAME` or otherwise) all end at the
@@ -338,7 +338,7 @@ keeps the name it was paired with until it is re-linked. See the phone-number pa
 - From the fifth attempt, `lastError` on `GET /api/sessions/{sessionId}` names the same stage
 
 **What a first login does:** once the link is accepted the device logs in on a new connection.
-WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.0.0-rc14),
+WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.1.1),
 writes each one to the session's auth directory with a flush to disk, uploads them in one request of
 about 40 KB and activates the connection. Only then is the session `ready`. On a healthy host all of
 that takes a few seconds; Baileys gives the pre-key step 30. The `stage` on the drop line says how far
@@ -795,14 +795,14 @@ wait for a QR scan, a login WhatsApp never answered and a session that had been 
 The line therefore also carries `stage`, how far that connection had got, and `aliveMs`, how long it
 had existed:
 
-| `stage`             | The connection closed                                                                                                                                                  |
-| ------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `connecting`        | before the connection to WhatsApp opened (no network, a failing DNS or proxy, a refused upgrade, the connecting deadline); the login was never sent                    |
-| `registration`      | while the session waited for a QR scan or a pairing code                                                                                                               |
-| `linked`            | right after the link was accepted                                                                                                                                      |
-| `login_unconfirmed` | before WhatsApp confirmed a linked device's login                                                                                                                      |
-| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.0.0-rc14) |
-| `open`              | after the session had opened                                                                                                                                           |
+| `stage`             | The connection closed                                                                                                                                             |
+| ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `connecting`        | before the connection to WhatsApp opened (no network, a failing DNS or proxy, a refused upgrade, the connecting deadline); the login was never sent               |
+| `registration`      | while the session waited for a QR scan or a pairing code                                                                                                          |
+| `linked`            | right after the link was accepted                                                                                                                                 |
+| `login_unconfirmed` | before WhatsApp confirmed a linked device's login                                                                                                                 |
+| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.1.1) |
+| `open`              | after the session had opened                                                                                                                                      |
 
 The restart WhatsApp asks for once it has accepted a link (close `515`) is expected, and is logged on
 its own as `Baileys link accepted; restarting the connection as WhatsApp asked`
@@ -904,16 +904,10 @@ not recognise: see "Session stuck at `action_required`" above.
 - Startup logs contain `The installed whatsapp-web.js is missing N of OpenWA's install-time patches: …`,
   or the same line naming `@whiskeysockets/baileys`
 - One capability fails while everything around it works: an unnamed `500` from a single route,
-  a status media send that never arrives, an app-state
-  resync that never settles
-- On Baileys, the process exits with `TypeError: terminated` some seconds after an
-  `Inbound media download passed MEDIA_DOWNLOAD_TIMEOUT_MS` warning (the media-stream patch is missing)
-- On Baileys, the log repeats `Baileys connection dropped; reconnecting` with `statusCode=500` and
+  or a status media send that never arrives
+- On Baileys, the log can repeat `Baileys connection dropped; reconnecting` with `statusCode=500` and
   `reason=Stream Errored (ack)` about every 50 minutes, and the account may stop receiving until the
   session is restarted (the status-ack patch is missing)
-- On Baileys, contact statuses never reach the status list of an account that receives them as
-  `<status>` stanzas (the status-ack patch is missing, or is the 0.30.1 revision, which only
-  acknowledged them)
 - On whatsapp-web.js, a session that is not linked yet never shows a QR code, and the start fails with
   `auth timeout` (the login-route patch is missing)
 
@@ -938,15 +932,15 @@ node scripts/patch-wwebjs-media-id.js
 
 If a patcher answers with an unsupported-shape error instead of applying, the installed library has
 moved and the transform needs re-evaluating against it. Reinstalling will not help; open an issue
-quoting the message it printed. The one exception is `patch-baileys-pairing.js` saying the backport
-was cut short: an interrupted install left it half applied, and reinstalling `@whiskeysockets/baileys`
+quoting the message it printed. The exceptions are `patch-baileys-pairing.js` or
+`patch-baileys-sync-actions.js` saying the patch was cut short, and `patch-baileys-status-ack.js` saying
+the tree carries the patch in another shape than the one it writes: an interrupted install or an earlier
+version of the patch left it that way, and reinstalling `@whiskeysockets/baileys`
 (`rm -rf node_modules/@whiskeysockets/baileys && npm ci`) is the fix.
 
-> A patch that never applied is not fatal on its own, with two exceptions: without
-> `patch-baileys-media-stream.js`, a Baileys media download abandoned at `MEDIA_DOWNLOAD_TIMEOUT_MS` or
-> the byte cap can end the process with `TypeError: terminated`, and without
+> A patch that never applied is not fatal on its own, with one exception: without
 > `patch-baileys-status-ack.js`, an account that WhatsApp sends contact statuses to as `<status>`
-> stanzas drops its connection about every 50 minutes and stores none of them. Every other patch
+> stanzas can drop its connection about every 50 minutes. Every other patch
 > affects only the capability it repairs and the rest of the gateway runs normally, which is why this
 > is easy to misread as a bug in one route.
 
@@ -986,40 +980,47 @@ a failed probe there is logged as `watchdog_probe_failed_warmup` and not counted
 is too small, so treat any value above it as an escape hatch you reached for after seeing the error
 above, not as a default worth pre-emptively setting.
 
-A probe that answers alive but takes 5 s or more is logged (`action: watchdog_probe_slow`, with
-`durationMs`), one line per slow probe. The time is measured in the gateway, so a busy page and a
-busy gateway process both show in it.
-
-The probe cannot see a session that answers but receives its inbound messages late. That shows when the
-messages arrive: one that reaches the gateway more than 60 s after it was sent is logged
-(`action: inbound_message_late`, with `lagSeconds`), and the rest of a burst as one line per minute
-(`action: inbound_messages_late`, with `count` and `maxLagSeconds`). Messages sent before the page was last
-ready, the backlog of every start and reload, are not counted, nor is one that arrived unreadable and was
-delivered once decrypted. The lag compares WhatsApp's timestamp with the host clock, so a host clock more
-than a minute fast reports every message.
-
-WhatsApp Web's own connection state is logged on every change (`action: wa_state_changed`, with `state`).
-A reconnect logs `OPENING`, a brief `PAIRING`, then `CONNECTED`; `PAIRING` there is a step of the reconnect
-and does not ask for the device to be linked again. The state can change while the session status stays
-`ready`. Late messages next to such lines mean the connection dropped and came back; late messages with no
-state line in the gap mean the page held them while connected.
-
-One cause of the second case is the browser's storage. Chrome for Testing keeps the IndexedDB of a new
-profile in SQLite, where one write transaction blocks every other write of the same database, so one long
-write inside WhatsApp Web holds inbound messages back for every chat. OpenWA starts a new browser profile
-on LevelDB instead, by appending `--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores`
-to the browser flags unless `PUPPETEER_ARGS` names an `IdbSqlite` feature itself. A session linked before
-that keeps its SQLite store (`Default/IndexedDB/https_web.whatsapp.com_0/` in its profile, where LevelDB
-uses `https_web.whatsapp.com_0.indexeddb.leveldb/`) until it is logged out and linked again, which starts
-a new profile. Do not turn the feature off with `--disable-features=IdbSqliteOnDiskRollout`: the browser
-then deletes the existing store on start, which logs the session out.
-
 > Do not set it to `0`, and do not reach for a row of nines. The gateway refuses to boot on either.
 > Puppeteer only arms its timer for a truthy value, so `0` drops the bound altogether and a wedged
 > renderer will hold the command, and the request waiting on it, forever — a hung request is worse
 > than a failed one. Above `2147483647` Node's timer overflows, warns `TimeoutOverflowWarning`, and
 > fires after 1 ms instead, so every command in the launch handshake fails with this same error and
 > the browser never starts.
+
+A probe that answers alive but takes 5 s or more is logged (`action: watchdog_probe_slow`, with
+`durationMs`), one line per slow probe. The time is measured in the gateway, so a busy page and a
+busy gateway process both show in it. A probe that fails while the gateway itself was held up for
+5 s or more in total (a long synchronous database read, a suspended host) is not counted against the
+session; it is logged as `action: watchdog_probe_inconclusive`, with `heldMs`.
+
+The probe cannot see a session that answers but receives its inbound messages late. That shows when the
+messages arrive: the first that reaches the gateway more than 60 s after it was sent is logged at once
+(`action: inbound_message_late`, with `lagSeconds`), and any others of the following 60 s as one line when
+that minute ends (`action: inbound_messages_late`, with `count` and `maxLagSeconds`), so a long burst costs
+two lines a minute. Messages sent before the page was last ready, the backlog of every start and reload,
+are not counted, nor is one that arrived unreadable and was delivered once decrypted. The lag compares
+WhatsApp's timestamp with the host clock, so a host clock more than a minute fast reports every message.
+
+From the moment the session is ready, WhatsApp Web's own connection state is logged on every change
+(`action: wa_state_changed`, with `state`); the states while the page loads or waits for a QR scan or a
+pairing code are not.
+A reconnect logs `OPENING`, a brief `PAIRING`, then `CONNECTED`; `PAIRING` there is a step of the reconnect
+and does not ask for the device to be linked again. The state can change while the session status stays
+`ready`. Late messages next to such lines mean the connection dropped and came back. Late messages with no
+state line in the gap mean the page held them while connected, or the gateway took them late: the lag is
+taken when the gateway handles a message, so a stalled gateway process shows the same way.
+
+One cause of a page holding messages is the browser's storage. Chrome for Testing keeps the IndexedDB of a
+new profile in SQLite, where one write transaction blocks every other write of the same database, so one
+long write inside WhatsApp Web holds inbound messages back for every chat. OpenWA starts a new browser
+profile on LevelDB instead, by appending `--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores`
+to the browser flags unless `PUPPETEER_ARGS` names an `IdbSqlite` feature itself or the profile already
+holds a SQLite store (`Default/IndexedDB/https_web.whatsapp.com_0/` in its profile, where LevelDB uses
+`https_web.whatsapp.com_0.indexeddb.leveldb/`). Such a profile, a session linked before this, keeps its
+store until it is logged out and linked again, which starts a new profile. It gets no flag because Chrome
+for Testing 156 deletes an existing SQLite store when given that stage, which logs the session out. For the
+same reason, do not turn the feature off with `--disable-features=IdbSqliteOnDiskRollout`: the browser then
+deletes the existing store on start.
 
 ### Issue: Media Upload Fails
 
@@ -1679,7 +1680,7 @@ retention/encryption to completed archives externally; see the [backup and resto
 
 **Q: I lost the admin API key. How do I get back in?**
 
-> A: Keys are stored hashed, so the database cannot give it back. Try the key in `data/.api-key` (or `BOOTSTRAP_KEY_FILE`), or the `API_MASTER_KEY` value set when the key table was last seeded, which still works while that key is an active, unscoped ADMIN key. Failing that, use another unscoped ADMIN key to mint a replacement. With neither, stop the instance and write a new key's hash into the lost key's row in the main database, which keeps every other key working. The steps are in [Recovering a lost admin key](./04-security-design.md#recovering-a-lost-admin-key).
+> A: Keys are stored hashed, so the database cannot give it back. Try the key in `data/.api-key` (or `BOOTSTRAP_KEY_FILE`), or the `API_MASTER_KEY` value set when the key table was last seeded, which still works while that key is an active, unscoped ADMIN key. Failing that, use another unscoped ADMIN key that blocks no capability to mint a replacement. With neither, stop the instance and write a new key's hash into the lost key's row in the main database, which keeps every other key working. The steps are in [Recovering a lost admin key](./04-security-design.md#recovering-a-lost-admin-key).
 
 **Q: The key from `data/.api-key` is refused with `Invalid API key`. What is wrong?**
 
@@ -1718,6 +1719,7 @@ available_events:
   - presence.update # A subscribed chat's presence changed (Baileys only; the subscribe route answers 501 on whatsapp-web.js; payload: sessionId, chatId, participants, groupOnlineCount)
   - event.response # A guest answered a WhatsApp event invitation (Baileys only; payload: sessionId, eventMessageId, chatId, responderId, response, responseMessageId, timestamp)
   - poll.vote # A voter selected or cleared options on a poll (Baileys requires the poll creation message in the session store; payload: sessionId, pollMessageId, chatId, voterId, selectedOptions, pollName, timestamp, timestampMs)
+  - chat.update # A chat was muted, unmuted, archived or unarchived (payload: sessionId, chatId, muted, muteExpiration, archived, changedAt)
   - call.accepted # A ringing call was answered (Baileys only; payload: sessionId, callId, from, outcome, isVideo, isGroup, timestamp)
   - call.rejected # A ringing call was declined (Baileys only)
   - call.missed # A ringing call was never picked up (Baileys only)

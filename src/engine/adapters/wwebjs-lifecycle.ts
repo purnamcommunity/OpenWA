@@ -1,4 +1,5 @@
 import * as qrcode from 'qrcode';
+import * as fs from 'fs';
 import { nextQrTiming, type QrTiming } from '../qr-timing';
 import * as path from 'path';
 import { HttpException } from '@nestjs/common';
@@ -42,10 +43,20 @@ export const disableUnreadCountBridge = (): void => {
  * Chrome for Testing keeps the IndexedDB of a new profile in SQLite, where stable Chrome uses LevelDB. On SQLite one
  * write transaction blocks every other write of the same database, so one long write inside WhatsApp Web holds
  * inbound messages back for every chat while the session reads connected (#2174). This stage starts a new profile on
- * LevelDB and leaves an existing SQLite store as it is. Turning the feature off instead deletes an existing store,
- * which logs the session out.
+ * LevelDB. It is passed only to a profile that holds no SQLite store: Chrome for Testing 158 leaves such a store as it
+ * is, but 156 deletes it, and so does turning the feature off, which logs the session out.
  */
 export const NEW_PROFILE_IDB_BACKEND_ARG = '--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores';
+
+/** Whether a browser profile holds an IndexedDB store in SQLite: a folder without the `.indexeddb.` suffix of LevelDB. */
+function holdsSqliteIdbStore(profileDir: string): boolean {
+  try {
+    return fs.readdirSync(path.join(profileDir, 'Default', 'IndexedDB')).some(name => !name.includes('.indexeddb.'));
+  } catch (error) {
+    // No folder is a new profile. One that cannot be read gets no stage, which deletes nothing.
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
 
 /**
  * Detect Puppeteer's "Execution context was destroyed" error. During `Client.inject()` this is most
@@ -96,6 +107,16 @@ export function isMissingRequireError(error: unknown): boolean {
 
 /** What whatsapp-web.js throws, as a bare string, when its wait for WhatsApp Web to boot runs out of authTimeoutMs. */
 const INJECT_AUTH_TIMEOUT = 'auth timeout';
+
+/** The cached HTML of a localized pin; undefined leaves an unreadable one to the library's strict cache to refuse. */
+function readPinnedHtml(pin: NonNullable<Awaited<ReturnType<typeof resolveWebVersionPin>>>): Buffer | undefined {
+  if (pin.webVersionCache.type !== 'local') return undefined;
+  try {
+    return fs.readFileSync(path.join(pin.webVersionCache.path, `${pin.webVersion}.html`));
+  } catch {
+    return undefined;
+  }
+}
 
 /**
  * A launch failure as the rest of the gateway reads it. 1.34.8 bounds its wait for WhatsApp Web's socket to
@@ -468,7 +489,10 @@ export class WwebjsLifecycle {
       const puppeteerArgs = withPinnedBrowserLocale(validatedArgs);
       // Configured args that name the feature have chosen a backend. Appended after validation: the allowlist
       // takes plain feature names only.
-      if (!puppeteerArgs.some(arg => arg.includes('IdbSqlite'))) {
+      if (
+        !puppeteerArgs.some(arg => arg.includes('IdbSqlite')) &&
+        !holdsSqliteIdbStore(wwjsAuthDir(this.host.config.sessionDataPath, this.host.config.sessionId))
+      ) {
         puppeteerArgs.push(NEW_PROFILE_IDB_BACKEND_ARG);
       }
 
@@ -698,14 +722,12 @@ export class WwebjsLifecycle {
       // only reads: it persists nothing when the cache served the page.
       ...(versionPin ?? { webVersionCache: { type: 'none' as const } }),
     });
-    // When SHA-256 verification succeeded in resolveWebVersionPin, serve the verified in-memory
-    // bytes directly during Client.initWebVersionCache instead of letting LocalWebCache re-read
-    // the file from disk (eliminates the disk TOCTOU window between verification and launch).
-    const verifiedHtml = getVerifiedPinnedHtml(versionPin);
-    if (
-      verifiedHtml !== undefined &&
-      typeof (client as unknown as { initWebVersionCache?: unknown }).initWebVersionCache === 'function'
-    ) {
+    // The library's initWebVersionCache hooks the page with handlers that catch nothing, so a browser closing while
+    // the page loads leaves a rejection with no owner. A pinned build is served here instead, from the bytes
+    // verified in resolveWebVersionPin when a SHA-256 was checked (which also closes the window between the check and
+    // LocalWebCache re-reading the file). Unpinned, its handler only reads the page for a cache that keeps nothing.
+    const pinnedHtml = versionPin && (getVerifiedPinnedHtml(versionPin) ?? readPinnedHtml(versionPin));
+    if (typeof (client as unknown as { initWebVersionCache?: unknown }).initWebVersionCache === 'function') {
       const target = client as unknown as {
         initWebVersionCache: () => Promise<void>;
         pupPage: {
@@ -720,24 +742,36 @@ export class WwebjsLifecycle {
           ) => void;
         };
       };
-      const htmlBody = verifiedHtml.toString('utf8');
-      target.initWebVersionCache = async () => {
-        await target.pupPage.setRequestInterception(true);
-        target.pupPage.on('request', req => {
-          if (req.url() === 'https://web.whatsapp.com/') {
-            void Promise.resolve(
-              req.respond({
-                status: 200,
-                contentType: 'text/html',
-                body: htmlBody,
-              }),
-            ).catch(() => undefined);
-          } else {
-            void Promise.resolve(req.continue()).catch(() => undefined);
-          }
-        });
-      };
+      if (!versionPin) {
+        target.initWebVersionCache = () => Promise.resolve();
+      } else if (pinnedHtml) {
+        const htmlBody = pinnedHtml.toString('utf8');
+        target.initWebVersionCache = async () => {
+          await target.pupPage.setRequestInterception(true);
+          target.pupPage.on('request', req => {
+            if (req.url() === 'https://web.whatsapp.com/') {
+              void Promise.resolve(
+                req.respond({
+                  status: 200,
+                  contentType: 'text/html',
+                  body: htmlBody,
+                }),
+              ).catch(() => undefined);
+            } else {
+              void Promise.resolve(req.continue()).catch(() => undefined);
+            }
+          });
+        };
+      }
     }
+    // A teardown that ran before whatsapp-web.js handed the browser over found nothing to kill, and a launch whose
+    // page never loads never reaches the end that closes it: kill the browser as it is handed over.
+    const hooks = authStrategy as unknown as { afterBrowserInitialized: () => Promise<void> };
+    const afterBrowser = hooks.afterBrowserInitialized.bind(hooks);
+    hooks.afterBrowserInitialized = async () => {
+      if (this.launching === client && (this.tearingDown || this.client !== client)) this.killBrowser(client);
+      await afterBrowser();
+    };
     this.client = client;
 
     this.setupEventHandlers();
@@ -1617,18 +1651,11 @@ export class WwebjsLifecycle {
     // With the client already let go, a launch still in progress can own a browser: whatsapp-web.js assigns
     // pupBrowser only after puppeteer.launch, so a stop that landed before that closed nothing, and a page that
     // never loads (page.goto without a timeout) never reaches the finally in runInitAttempt that would close it.
+    // A browser not yet handed over at all is killed as it is (see runInitAttempt).
     const target = client ?? this.launching;
     if (!target) return;
 
-    try {
-      // pupBrowser is the Puppeteer Browser; .process() is the Chromium ChildProcess (null if already gone).
-      const proc = (
-        target as unknown as { pupBrowser?: { process?: () => { kill?: (sig: string) => void } | null } }
-      ).pupBrowser?.process?.();
-      proc?.kill?.('SIGKILL');
-    } catch (err) {
-      this.host.logger.warn('forceDestroy: failed to kill the browser process', { error: String(err) });
-    }
+    this.killBrowser(target);
     if (!client) return;
 
     try {
@@ -1639,6 +1666,19 @@ export class WwebjsLifecycle {
       });
     } finally {
       this.finishClientTeardown(client);
+    }
+  }
+
+  /** SIGKILL this client's own Chromium process, if whatsapp-web.js has handed its browser over. */
+  private killBrowser(client: Client): void {
+    try {
+      // pupBrowser is the Puppeteer Browser; .process() is the Chromium ChildProcess (null if already gone).
+      const proc = (
+        client as unknown as { pupBrowser?: { process?: () => { kill?: (sig: string) => void } | null } }
+      ).pupBrowser?.process?.();
+      proc?.kill?.('SIGKILL');
+    } catch (err) {
+      this.host.logger.warn('Failed to kill the browser process', { error: String(err) });
     }
   }
 

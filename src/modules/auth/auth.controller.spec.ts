@@ -7,6 +7,8 @@ import type { ApiKey } from './entities/api-key.entity';
 import { ApiKeyCapability } from './api-key-permissions';
 import type { AuthService } from './auth.service';
 import type { AuditService } from '../audit/audit.service';
+import { BadRequestException } from '@nestjs/common';
+import { ALLOWED_IPS_MAX } from './dto/api-key.dto';
 
 // Key-lifecycle routes carry no session dimension, so the guard's allowedSessions fence can never
 // bite on them — the class-level @RequireUnscopedKey marker is what keeps a session-scoped ADMIN
@@ -52,7 +54,7 @@ describe('AuthController — API-key lifecycle audit logging', () => {
     delete: jest.Mock;
     revoke: jest.Mock;
   };
-  let auditService: { logInfo: jest.Mock };
+  let auditService: { logInfo: jest.Mock; logWarn: jest.Mock };
   let controller: AuthController;
 
   beforeEach(() => {
@@ -79,7 +81,7 @@ describe('AuthController — API-key lifecycle audit logging', () => {
       delete: jest.fn().mockResolvedValue(undefined),
       revoke: jest.fn().mockResolvedValue({ ...createdKey, isActive: false }),
     };
-    auditService = { logInfo: jest.fn().mockResolvedValue(null) };
+    auditService = { logInfo: jest.fn().mockResolvedValue(null), logWarn: jest.fn().mockResolvedValue(null) };
     controller = new AuthController(authService as unknown as AuthService, auditService as unknown as AuditService);
   });
 
@@ -295,6 +297,63 @@ describe('AuthController — API-key lifecycle audit logging', () => {
     });
   });
 
+  // A refusal of the fence is a refused request of a stored key, which the guard records for every other route; the
+  // row names the target, never the request body.
+  describe('a fence refusal in the audit log', () => {
+    const restrictedActor = {
+      ...actor,
+      deniedPermissions: [ApiKeyCapability.MESSAGES_READ],
+      allowedIps: ['203.0.113.0/24'],
+    } as ApiKey;
+    const refused = (message: string, targetKeyId?: string) =>
+      expect(auditService.logWarn).toHaveBeenCalledWith(AuditAction.API_KEY_AUTH_FAILED, {
+        apiKey: restrictedActor,
+        ipAddress: '203.0.113.7',
+        method: 'POST',
+        path: '/auth/api-keys',
+        errorMessage: expect.stringContaining(message) as unknown,
+        ...(targetKeyId ? { metadata: { targetKeyId } } : {}),
+      });
+
+    it('records a refused create', async () => {
+      await expect(
+        controller.create({ name: 'new-key', allowedIps: ['198.51.100.1'] }, makeReq(), restrictedActor),
+      ).rejects.toThrow('limited to an IP list');
+
+      refused('limited to an IP list');
+    });
+
+    it('records a refused update, naming its target', async () => {
+      authService.findOne.mockResolvedValueOnce({ id: 'k1', deniedPermissions: [ApiKeyCapability.SESSIONS_CREATE] });
+
+      await expect(controller.update('k1', { name: 'renamed' }, makeReq(), restrictedActor)).rejects.toThrow(
+        'block everything it blocks',
+      );
+
+      refused('block everything it blocks', 'k1');
+    });
+
+    it.each(['revoke', 'delete'] as const)('records a refused %s, naming its target', async action => {
+      authService.findOne.mockResolvedValueOnce({ id: 'k1', deniedPermissions: [ApiKeyCapability.SESSIONS_CREATE] });
+
+      await expect(controller[action]('k1', makeReq(), restrictedActor)).rejects.toThrow('revoke or delete only');
+
+      refused('revoke or delete only', 'k1');
+    });
+
+    it('records nothing for an action inside the fence', async () => {
+      authService.findOne.mockResolvedValueOnce({
+        id: 'k1',
+        deniedPermissions: [ApiKeyCapability.MESSAGES_READ],
+        allowedIps: ['203.0.113.9'],
+      });
+
+      await controller.revoke('k1', makeReq(), restrictedActor);
+
+      expect(auditService.logWarn).not.toHaveBeenCalled();
+    });
+  });
+
   describe('a capability-restricted key that is also limited by IP list and expiry', () => {
     const confined = {
       ...actor,
@@ -319,6 +378,44 @@ describe('AuthController — API-key lifecycle audit logging', () => {
         allowedIps: ['203.0.113.0/24', '198.51.100.7'],
         expiresAt: '2030-01-01T00:00:00.000Z',
       });
+    });
+
+    // A key holds at most ALLOWED_IPS_MAX entries. One stored before that bound keeps working, but a key created
+    // under it takes no more than a request could name.
+    it('answers 400 for a key that would take an IP list longer than a key may hold', async () => {
+      const own = Array.from({ length: ALLOWED_IPS_MAX + 1 }, (_, i) => `10.0.${i >> 8}.${i & 255}`);
+      const legacy = { ...confined, allowedIps: own } as ApiKey;
+
+      await expect(controller.create({ name: 'new-key' }, makeReq(), legacy)).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(authService.createApiKey).not.toHaveBeenCalled();
+
+      await controller.create({ name: 'new-key', allowedIps: ['10.0.0.1'] }, makeReq(), legacy);
+      expect(authService.createApiKey).toHaveBeenCalledWith(expect.objectContaining({ allowedIps: ['10.0.0.1'] }));
+
+      const atBound = { ...confined, allowedIps: own.slice(0, ALLOWED_IPS_MAX) } as ApiKey;
+      await controller.create({ name: 'new-key' }, makeReq(), atBound);
+      expect(authService.createApiKey).toHaveBeenLastCalledWith(
+        expect.objectContaining({ allowedIps: own.slice(0, ALLOWED_IPS_MAX) }),
+      );
+    });
+
+    // The refusal of a request past the key's own limits is audited; the length of its list does not hide one.
+    it('refuses a later expiry with 403 whatever the length of the IP list it would take', async () => {
+      for (const length of [ALLOWED_IPS_MAX, ALLOWED_IPS_MAX + 1]) {
+        const own = Array.from({ length }, (_, i) => `10.0.${i >> 8}.${i & 255}`);
+        const holder = { ...confined, allowedIps: own } as ApiKey;
+
+        await expect(
+          controller.create({ name: 'new-key', expiresAt: '2031-01-01T00:00:00.000Z' }, makeReq(), holder),
+        ).rejects.toThrow('expire no later than it does');
+        expect(auditService.logWarn).toHaveBeenLastCalledWith(
+          AuditAction.API_KEY_AUTH_FAILED,
+          expect.objectContaining({ apiKey: holder }),
+        );
+      }
+      expect(authService.createApiKey).not.toHaveBeenCalled();
     });
 
     it('creates a key limited to part of its IP list and an earlier expiry as asked', async () => {
@@ -419,6 +516,35 @@ describe('AuthController — API-key lifecycle audit logging', () => {
       await controller.update('k1', { name: 'renamed' }, makeReq(), confined);
 
       expect(authService.update).toHaveBeenCalledWith('k1', { name: 'renamed' });
+    });
+
+    it("reads each entry of a key's IP list and of its own at most twice", async () => {
+      // Each read of an entry calls isIP once.
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const net = require('net') as { isIP: (input: string) => number };
+      const isIP = net.isIP;
+      let reads = 0;
+      net.isIP = input => {
+        reads++;
+        return isIP(input);
+      };
+      // Each requested address lies within the last entry of the key's own list only.
+      const ownIps = [...Array.from({ length: 99 }, (_, i) => `198.18.${i >> 8}.${i & 255}`), '10.0.0.0/8'];
+      const allowedIps = Array.from({ length: 100 }, (_, i) => `10.0.${i >> 8}.${i & 255}`);
+      const actor = { ...confined, allowedIps: ownIps } as ApiKey;
+      try {
+        await controller.create({ name: 'new-key', allowedIps }, makeReq(), actor);
+        expect(authService.createApiKey).toHaveBeenCalledWith(expect.objectContaining({ allowedIps }));
+        expect(reads).toBeGreaterThanOrEqual(ownIps.length + allowedIps.length);
+        expect(reads).toBeLessThanOrEqual(2 * (ownIps.length + allowedIps.length));
+
+        await expect(
+          controller.create({ name: 'new-key', allowedIps: [...allowedIps, '192.0.2.1'] }, makeReq(), actor),
+        ).rejects.toThrow('addresses within that list');
+        expect(authService.createApiKey).toHaveBeenCalledTimes(1);
+      } finally {
+        net.isIP = isIP;
+      }
     });
   });
 

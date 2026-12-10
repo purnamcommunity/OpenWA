@@ -1,7 +1,7 @@
 import { Injectable, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
-import { Repository, DataSource, FindOptionsWhere, IsNull, type UpdateResult } from 'typeorm';
+import { Repository, DataSource, FindOptionsWhere, IsNull, type EntityManager, type UpdateResult } from 'typeorm';
 import { Session, SessionStatus } from './entities/session.entity';
 import { EngineFactory } from '../../engine/engine.factory';
 import { EngineRegistry } from '../../engine/engine-registry.service';
@@ -525,6 +525,7 @@ export class SessionEngineLifecycle {
         this.phoneWrites.forget(id);
         this.rows.forget(id);
         this.keepingRetired.delete(id);
+        this.eventWiring.forget(id);
       },
       retireKeeping: (id, engine) => this.retireKeeping(id, engine),
       forgetClaim: (id, ownsClaim) => this.ownership?.forget(id, ownsClaim),
@@ -609,6 +610,11 @@ export class SessionEngineLifecycle {
   /** Delegate: SessionEngineControls.holdDelete. */
   holdDelete(id: string): () => void {
     return this.controls.holdDelete(id);
+  }
+
+  /** Delegate: SessionEngineControls.refuseDeleteDuringRestore. */
+  refuseDeleteDuringRestore(id: string, manager?: EntityManager): Promise<void> | undefined {
+    return this.controls.refuseDeleteDuringRestore(id, manager);
   }
 
   /**

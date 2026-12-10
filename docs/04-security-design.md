@@ -108,12 +108,17 @@ stored under the number WhatsApp holds.
 The key-lifecycle routes (`/api/auth/api-keys`) are fenced with `@RequireUnscopedKey()`: session- and
 chat-scoped keys are refused. A capability-restricted ADMIN may manage keys unless it blocks
 `apikeys:manage`, within three limits of its own: the capabilities it blocks, its `allowedIps` and its
-`expiresAt`. A key it creates inherits all of its blocked capabilities, and its IP list and expiry
-unless the request names a list inside its own or an earlier expiry. It may update, revoke or delete
-only a key that already carries those limits (it blocks everything the admin blocks, its addresses
-fall within the admin's list, it expires no later), and an update must leave the key within them. Any
+`expiresAt`. A key it creates inherits all of its blocked capabilities, its IP list when it has one,
+unless the request names one each of whose entries lies within an entry of its own, and its expiry
+when it expires, unless the request names the same or an earlier one. An IP list longer than the 2000
+entries a key may hold, stored before that bound, is not inherited: the request must name one, or it
+is refused with `400`. An admin without an IP list or an
+expiry does not limit that field. It may update, revoke or delete only a key that already carries
+those limits (it blocks everything the admin blocks, each entry of its IP list lies within an entry
+of the admin's, it expires no later), and an update must leave the key within them. Any
 other request is refused with `403`, as is a change to its own blocklist and a wider IP list or later
-expiry for itself; it may revoke or delete itself. It therefore cannot mint, widen or remove
+expiry for itself; it may revoke or delete itself. Each such refusal is audited as `api_key_auth_failed`,
+naming the target key when there is one. It therefore cannot mint, widen or remove
 credentials beyond its own confinement. Narrowing its own IP list or bringing its own expiry forward
 is allowed, and it costs the admin the keys it created before: they keep the wider list or the later
 expiry, so they no longer carry its limits and it can no longer change or remove them. An ADMIN that
@@ -231,15 +236,20 @@ found where it was saved, or replaced. Try these in order. If every key stopped 
    `cat data/.api-key`, with `docker compose exec openwa-api cat /app/data/.api-key` on the compose
    deployment, or with `kubectl exec openwa-0 -- cat /app/data/.api-key` on the Helm chart (release `openwa`). The file has no
    trailing newline, so the shell prompt follows the key on the same line: copy only the key. The key
-   manages keys only while it still meets step 2's conditions. Once it is demoted from `admin`,
-   given any `allowedSessions` or `allowedChats`, or given `allowedIps` that exclude your address,
-   the file and the banner line remain but key management is refused; go on to step 2 or 3.
+   manages keys only while it is an active, unexpired `admin` key without `allowedSessions` or
+   `allowedChats`, used from an address its `allowedIps` (when set) admits, that leaves `apikeys:manage`
+   available; other `deniedPermissions` hold it to its own limits, as in step 2. Once it is demoted from `admin`,
+   given any `allowedSessions` or `allowedChats`, given `allowedIps` that exclude your address, or
+   blocked from `apikeys:manage`, the file and the banner line remain but key management is refused;
+   go on to step 2 or 3.
 
-2. **Another ADMIN key.** Any active, unexpired `admin` key without `allowedSessions` or
-   `allowedChats`, used from an address its `allowedIps` (when set) admits, can manage keys: mint a
-   replacement with `POST /api/auth/api-keys` (`{"name": "Admin", "role": "admin"}`; the raw key is
-   returned once, in `apiKey`), then revoke the lost one with `POST /api/auth/api-keys/:id/revoke`,
-   or do both from the dashboard's API Keys page.
+2. **Another ADMIN key.** Any active, unexpired `admin` key without `allowedSessions`,
+   `allowedChats` or `deniedPermissions`, used from an address its `allowedIps` (when set) admits,
+   can manage keys: mint a replacement with `POST /api/auth/api-keys` (`{"name": "Admin", "role": "admin"}`;
+   the raw key is returned once, in `apiKey`), then revoke the lost one with
+   `POST /api/auth/api-keys/:id/revoke`, or do both from the dashboard's API Keys page. An `admin`
+   key with `deniedPermissions` that leave `apikeys:manage` available manages keys only within its
+   own limits: its replacement inherits them, and it cannot revoke a key less limited than itself.
 
 3. **Replace the key in the main database.** With no usable ADMIN key left, give the lost key's row
    a new key; every other key keeps working. Stop the instance and copy the main database aside. Then
@@ -368,20 +378,20 @@ OpenWA serves plain HTTP on its port; terminate **TLS at your reverse proxy / lo
 
 > **There is currently no application-level encryption at rest.** API keys are stored **hashed** (one-way) in the database, but the first-boot key file and other sensitive values are stored as plaintext in the database / on disk and are protected by filesystem and database permissions, not by encryption. Encryption at rest for these fields is a roadmap item, not a shipped feature — do not assume it.
 
-| Data                                                                | At rest                                                                                                       | How it is protected                                                                                                                                                                                                                                                                                                                   |
-| ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| API keys                                                            | **Hashed** — SHA-256 with an optional `API_KEY_PEPPER` HMAC; never reversible                                 | A database leak alone cannot recover the keys; with a pepper set, hashes can't be precomputed offline. See §4.2.                                                                                                                                                                                                                      |
-| Session auth state (WhatsApp credentials)                           | Plaintext on disk (the engine's auth store under the data volume)                                             | Filesystem permissions on the data volume — keep it private.                                                                                                                                                                                                                                                                          |
-| Webhook secrets and custom headers                                  | Plaintext: `webhooks.secret` (`varchar`) and custom `webhooks.headers` (JSON, may carry receiver credentials) | Database access control; never returned by the webhook read DTOs (write-only) and omitted from `GET /api/infra/export-data` webhook rows.                                                                                                                                                                                             |
-| Proxy credentials                                                   | Plaintext — `sessions.proxyUrl` may embed `user:pass`                                                         | Database access control; never returned by the session read DTOs — only masked `proxyHost`, `proxyType` (derived from the URL scheme), and `hasCredentials` on `GET/PATCH /proxy`. The userinfo is also stripped from `GET /api/infra/export-data` session rows; scheme and host survive so a restore cannot silently connect direct. |
-| Bootstrap admin key file (`data/.api-key`, or `BOOTSTRAP_KEY_FILE`) | Plaintext raw ADMIN key, written `0600` on first boot                                                         | Owner-only file permissions; removed when the key it holds is revoked or deleted. Delete it once the key is stored elsewhere.                                                                                                                                                                                                         |
-| Plugin instance secrets                                             | Plaintext: `plugin_instances.secret`, `verifyToken`, `config`                                                 | Database access control; `secret`, `verifyToken` and the config fields a plugin marks secret are masked on API reads. `GET /api/infra/export-data` leaves them out unless `?includePluginSecrets=true`, which exports them verbatim, so treat such an export file as a secret.                                                        |
-| Generated config (`data/.env.generated`)                            | Plaintext file, written `0600`                                                                                | Owner-only file permissions.                                                                                                                                                                                                                                                                                                          |
-| Recovery journal (`RECOVERY_JOURNAL_PATH`)                          | Plaintext JSON lines, `0600`: kept changes (edited text), event data, delivery copies, sent bulk items        | Owner-only file permissions; written while the database refuses work and while a cleared chat's deletions (message, chat and session ids) still go to plugins, emptied once nothing is kept.                                                                                                                                          |
-| Queued webhook jobs (Redis, with `QUEUE_ENABLED=true`)              | Plaintext JSON: the body to post, and the pre-hook data while failure payloads are retained (`replayData`)    | Redis access control. A job also holds, when its outbox row could not be written, the pre-hook data (`unwritten`) and the change of the message the queuing node wrote (`unwrittenChange`, a 60 s `held:` key); a `webhook:before` redaction does not apply to them in Redis. Kept: completed 1 h or 10,000, failed 24 h or 5,000.    |
-| Media files (`STORAGE_TYPE=local`, under `STORAGE_LOCAL_PATH`)      | Plaintext files: `0600` in `0700` directories, under a root set `0700` at every boot when the gateway owns it | Owner-only permissions; the gateway warns at boot when it does not own the root. Files written before 0.31.0 keep their mode but sit under the `0700` root. With `STORAGE_TYPE=s3` the bucket policy protects the objects; the root, set the same way, can hold what was stored before the move and any outage fallback.              |
-| Storage export archive (`data/exports/`)                            | Plaintext `tar.gz` of every stored file, written `0600` in a `0700` directory                                 | Owner-only permissions, so as private as the media it copies, on `local` and `s3` alike. Deleted after `STORAGE_EXPORT_TTL_MS` (default 1 h), or by the boot sweep once older than `STORAGE_EXPORT_SWEEP_MAX_AGE_MS` (default 24 h). Treat it as the media store itself.                                                              |
-| Message content                                                     | Plaintext in the `messages` table                                                                             | Database access control.                                                                                                                                                                                                                                                                                                              |
+| Data                                                                | At rest                                                                                                                                      | How it is protected                                                                                                                                                                                                                                                                                                                   |
+| ------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API keys                                                            | **Hashed** — SHA-256 with an optional `API_KEY_PEPPER` HMAC; never reversible                                                                | A database leak alone cannot recover the keys; with a pepper set, hashes can't be precomputed offline. See §4.2.                                                                                                                                                                                                                      |
+| Session auth state (WhatsApp credentials)                           | Plaintext on disk (the engine's auth store under the data volume)                                                                            | Filesystem permissions on the data volume — keep it private.                                                                                                                                                                                                                                                                          |
+| Webhook secrets and custom headers                                  | Plaintext: `webhooks.secret` (`varchar`) and custom `webhooks.headers` (JSON, may carry receiver credentials)                                | Database access control; never returned by the webhook read DTOs (write-only) and omitted from `GET /api/infra/export-data` webhook rows.                                                                                                                                                                                             |
+| Proxy credentials                                                   | Plaintext — `sessions.proxyUrl` may embed `user:pass`                                                                                        | Database access control; never returned by the session read DTOs — only masked `proxyHost`, `proxyType` (derived from the URL scheme), and `hasCredentials` on `GET/PATCH /proxy`. The userinfo is also stripped from `GET /api/infra/export-data` session rows; scheme and host survive so a restore cannot silently connect direct. |
+| Bootstrap admin key file (`data/.api-key`, or `BOOTSTRAP_KEY_FILE`) | Plaintext raw ADMIN key, written `0600` on first boot                                                                                        | Owner-only file permissions; removed when the key it holds is revoked or deleted. Delete it once the key is stored elsewhere.                                                                                                                                                                                                         |
+| Plugin instance secrets                                             | Plaintext: `plugin_instances.secret`, `verifyToken`, `config`                                                                                | Database access control; `secret`, `verifyToken` and the config fields a plugin marks secret are masked on API reads. `GET /api/infra/export-data` leaves them out unless `?includePluginSecrets=true`, which exports them verbatim, so treat such an export file as a secret.                                                        |
+| Generated config (`data/.env.generated`)                            | Plaintext file, written `0600`                                                                                                               | Owner-only file permissions.                                                                                                                                                                                                                                                                                                          |
+| Recovery journal (`RECOVERY_JOURNAL_PATH`)                          | Plaintext JSON lines, `0600`: kept changes (edited text), event data, delivery copies, sent bulk items, send-pacing chat ids (phone numbers) | Owner-only file permissions; written while the database refuses work, while chat ids wait to be written and while a cleared chat's deletions (message, chat and session ids) still go to plugins, emptied once nothing is kept.                                                                                                       |
+| Queued webhook jobs (Redis, with `QUEUE_ENABLED=true`)              | Plaintext JSON: the body to post, and the pre-hook data while failure payloads are retained (`replayData`)                                   | Redis access control. A job also holds, when its outbox row could not be written, the pre-hook data (`unwritten`) and the change of the message the queuing node wrote (`unwrittenChange`, a 60 s `held:` key); a `webhook:before` redaction does not apply to them in Redis. Kept: completed 1 h or 10,000, failed 24 h or 5,000.    |
+| Media files (`STORAGE_TYPE=local`, under `STORAGE_LOCAL_PATH`)      | Plaintext files: `0600` in `0700` directories, under a root set `0700` at every boot when the gateway owns it                                | Owner-only permissions; the gateway warns at boot when it does not own the root. Files written before 0.31.0 keep their mode but sit under the `0700` root. With `STORAGE_TYPE=s3` the bucket policy protects the objects; the root, set the same way, can hold what was stored before the move and any outage fallback.              |
+| Storage export archive (`data/exports/`)                            | Plaintext `tar.gz` of every stored file, written `0600` in a `0700` directory                                                                | Owner-only permissions, so as private as the media it copies, on `local` and `s3` alike. Deleted after `STORAGE_EXPORT_TTL_MS` (default 1 h), or by the boot sweep once older than `STORAGE_EXPORT_SWEEP_MAX_AGE_MS` (default 24 h). Treat it as the media store itself.                                                              |
+| Message content                                                     | Plaintext in the `messages` table                                                                                                            | Database access control.                                                                                                                                                                                                                                                                                                              |
 
 **Hardening you can apply today:** set `API_KEY_PEPPER`; restrict the data volume and database to the app's user; and encrypt at the infrastructure layer (LUKS / cloud-provider encrypted volumes / an encrypted managed Postgres) rather than relying on application-level field encryption, which is not implemented. On a host other users can log in to (a source install, not the image or the chart, whose `/tmp` stays inside the container), also run the gateway with `TMPDIR` set to a directory only its user can enter: the engine libraries stage the media of an upload in the system temporary directory for the length of that upload, as files created with the process umask, which other users can read under the common `022`.
 
@@ -443,7 +453,7 @@ export class CreateWebhookDto {
   @IsArray()
   @ArrayMinSize(1)
   // The full WEBHOOK_EVENTS catalog (message.*, status.received, session.*, presence.update,
-  // event.response, poll.vote, group.*, call.*) plus '*' for subscribe-all.
+  // event.response, poll.vote, chat.update, group.*, call.*) plus '*' for subscribe-all.
   @IsIn([...WEBHOOK_EVENTS, '*'], { each: true })
   events?: string[];
 }
@@ -931,9 +941,13 @@ updates:
         update-types:
           - minor
           - patch
+        exclude-patterns:
+          - '@whiskeysockets/baileys'
       major:
         update-types:
           - major
+        exclude-patterns:
+          - '@whiskeysockets/baileys'
     labels:
       - dependencies
     ignore:
@@ -957,7 +971,9 @@ Majors arrive as their own grouped PR, separate from the minor/patch group. Six 
 major line (TypeScript 7, better-sqlite3 14, puppeteer 26, audio-decode 3, @types/node 23 and later,
 NestJS 12) and one freezes the line in use (tar-stream from 3.2.1); puppeteer stays on the 25.x line
 it shares with whatsapp-web.js. Each ignore's reason and lift condition is the comment above it in
-`.github/dependabot.yml`.
+`.github/dependabot.yml`. Baileys is excluded from both groups and arrives as its own PR: its pin is
+exact and the image build patches its source, so a version change has to move the patchers and
+`docs/29-engine-capability-matrix.md` with it, and would otherwise hold a whole group back.
 
 ### Security Scanning in CI
 

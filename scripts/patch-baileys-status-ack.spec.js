@@ -13,7 +13,6 @@ const {
   MAP_FIND,
   HANDLER_FIND,
   HANDLER_REPLACE,
-  ACK_ONLY_MAP,
   MARKER,
 } = require('./patch-baileys-status-ack');
 const pairing = require('./patch-baileys-pairing');
@@ -60,6 +59,9 @@ test('patched: handled, mapped for offline nodes, registered for live ones, and 
   assert.equal(count(patched, MARKER), 1);
   assert.equal(count(patched, "['status', handleStatus]"), 1);
   assert.equal(count(patched, "ws.on('CB:status'"), 1);
+  // The library's own registration hands the node to handleMessage: replaced, not kept beside ours.
+  assert.equal(count(patched, HANDLER_FIND), 0);
+  assert.equal(count(patched, "processNode('status', node, 'acking status stanza', handleStatus)"), 1);
   // A const read before its declaration is a TDZ error at the first reconnect, not at install.
   assert.ok(patched.indexOf('const handleStatus') < patched.indexOf('const offlineNodeProcessor'));
   assert.doesNotThrow(() => new vm.Script(patched));
@@ -77,7 +79,7 @@ test('idempotent: a second run stands down', t => {
 
 for (const [label, find] of [
   ['offline node map', MAP_FIND],
-  ['notification handler', HANDLER_FIND],
+  ['status handler', HANDLER_FIND],
 ]) {
   test(`refuses an unknown shape instead of shipping unpatched: no ${label}`, t => {
     const source = recvSource(pairing.ACK_FIND).replace(find, '// reshaped');
@@ -91,40 +93,41 @@ for (const [label, find] of [
 test('refuses a site that appears twice, writing nothing', t => {
   const source = recvSource(pairing.ACK_FIND) + HANDLER_FIND;
   const { dir, file } = fakeBaileys(t, source);
-  assert.throws(() => applyStatusAckPatch(dir), /expected exactly 1 notification handler site .* found 2/);
+  assert.throws(() => applyStatusAckPatch(dir), /expected exactly 1 status handler site .* found 2/);
   assert.equal(fs.readFileSync(file, 'utf8'), source);
 });
 
-test('fails when the library answers the stanza itself, so a second ack is never added', t => {
-  const source = `${recvSource(pairing.ACK_FIND)}ws.on('CB:status', node => sendMessageAck(node));\n`;
-  const { dir, file } = fakeBaileys(t, source);
-  assert.throws(() => applyStatusAckPatch(dir), /already registers a CB:status handler.*retire this patcher/);
-  assert.equal(fs.readFileSync(file, 'utf8'), source);
-  // Nothing is left to patch, so the startup guard must not report it missing.
-  assert.equal(isApplied(dir), true);
+test('a tree carrying the marker without both edits as this version writes them is refused, and reads as not applied', t => {
+  const keyed = "messageMutex.mutex(msg.key.remoteJid ?? '__no-chat__', async () => {";
+  const { dir, file } = fakeBaileys(t);
+  applyStatusAckPatch(dir);
+  const patched = fs.readFileSync(file, 'utf8');
+  const shapes = {
+    // The earlier version took no key, which the library's keyed mutex warns about and serialises every chat behind.
+    'a call of the mutex without a key': patched.replace(keyed, 'messageMutex.mutex(async () => {'),
+    // The offline map patched and the library's own registration kept.
+    'the library registration kept': patched.replace(HANDLER_REPLACE, HANDLER_FIND),
+    'a handler that answers with an error code': patched.replace(
+      'await sendMessageAck(node);',
+      'await sendMessageAck(node, 500);',
+    ),
+  };
+  for (const [shape, stale] of Object.entries(shapes)) {
+    assert.notEqual(stale, patched, shape);
+    fs.writeFileSync(file, stale);
+    assert.throws(
+      () => applyStatusAckPatch(dir),
+      /another shape than the one this version writes.*Reinstall @whiskeysockets\/baileys/s,
+      shape,
+    );
+    assert.equal(fs.readFileSync(file, 'utf8'), stale, shape);
+    assert.equal(isApplied(dir), false, shape);
+  }
 });
 
-test('a mention of the stanza that registers nothing is not read as an upstream handler', t => {
-  const source = `${recvSource(pairing.ACK_FIND)}// nothing answers 'CB:status' here\nlogger.debug('unhandled CB:status');\n`;
-  const { dir, file } = fakeBaileys(t, source);
+test("the library's own handler alone reads as not applied, so the startup guard names the patch", t => {
+  const { dir } = fakeBaileys(t);
   assert.equal(isApplied(dir), false);
-  assert.equal(applyStatusAckPatch(dir).skipped, undefined);
-  assert.equal(count(fs.readFileSync(file, 'utf8'), MARKER), 1);
-  assert.equal(isApplied(dir), true);
-});
-
-test('a tree the acknowledge-only revision patched is upgraded to the file a fresh patch writes', t => {
-  const fresh = fakeBaileys(t);
-  applyStatusAckPatch(fresh.dir);
-  const ackOnly = recvSource(pairing.ACK_FIND)
-    .replace(MAP_FIND, () => ACK_ONLY_MAP)
-    .replace(HANDLER_FIND, () => HANDLER_REPLACE);
-  const { dir, file } = fakeBaileys(t, ackOnly);
-  // Half of what the patch does now, so the startup guard reports it.
-  assert.equal(isApplied(dir), false);
-  assert.equal(applyStatusAckPatch(dir).skipped, undefined);
-  assert.equal(fs.readFileSync(file, 'utf8'), fs.readFileSync(fresh.file, 'utf8'));
-  assert.equal(isApplied(dir), true);
 });
 
 test('composes with the pairing patcher in either order', t => {
@@ -164,7 +167,7 @@ test('the find strings match the installed Baileys exactly once', () => {
   const real = path.join(__dirname, '..', 'node_modules', '@whiskeysockets', 'baileys', RECV);
   if (!fs.existsSync(real)) return; // no install in this checkout
   const source = fs.readFileSync(real, 'utf8');
-  if (source.includes(MARKER) || source.includes(ACK_ONLY_MAP)) return; // postinstall already applied a revision of it
+  if (source.includes(MARKER)) return; // postinstall already applied it
   assert.equal(count(source, MAP_FIND), 1);
   assert.equal(count(source, HANDLER_FIND), 1);
 });

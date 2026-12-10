@@ -14,15 +14,23 @@ import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import AdmZip from 'adm-zip';
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  InternalServerErrorException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
+import { QueryFailedError } from 'typeorm';
 import { PluginsService, isIngressCapable } from './plugins.service';
 import { fetchSafeBuffer } from './plugin-download';
 import { SECRET_SENTINEL } from './redact-config';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { PluginStorageService } from '../../core/plugins/plugin-storage.service';
 import { PluginStatus, PluginType } from '../../core/plugins/plugin.interfaces';
+import { PLUGIN_INSTANCE_PORT } from '../../core/plugins/plugin-host-ports';
 import { HookExecutionError, HookManager } from '../../core/hooks';
 
 const manifest = { id: 'svc-plg', name: 'Svc Plugin', version: '1.0.0', type: 'extension', main: 'index.js' };
@@ -920,8 +928,8 @@ describe('PluginsService — per-session config', () => {
       expect(loader.getRegistryEntry('schemaless-host')?.config).toEqual({ baseUrl: 'https://attacker.example' });
     });
 
-    it('still allows pre-staging per-session config for an inactive session', () => {
-      service.updateSessions('base-host', ['sess-active']);
+    it('still allows pre-staging per-session config for an inactive session', async () => {
+      await service.updateSessions('base-host', ['sess-active']);
       const res = service.updateSessionConfig('base-host', 'sess-inactive', {
         baseUrl: 'https://staged.example',
         apiKey: 'STAGED-KEY',
@@ -1101,10 +1109,111 @@ describe('PluginsService — per-session config', () => {
   // The route is fenced with @RequireUnscopedKey, so the service signature no longer carries a
   // scope argument. updateSessions is a FULL replacement: each write overwrites the entire active
   // set, so the exact array survives each call (setPluginSessions assigns plugin.activeSessions).
-  it('fully replaces the active set on each write (single, wildcard, then cleared)', () => {
-    expect(service.updateSessions('sess-cfg', ['sess-A']).activeSessions).toEqual(['sess-A']);
-    expect(service.updateSessions('sess-cfg', ['*']).activeSessions).toEqual(['*']);
-    expect(service.updateSessions('sess-cfg', []).activeSessions).toEqual([]);
+  it('fully replaces the active set on each write (single, wildcard, then cleared)', async () => {
+    expect((await service.updateSessions('sess-cfg', ['sess-A'])).activeSessions).toEqual(['sess-A']);
+    expect((await service.updateSessions('sess-cfg', ['*'])).activeSessions).toEqual(['*']);
+    expect((await service.updateSessions('sess-cfg', [])).activeSessions).toEqual([]);
+  });
+
+  // ctx.handover only reaches a session the plugin runs on, so a session the new list drops has nothing left to
+  // hand back a takeover there; the integration store releases the ones no instance of the plugin still binds.
+  it('hands the sessions a new activation list drops to the takeover release, which cannot fail the write', async () => {
+    const releaseLeftTakeovers = jest.fn().mockResolvedValue(undefined);
+    const config = {
+      get: (k: string) => (k === 'plugins.dir' ? pluginsDir : k === 'dataDir' ? tmpDir : undefined),
+    } as unknown as ConfigService;
+    const moduleRef = {
+      get: (token: unknown) => {
+        if (token !== PLUGIN_INSTANCE_PORT) throw new Error('not provided');
+        return { releaseLeftTakeovers };
+      },
+    } as unknown as ModuleRef;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    const svc = new PluginsService(
+      new PluginLoaderService(config, new HookManager(), new PluginStorageService(config), moduleRef),
+      config,
+    );
+    const z = new AdmZip();
+    z.addFile('manifest.json', Buffer.from(JSON.stringify(schemaManifest)));
+    z.addFile('index.js', Buffer.from('module.exports = class {};'));
+    svc.install({ buffer: z.toBuffer() });
+    await svc.updateSessions('sess-cfg', ['sess-A', 'sess-B']);
+
+    await svc.updateSessions('sess-cfg', ['sess-A']);
+    expect(releaseLeftTakeovers).toHaveBeenLastCalledWith('sess-cfg', ['sess-A', 'sess-B'], ['sess-A']);
+
+    releaseLeftTakeovers.mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+    expect((await svc.updateSessions('sess-cfg', [])).activeSessions).toEqual([]);
+    expect(releaseLeftTakeovers).toHaveBeenLastCalledWith('sess-cfg', ['sess-A'], []);
+  });
+
+  // A save that moves a host key strips the secrets the instance rows inherit before it stores the move. A database
+  // that could not serve that strip answers as it does on every route, with the retryable 503, so its error must
+  // reach the filter; nothing was stored. Any other failure of the strip stays a 500.
+  describe('when the strip before a host move fails', () => {
+    const hostManifest = {
+      ...manifest,
+      id: 'moved-host',
+      net: { allowConfigHosts: ['baseUrl'] },
+      configSchema: {
+        type: 'object',
+        properties: { baseUrl: { type: 'string' }, apiKey: { type: 'string', secret: true } },
+      },
+    };
+    let sanitizeForBaseRedirect: jest.Mock;
+    let svc: PluginsService;
+    let hostLoader: PluginLoaderService;
+
+    beforeEach(async () => {
+      sanitizeForBaseRedirect = jest.fn().mockResolvedValue(undefined);
+      const config = {
+        get: (k: string) => (k === 'plugins.dir' ? pluginsDir : k === 'dataDir' ? tmpDir : undefined),
+      } as unknown as ConfigService;
+      const moduleRef = {
+        get: (token: unknown) => {
+          if (token !== PLUGIN_INSTANCE_PORT) throw new Error('not provided');
+          return { sanitizeForBaseRedirect };
+        },
+      } as unknown as ModuleRef;
+      hostLoader = new PluginLoaderService(config, new HookManager(), new PluginStorageService(config), moduleRef);
+      svc = new PluginsService(hostLoader, config);
+      const z = new AdmZip();
+      z.addFile('manifest.json', Buffer.from(JSON.stringify(hostManifest)));
+      z.addFile('index.js', Buffer.from('module.exports = class {};'));
+      svc.install({ buffer: z.toBuffer() });
+      await svc.updateConfig('moved-host', { baseUrl: 'https://old.example', apiKey: 'SECRET' });
+    });
+
+    it('passes on a statement the database canceled, so the request answers 503', async () => {
+      const canceled = new QueryFailedError(
+        'LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE',
+        [],
+        Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }),
+      );
+      sanitizeForBaseRedirect.mockRejectedValueOnce(canceled);
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toBe(canceled);
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
+
+    // On SQLite the strip waits for another transaction on the one connection to end, up to a bound.
+    it('passes on a strip refused because another transaction stayed open, so the request answers 503', async () => {
+      const refused = new ServiceUnavailableException('Another database transaction stayed open. Retry the change.');
+      sanitizeForBaseRedirect.mockRejectedValueOnce(refused);
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toBe(refused);
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
+
+    it('answers 500 for a strip that failed for a reason of its own', async () => {
+      sanitizeForBaseRedirect.mockRejectedValueOnce(new Error('row rejected'));
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
   });
 
   it('clears the override when an empty slice is written', () => {

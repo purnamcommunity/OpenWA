@@ -226,6 +226,13 @@
     "today": "Aujourd'hui",
     "switchSession": "Changer de session",
     "searchMessages": "Rechercher des messages",
+    "alerts": {
+      "toggle": "Alertes de nouveaux messages pour cette session",
+      "blocked": "Les notifications sont bloquées pour ce site : seul le son est joué. Autorisez-les dans les paramètres du site du navigateur pour voir qui a écrit.",
+      "unsupported": "Ce navigateur ne peut pas afficher de notifications : seul le son est joué.",
+      "insecure": "Les notifications du navigateur exigent le tableau de bord en HTTPS ou sur localhost : seul le son est joué."
+    },
+    "tooManySubscriptions": "Certaines mises à jour en direct et alertes manquent : la liste des discussions autorisées de cette clé est trop longue pour une seule connexion. Raccourcissez la liste ou désactivez les alertes des autres sessions.",
     "clearSearch": "Effacer la recherche",
     "filters": {
       "label": "Filtrer les discussions",
@@ -719,6 +726,7 @@
       "presence.update": "Lorsqu'un chat suivi passe en ligne, écrit ou se déconnecte",
       "event.response": "Lorsqu'un invité répond à un événement WhatsApp (participe, ne participe pas, peut-être) (Baileys uniquement)",
       "poll.vote": "Lorsqu'un participant coche ou décoche des options d'un sondage",
+      "chat.update": "Lorsqu'un chat est mis en sourdine, réactivé, archivé ou désarchivé",
       "group.join": "Lorsque des participants rejoignent un groupe ou y sont ajoutés",
       "group.leave": "Lorsque des participants quittent un groupe ou en sont retirés",
       "group.update": "Lorsque le nom, la description ou les paramètres d'un groupe changent",
@@ -883,7 +891,9 @@
       "restricted": "{{count}} sélectionnées",
       "save": "Enregistrer",
       "choose": "Choisir des sessions",
-      "leaveAll": "Laisser pour toutes les sessions"
+      "leaveAll": "Laisser pour toutes les sessions",
+      "tooMany": "Trop de sessions ({{count}}) : une clé peut en lister au plus {{max}}.",
+      "invalid": "Pas un ID de session qu'une clé peut contenir : {{value}}. Décochez-le."
     },
     "edit": {
       "title": "Modifier l'accès de la clé",
@@ -900,7 +910,12 @@
     "ips": {
       "label": "Adresses IP autorisées (facultatif)",
       "hint": "Une adresse IP ou une plage CIDR par ligne. Laissez vide pour accepter toute adresse.",
-      "invalid": "Ni une adresse IPv4 ni une plage CIDR : {{value}}"
+      "invalid": "Ni une adresse IPv4 ni une plage CIDR : {{value}}",
+      "ownCreateHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. Laissez vide pour reprendre cette liste.",
+      "ownCreateNamedHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. Cette liste est plus longue que ce qu'une nouvelle clé peut reprendre, ce champ ne peut donc pas rester vide.",
+      "ownEditHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. La liste de cette clé ne peut pas rester vide.",
+      "outsideOwn": "Hors de la liste de votre clé API actuelle : {{value}}",
+      "tooMany": "Trop d'adresses IP et de plages ({{count}}) : une clé peut en lister au plus {{max}}."
     },
     "chats": {
       "label": "Accès aux discussions (facultatif)",
@@ -913,7 +928,10 @@
       "label": "Expire le (facultatif)",
       "hint": "Dans le fuseau horaire de ce navigateur. Laissez vide pour une clé qui n'expire jamais.",
       "clear": "Retirer l'expiration",
-      "invalid": "Saisissez une date et une heure complètes, au plus tard en l'an 9999, ou videz le champ pour une clé qui n'expire jamais."
+      "invalid": "Saisissez une date et une heure complètes, au plus tard en l'an 9999, ou videz le champ pour une clé qui n'expire jamais.",
+      "ownCreateHint": "Dans le fuseau horaire de ce navigateur, au plus tard à l'expiration de votre clé API actuelle. Laissez vide pour reprendre cette expiration.",
+      "ownEditHint": "Dans le fuseau horaire de ce navigateur, au plus tard à l'expiration de votre clé API actuelle. L'expiration de cette clé ne peut pas être supprimée.",
+      "ownInvalid": "Saisissez une date et une heure complètes, au plus tard à l'expiration de votre clé API actuelle."
     }
   },
   "logs": {

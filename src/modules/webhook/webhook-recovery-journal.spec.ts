@@ -31,6 +31,7 @@ import { EventsGateway } from '../events/events.gateway';
 import { StatusStoreService } from '../status-store/status-store.service';
 import { SessionLidResolver } from '../session/session-lid-resolver.service';
 import { LoggerService } from '../../common/services/logger.service';
+import { stopRecovery } from '../../../test/helpers/recovery-queue';
 import { waitUntil } from '../../../test/helpers/wait-until';
 import { RecoveryJournal } from '../../common/utils/recovery-journal';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
@@ -159,12 +160,7 @@ describe('What the database refused, across a restart', () => {
   /** The process dies while the database is away: no pass of its own runs again, and the journal is all that is left. */
   const crash = (): Promise<void> => {
     outage = 'on';
-    const queue = node.delivery.recoveryQueue() as unknown as {
-      stopped: Set<string>;
-      timer?: ReturnType<typeof setTimeout>;
-    };
-    clearTimeout(queue.timer);
-    for (const lane of ['send', 'receive', 'change', 'dispatch']) queue.stopped.add(lane);
+    stopRecovery(node.delivery.recoveryQueue());
     node.journal.close();
     // Nothing of the dead process reaches the file the next one opens.
     node.journal.put = () => false;
@@ -286,6 +282,7 @@ describe('What the database refused, across a restart', () => {
     await node.outbox.onModuleDestroy();
     node.journal.close();
     await ds.destroy();
+    stopRecovery(node.delivery.recoveryQueue());
     jest.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -597,6 +594,53 @@ describe('What the database refused, across a restart', () => {
     expect(restoreStoredCopy.mock.calls).toEqual([['{"key":{"id":"J-1"}}', true, expect.any(Number)]]);
     const [[, , keptAt]] = restoreStoredCopy.mock.calls as Array<[string, boolean, number]>;
     expect(keptAt >= keptFrom && keptAt <= keptTo).toBe(true);
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+  });
+
+  it('writes a copy the store refused as it was revised since, after a crash, with the time it was kept', async () => {
+    outage = 'on';
+    const keptFrom = Date.now();
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: '{"key":{"id":"J-1"}}' });
+    const keptTo = Date.now();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const revise = jest.fn((raw: string) => raw.replace('"J-1"}', '"J-1","server_id":"7001"}'));
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    await settle();
+
+    await crash();
+    node = boot({ engine: false });
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(true);
+    await recover();
+    const restoreStoredCopy = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, { redeliverInbound: jest.fn(), restoreStoredCopy } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+
+    expect(restoreStoredCopy.mock.calls).toEqual([
+      ['{"key":{"id":"J-1","server_id":"7001"}}', false, expect.any(Number)],
+    ]);
+    const [[, , keptAt]] = restoreStoredCopy.mock.calls as Array<[string, boolean, number]>;
+    expect(keptAt >= keptFrom && keptAt <= keptTo).toBe(true);
+    expect(revise).toHaveBeenCalledTimes(1);
+  });
+
+  it('revises no copy that is not kept: none is brought back for a message whose copy landed', async () => {
+    const revise = jest.fn((raw: string) => `${raw} revised`);
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    expect(revise).not.toHaveBeenCalled();
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+
+    outage = 'on';
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: 'copy' });
+    const restoreStoredCopy = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, { redeliverInbound: jest.fn(), restoreStoredCopy } as unknown as IWhatsAppEngine);
+    outage = 'off';
+    await recover();
+    await recover();
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    expect(revise).not.toHaveBeenCalled();
     expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
   });
 

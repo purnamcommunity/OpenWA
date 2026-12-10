@@ -226,6 +226,13 @@
     "today": "Hoje",
     "switchSession": "Trocar sessão",
     "searchMessages": "Pesquisar mensagens",
+    "alerts": {
+      "toggle": "Alertas de novas mensagens para esta sessão",
+      "blocked": "As notificações estão bloqueadas para este site, então só o som toca. Permita-as nas configurações do site no navegador para ver quem escreveu.",
+      "unsupported": "Este navegador não consegue mostrar notificações, então só o som toca.",
+      "insecure": "As notificações do navegador exigem o painel via HTTPS ou em localhost, então só o som toca."
+    },
+    "tooManySubscriptions": "Algumas atualizações em tempo real e alertas estão faltando: a lista de chats permitidos desta chave é longa demais para uma só conexão. Encurte a lista ou desative os alertas das outras sessões.",
     "clearSearch": "Limpar pesquisa",
     "filters": {
       "label": "Filtrar chats",
@@ -719,6 +726,7 @@
       "presence.update": "Quando um chat inscrito fica online, digita ou fica offline",
       "event.response": "Quando um convidado responde a um evento do WhatsApp (vai, não vai, talvez) (somente Baileys)",
       "poll.vote": "Quando alguém marca ou desmarca opções de uma enquete",
+      "chat.update": "Quando um chat é silenciado, deixa de ser silenciado, é arquivado ou desarquivado",
       "group.join": "Quando participantes entram em um grupo ou são adicionados",
       "group.leave": "Quando participantes saem de um grupo ou são removidos",
       "group.update": "Quando o nome, a descrição ou as configurações de um grupo mudam",
@@ -833,7 +841,9 @@
       "restricted": "{{count}} selecionadas",
       "save": "Salvar",
       "choose": "Escolher sessões",
-      "leaveAll": "Deixar para todas as sessões"
+      "leaveAll": "Deixar para todas as sessões",
+      "tooMany": "Sessões demais ({{count}}): uma chave pode listar no máximo {{max}}.",
+      "invalid": "Não é um ID de sessão que uma chave possa conter: {{value}}. Desmarque-o."
     },
     "edit": {
       "title": "Editar acesso da chave",
@@ -850,7 +860,12 @@
     "ips": {
       "label": "Endereços IP permitidos (opcional)",
       "hint": "Um endereço IP ou intervalo CIDR por linha. Deixe em branco para aceitar qualquer endereço.",
-      "invalid": "Não é um endereço IPv4 nem um intervalo CIDR: {{value}}"
+      "invalid": "Não é um endereço IPv4 nem um intervalo CIDR: {{value}}",
+      "ownCreateHint": "Um endereço IP ou intervalo CIDR por linha, dentro da lista da sua chave de API atual. Deixe em branco para usar essa lista.",
+      "ownCreateNamedHint": "Um endereço IP ou intervalo CIDR por linha, dentro da lista da sua chave de API atual. Essa lista é maior do que uma nova chave pode receber, então este campo não pode ficar vazio.",
+      "ownEditHint": "Um endereço IP ou intervalo CIDR por linha, dentro da lista da sua chave de API atual. A lista desta chave não pode ficar vazia.",
+      "outsideOwn": "Fora da lista da sua chave de API atual: {{value}}",
+      "tooMany": "Endereços IP e intervalos demais ({{count}}): uma chave pode listar no máximo {{max}}."
     },
     "chats": {
       "label": "Acesso a chats (opcional)",
@@ -863,7 +878,10 @@
       "label": "Expira em (opcional)",
       "hint": "No fuso horário deste navegador. Deixe em branco para uma chave que nunca expira.",
       "clear": "Remover expiração",
-      "invalid": "Informe data e hora completas, até o ano 9999, ou limpe o campo para uma chave que nunca expira."
+      "invalid": "Informe data e hora completas, até o ano 9999, ou limpe o campo para uma chave que nunca expira.",
+      "ownCreateHint": "No fuso horário deste navegador, até a expiração da sua chave de API atual. Deixe em branco para usar essa expiração.",
+      "ownEditHint": "No fuso horário deste navegador, até a expiração da sua chave de API atual. A expiração desta chave não pode ser removida.",
+      "ownInvalid": "Informe data e hora completas, até a expiração da sua chave de API atual."
     }
   },
   "logs": {

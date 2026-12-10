@@ -67,8 +67,16 @@ const build = (
       key === 'sendPacing' ? { ...computeSendPacingConfig({}), enabled: true, ...config } : undefined,
   } as unknown as ConfigService;
   const audit = { logWarn: jest.fn().mockResolvedValue(null), logInfo: jest.fn().mockResolvedValue(null) };
+  // No stored pairing of chat spellings.
+  const manager = {
+    getRepository: () => ({
+      find: jest.fn().mockResolvedValue([]),
+      existsBy: jest.fn().mockResolvedValue(false),
+      upsert: jest.fn(),
+    }),
+  };
   const service = new SendPacingService(
-    { count, exists, createQueryBuilder } as unknown as Repository<Message>,
+    { count, exists, createQueryBuilder, manager } as unknown as Repository<Message>,
     { findOne } as unknown as Repository<Session>,
     configService,
     audit as unknown as ConstructorParameters<typeof SendPacingService>[3],
@@ -550,6 +558,23 @@ describe('SendPacingService cold-reachout cap', () => {
       where: [
         { sessionId: 's1', chatId: 'known@c.us' },
         { sessionId: 's1', chatId: 'known@s.whatsapp.net' },
+      ],
+    });
+  });
+
+  // An earlier version filed a send under the chat id as its caller wrote it, so a send naming that spelling finds
+  // its history there too.
+  it('looks for history under the chat id as its caller wrote it as well', async () => {
+    const { service, exists } = build(cold(), 0, sessionAged(0), { hasHistory: true, coldToday: 99 });
+
+    await expect(
+      service.assertSendAllowed('s1', '628111@s.whatsapp.net', { writtenAs: '628111:12@S.WHATSAPP.NET' }),
+    ).resolves.toBeInstanceOf(Function);
+
+    expect(exists).toHaveBeenCalledWith({
+      where: [
+        { sessionId: 's1', chatId: '628111:12@S.WHATSAPP.NET' },
+        { sessionId: 's1', chatId: '628111:12@c.us' },
       ],
     });
   });

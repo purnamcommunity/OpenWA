@@ -404,6 +404,33 @@ export interface PluginMappingsCapability {
 `ctx.mappings.get` and `ctx.mappings.getByProvider` return the handover the plugin instance holds for
 the chat across its `@lid` and phone rows in the session: `human` outranks `closed`, which outranks
 `bot`. `providerConversationId`, `sessionId` and `chatId` are those of the row that was asked for.
+Uninstalling the plugin deletes its rows, as it deletes its `ctx.storage`, so a reinstall starts with no links.
+A takeover held by a plugin not installed on the gateway running the session, as one a version before 0.25.0 left at
+an uninstall, keeps no other plugin from the chat; one held by a plugin installed but not running still does. The rows
+an uninstall before 0.36.0 left count again once that plugin is installed again; install and uninstall it to delete
+them.
+
+Key a row by the instance that handles the chat, or by the session id in an adapter that serves each
+session with one instance, as chatwoot-adapter does. Deleting an instance hands back the takeovers filed
+under its id. In the session named like the instance it does so only when the instance was enabled and served
+that session, by its scope or as an all-sessions instance with no instance scoped to that session; a row there
+it did not serve goes back the next time the plugin leaves that session with no instance of it, a disabled one
+included, still scoped to that session or to all sessions.
+
+A key restricted to sessions hands back only the takeovers in its own sessions; one in another session goes
+back as a row the instance did not serve does. In a plugin that keys its rows by session, a takeover the delete
+kept in the session named like the instance is held for the instance that serves that session now: leave it. In
+a plugin that keys its rows by instance, a kept takeover is the deleted instance's, and until it goes back the
+chat stays taken over, with every other plugin silent in it. To hand such takeovers back at once, pick a session
+no instance of the plugin is scoped to, with no per-session config, and not on the plugin's list of sessions when
+it runs on a list rather than on all sessions. With an admin key restricted to that session and to the sessions
+that hold the takeovers, create an instance with the same id again, without config and scoped to the session you
+picked, then delete it with the same key. The delete hands back the instance's takeovers in the key's sessions
+and leaves the plugin's sessions and config as they were; when the plugin runs on a list of sessions, the
+takeovers it holds in the session you picked go back too, other instances' included. An instance whose id names
+a session hands back its takeovers there only when it is scoped to that session. A key that is not restricted to
+sessions is no substitute: its create and delete can take the plugin off sessions it runs on, clear a session's
+config and hand back the takeovers of other instances.
 
 `ctx.net.fetch` returns a serializable response (`{ ok, status, statusText, headers, body }`, body as
 a string) — no streaming and no live `Response` object, because it must cross the worker boundary via
@@ -684,10 +711,11 @@ process. New enables are refused once teardown starts. A disable that arrives wh
 still being disabled (shutdown overlapping a REST disable, an uninstall or an update unload) joins the
 running teardown, so `onDisable` runs once; an unload that joins this way gets no worker-side `onUnload`.
 `uninstallPlugin` first stores the plugin's registry entry emptied of its config, session activation,
-per-session config and enable decision, then disables + unloads, deletes the plugin's directory and its
-`ctx.storage` data dir, and drops the entry last (built-ins are protected and cannot be uninstalled). A
-`registry.json` that cannot take the first write refuses the uninstall with nothing changed. A package or
-storage folder that cannot be removed fails the uninstall and leaves the emptied entry, so the same call can
+per-session config and enable decision, then disables + unloads, deletes the plugin's conversation mappings,
+its directory and its `ctx.storage` data dir, and drops the entry last (built-ins are protected and cannot be
+uninstalled). A `registry.json` that cannot take the first write refuses the uninstall with nothing changed. A
+mapping delete the database refuses, or a package or storage folder that cannot be removed, fails the uninstall
+and leaves the emptied entry, so the same call can
 be repeated, and a package left behind boots disabled, configured only by what its enabled integration
 instances project onto it at boot (see below); such a failure is still audited, as
 `plugin_uninstalled` with `partial: true` and the error. When only the final delete fails, the answer is a
@@ -698,8 +726,9 @@ plugin is refused, so none lands in the emptied entry: the plugin API answers it
 instance projection records the warn audit row of any binding it could not apply. The unload path
 dispatches `onUnload`: for a sandboxed plugin it runs in the worker between `onDisable` and terminate
 (a plain disable does NOT fire `onUnload`; disable is reversible and its cleanup hook is `onDisable`).
-Uninstall also hands every chat the plugin had taken over back to the bot. The plugin's integration
-instances, with their secrets (stored in plain text, masked on read), and its stored deliveries stay in
+Deleting the conversation mappings hands every chat the plugin had taken over back to the bot, and an
+adapter that keeps its chat links only in `ctx.mappings` links each chat again after a reinstall. The
+plugin's integration instances, with their secrets (stored in plain text, masked on read), and its stored deliveries stay in
 the database, so a reinstall finds its provider webhooks still pointing at live instance ids. They also
 outlive the emptied registry entry: every
 boot that loads the id (after a reinstall, or with a package a part-way uninstall left behind) projects every

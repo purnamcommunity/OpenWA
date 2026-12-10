@@ -16,6 +16,7 @@ import { ConfigService } from '@nestjs/config';
 import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, Not, QueryDeepPartialEntity, Repository, EntityManager } from 'typeorm';
+import { warmFind } from '../../database/off-thread-reads';
 import { createHash, randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -65,6 +66,7 @@ import { logSsrfRefusal } from '../../common/media/client-facing-ssrf-error';
 import { SsrfBlockedError, SSRF_BLOCKED_CLIENT_MESSAGE, urlCarriesCredentials } from '../../common/security/ssrf-guard';
 import { renderedLength, renderTemplate, TemplateRenderError } from '../../common/utils/template-render';
 import { IWhatsAppEngine, MessageResult } from '../../engine/interfaces/whatsapp-engine.interface';
+import { sendChatId } from '../../engine/identity/wa-id';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { markNothingSent } from '../../common/errors/engine-not-sent.error';
@@ -310,6 +312,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     const orphaned = await this.ownedByThisNode(unfinished);
     let failed = 0;
     for (const { id } of orphaned) {
+      await warmFind(this.batchRepository, { where: { id } });
       const batch = await this.batchRepository.findOne({ where: { id } });
       if (await this.failOrphanedBatch(batch ?? { id })) failed++;
     }
@@ -335,6 +338,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     this.shuttingDown = true;
     for (const id of [...this.processingBatches.keys()]) {
       try {
+        // Read on the event loop, not ahead on the reader thread: there it would wait behind any read under way.
         const row = await this.batchRepository.findOne({ where: { id } });
         if (await this.failOrphanedBatch(row ?? { id })) this.processingBatches.set(id, false);
       } catch (error) {
@@ -423,6 +427,8 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     ).filter(batch => !this.processingBatches.has(batch.id));
     let failed = 0;
     for (const { id } of unfinished) {
+      // Inside the transaction of a takeover this reads on the connection that holds it, as it did.
+      await warmFind(repository, { where: { id } });
       const batch = await repository.findOne({ where: { id } });
       if (await this.failOrphanedBatch(batch ?? { id }, false, repository)) failed++;
     }
@@ -456,7 +462,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     // (a text followed by an image, say) must all be sent.
     const seenEntries = new Set<string>();
     const messages: SendBulkMessageDto['messages'] = [];
-    for (const message of dto.messages) {
+    for (const entry of dto.messages) {
+      const chatId = sendChatId(entry.chatId);
+      const message = chatId === entry.chatId ? entry : { ...entry, chatId, writtenAs: entry.chatId };
       // Hashed, not retained verbatim: the raw JSON of a 100-item media batch is a second copy of
       // the whole payload (up to the body limit) held for the length of the loop.
       const fingerprint = createHash('sha256')
@@ -489,7 +497,8 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     const lifetime = captureSessionWrites(this.batchRepository.manager?.connection ?? this.batchRepository, sessionId);
     let handedOff = false;
     try {
-      const existing = await this.batchRepository.findOne({ where: { batchId, sessionId } });
+      // Only whether it exists: an old batch keeps its media ahead of most of its columns, which this does not read.
+      const existing = await this.batchRepository.findOne({ where: { batchId, sessionId }, select: { id: true } });
       if (existing) {
         throw new BadRequestException(`Batch ID '${batchId}' already exists`);
       }
@@ -600,6 +609,8 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
   }
 
   async getBatchStatus(sessionId: string, batchId: string): Promise<MessageBatch> {
+    // A batch keeps the media of its messages ahead of its progress, so an old one is read from a reader thread first.
+    await warmFind(this.batchRepository, { where: { batchId, sessionId } });
     const batch = await this.batchRepository.findOne({
       where: { batchId, sessionId },
     });
@@ -617,6 +628,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
   }
 
   async cancelBatch(sessionId: string, batchId: string): Promise<MessageBatch> {
+    await warmFind(this.batchRepository, { where: { batchId, sessionId } });
     const batch = await this.batchRepository.findOne({
       where: { batchId, sessionId },
     });
@@ -843,8 +855,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     }
 
     const msg = batch.messages[i];
+    const { chatId, writtenAs } = msg;
     const result: BatchMessageResult = {
-      chatId: msg.chatId,
+      chatId,
       status: BatchMessageStatus.PENDING,
     };
 
@@ -867,14 +880,18 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // Pacing runs BEFORE the moderation gate, matching MessageService: a send policy forbids is not
       // offered to plugins at all. A refusal is a 429 that fails THIS item (honouring stopOnError),
       // not the batch — the allowance may free up, and a batch killed outright could not resume.
-      settleAdmission = await this.pacing.assertSendAllowed(batch.sessionId, msg.chatId, { untilSettled: true });
+      settleAdmission = await this.pacing.assertSendAllowed(
+        batch.sessionId,
+        chatId,
+        writtenAs ? { untilSettled: true, writtenAs } : { untilSettled: true },
+      );
 
       // Per-message moderation gate — the SAME message:sending hook single sends use, so a
       // compliance/moderation plugin sees bulk traffic too (bulk previously bypassed it entirely).
       // A block fails just THIS message (honouring stopOnError below); a plugin may also rewrite it.
       // `input` carries the recipient like a single send's DTO does, so a recipient-based plugin can
-      // decide; a rewritten chatId is ignored, the item always goes to its own msg.chatId.
-      const gateInput = { ...content, chatId: msg.chatId };
+      // decide; a rewritten chatId is ignored, the item always goes to its own chatId.
+      const gateInput = { ...content, chatId };
       const pinnedRouting = capturePinnedRouting(gateInput);
       let gate: { continue: boolean; data: { sessionId: string; input: typeof gateInput; type: string } };
       try {
@@ -959,7 +976,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
         ? this.hookManager?.beginEchoOriginSend?.(batch.sessionId)
         : undefined;
       try {
-        messageResult = await this.sendMessage(engine, msg.chatId, msg.type, content, state.linkPreview);
+        messageResult = await this.sendMessage(engine, chatId, msg.type, content, state.linkPreview);
         if (state.initiatedDuringMessageSent && messageResult.id) {
           this.hookManager?.markEchoOrigin?.(batch.sessionId, messageResult.id);
         }
@@ -989,9 +1006,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // mapping — the engine echo (onMessageCreate) writes its own OUTGOING row, but only with what
       // the engine reported, and a Baileys API send echoes a media-less marker. The two writers
       // dedup on UNIQUE(sessionId, waMessageId).
-      await this.persistSentMessage(batch.sessionId, msg.chatId, msg.type, content, messageResult, lifetime);
+      await this.persistSentMessage(batch.sessionId, chatId, msg.type, content, messageResult, lifetime);
 
-      this.logger.debug(`Batch ${batch.batchId}: Sent message ${i + 1}/${batch.messages.length} to ${msg.chatId}`);
+      this.logger.debug(`Batch ${batch.batchId}: Sent message ${i + 1}/${batch.messages.length} to ${chatId}`);
     } catch (error) {
       if (!engineAsked) {
         settleAdmission?.();
@@ -1019,7 +1036,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
           {
             sessionId: batch.sessionId,
             error: sanitized.message,
-            input: { ...content, chatId: msg.chatId },
+            input: { ...content, chatId },
             type: messageTypeOf(msg.type, content),
           },
           { sessionId: batch.sessionId, source: 'BulkMessageService' },
@@ -1032,9 +1049,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
         !(error instanceof SsrfBlockedError) && error instanceof Error && error.cause instanceof Error
           ? ` (cause: ${error.cause.message})`
           : '';
-      this.logger.warn(
-        `Batch ${batch.batchId}: Failed message ${i + 1} to ${msg.chatId}: ${sanitized.message}${cause}`,
-      );
+      this.logger.warn(`Batch ${batch.batchId}: Failed message ${i + 1} to ${chatId}: ${sanitized.message}${cause}`);
 
       if (batch.options.stopOnError) {
         batch.status = BatchStatus.FAILED;

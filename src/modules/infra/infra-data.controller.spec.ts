@@ -1,5 +1,5 @@
 import { DataSource, IsNull, QueryFailedError } from 'typeorm';
-import { ConflictException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import { InfraDataController } from './infra-data.controller';
 import {
   InfraDataService,
@@ -29,17 +29,35 @@ import { IntegrationDeliveryFailure } from '../integration/entities/integration-
 import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 import { ScopeBindingService } from '../integration/scope-binding.service';
 import { PluginInstanceService } from '../integration/plugin-instance.service';
+import { IntegrationInstanceController } from '../integration/integration-instance.controller';
+import { ApiKey } from '../auth/entities/api-key.entity';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { BadRequestException } from '@nestjs/common';
 
-/** The statements prepared from now on, on whichever connection of the driver an export reads through. */
-const watchPrepared = (ds: DataSource) => {
-  const connection = (ds.driver as unknown as { databaseConnection: object }).databaseConnection;
-  const prepare = jest.spyOn(Object.getPrototypeOf(connection) as { prepare: (sql: string) => unknown }, 'prepare');
-  return { statements: () => prepare.mock.calls.map(([sql]) => sql), restore: () => prepare.mockRestore() };
+const openSnapshot = exportSnapshot.openExportSnapshot;
+
+/** The statements exports read from now on, whichever thread reads them. */
+const watchExportReads = () => {
+  const statements: string[] = [];
+  const spy = jest.spyOn(exportSnapshot, 'openExportSnapshot').mockImplementation(async (...args) => {
+    const snapshot = await openSnapshot(...args);
+    return {
+      ...snapshot,
+      query: async <T = unknown[]>(sql: string, params?: unknown[]) => {
+        statements.push(sql);
+        return snapshot.query<T>(sql, params);
+      },
+      scan: async (sql: string, rows: number) => {
+        statements.push(sql);
+        return snapshot.scan(sql, rows);
+      },
+    };
+  });
+  return { statements: () => statements, restore: () => spy.mockRestore() };
 };
 
 /**
@@ -98,6 +116,7 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
         SendIdempotencyKey,
       ],
       synchronize: true,
@@ -653,15 +672,23 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     const runner = ds.createQueryRunner();
     const realQuery = runner.query.bind(runner);
     const sessionSettings: string[] = [];
+    const locks: string[] = [];
     jest.spyOn(ds, 'createQueryRunner').mockImplementation(() => {
       let aborted = false;
       runner.query = ((...callArgs: Parameters<typeof realQuery>) => {
         const sql = callArgs[0];
-        // PostgreSQL accepts the transaction-local settings the import opens with; SQLite has no SET.
+        // PostgreSQL accepts the transaction-local settings the import opens with, its advisory lock and its table
+        // locks; SQLite has neither SET nor LOCK.
         if (/^SET LOCAL /.test(sql)) {
           sessionSettings.push(sql);
           return Promise.resolve([]);
         }
+        if (/^LOCK TABLE |^SELECT pg_advisory_xact_lock/.test(sql)) {
+          locks.push(sql);
+          return Promise.resolve([]);
+        }
+        // No session is being deleted.
+        if (sql.startsWith('SELECT id FROM sessions WHERE "desiredState"')) return Promise.resolve([]);
         if (aborted && sql !== 'ROLLBACK') {
           return Promise.reject(
             new Error('current transaction is aborted, commands ignored until end of transaction block'),
@@ -693,6 +720,13 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     // The clears scale with the live tables, so the runtime statement timeout is lifted for this
     // transaction (a lock wait keeps its bound).
     expect(sessionSettings).toEqual(['SET LOCAL statement_timeout = 0', 'SET LOCAL lock_timeout = 30000']);
+    // An instance written between the import's read of the rows and its delete would be dropped unread, and a session
+    // delete or a chat spelling a send stores meanwhile could deadlock the restore.
+    expect(locks).toEqual([
+      'SELECT pg_advisory_xact_lock($1, hashtext($2))',
+      'LOCK TABLE pacing_chat_spellings IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE',
+    ]);
   });
 
   it('leaves a session that had no claim unclaimed rather than inventing one', async () => {
@@ -1145,10 +1179,10 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     for (const budget of [0, 150_000, 1_700_000, 1_760_000, 10_000_000]) {
       await withBudget(budget, async () => {
         const expected = await wholeTableExport(budget);
-        const prepared = watchPrepared(ds);
+        const watched = watchExportReads();
         const dump = await controller.exportData().then(readExport);
-        const reads = prepared.statements();
-        prepared.restore();
+        const reads = watched.statements();
+        watched.restore();
 
         expect(dump.tables.messages).toEqual(expected.tables.messages);
         expect(dump.tables.messageBatches).toEqual(expected.tables.messageBatches);
@@ -1789,6 +1823,7 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
       ],
       synchronize: true,
     });
@@ -1985,12 +2020,12 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
       lastError: 'HTTP 503',
       payload: { body: 'x'.repeat(2 * 1024 * 1024) },
     });
-    const prepared = watchPrepared(ds);
+    const watched = watchExportReads();
     const dump = await controller.exportData().then(readExport);
     expect(dump.tables.webhookDeliveryFailures).toHaveLength(1);
     expect(dump.tables.webhookDeliveryFailures[0]).not.toHaveProperty('payload');
-    const reads = prepared.statements().filter(sql => /^SELECT .*FROM webhook_delivery_failures$/i.test(sql));
-    prepared.restore();
+    const reads = watched.statements().filter(sql => /^SELECT .*FROM webhook_delivery_failures$/i.test(sql));
+    watched.restore();
     expect(reads).toHaveLength(1);
     expect(reads[0]).not.toMatch(/\*|payload/);
     await ds.query('ALTER TABLE webhook_delivery_failures DROP COLUMN payload');
@@ -2376,6 +2411,7 @@ describe('InfraDataController audit trail — import emits only on a committed r
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
       ],
       synchronize: true,
     });
@@ -2739,6 +2775,7 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
       ],
       synchronize: true,
     });
@@ -2969,6 +3006,24 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
     expect(restored.conditions).toEqual({ conditions: [{ field: 'body', operator: 'contains', value: 'hello' }] });
   });
 
+  it('exports and restores the pacing chat spellings, which the session wipe would otherwise cascade away', async () => {
+    await seedSession('s1');
+    const spellings = ds.getRepository(PacingChatSpelling);
+    await spellings.insert({ sessionId: 's1', written: '5511987654321@c.us', filed: '551187654321@c.us' });
+
+    const controller = build();
+    const dump = await controller.exportData().then(readExport);
+    expect(dump.counts.pacingChatSpellings).toBe(1);
+
+    const res = await controller.importData({ tables: dump.tables });
+
+    expect(res.imported).toBe(true);
+    expect(res.counts.pacingChatSpellings).toBe(1);
+    await expect(spellings.findBy({ sessionId: 's1' })).resolves.toEqual([
+      expect.objectContaining({ written: '5511987654321@c.us', filed: '551187654321@c.us' }),
+    ]);
+  });
+
   it('exports and restores status_updates (the table the docs promise is covered)', async () => {
     await seedSession('s1');
     const statusRepo = ds.getRepository(StatusUpdate);
@@ -3060,7 +3115,10 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
   it('reloads the in-memory lid mappings and chat states after a committed restore', async () => {
     await seedSession('s1');
     const lidMappingStore = { reload: jest.fn().mockResolvedValue(undefined) };
-    const chatStateStore = { reload: jest.fn().mockResolvedValue(undefined), rawRowHider: () => () => false };
+    const chatStateStore = {
+      reload: jest.fn().mockResolvedValue(undefined),
+      watchRawRowHider: () => () => () => false,
+    };
     const controller = build({ lidMappingStore, chatStateStore });
     const dump = await controller.exportData().then(readExport);
     const res = await controller.importData({ tables: dump.tables });
@@ -3133,6 +3191,37 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
     expect(res.stoppedOrphanEngines).toEqual(['ghost']);
     expect(res.failedOrphanEngines).toEqual([]);
     expect(res.orphanedEngines).toEqual(['ghost']);
+  });
+
+  it('names the orphan engines it stopped when the restore is then refused for an open transaction', async () => {
+    await seedSession('s1');
+    const outer = ds.createQueryRunner();
+    // Another transaction holds the connection by the time the engines are stopped.
+    const stopOrphanEngines = jest.fn(async () => {
+      await outer.connect();
+      await outer.startTransaction();
+      // One engine stopped, and one session waiting to relaunch, whose relaunch the stop cancelled.
+      return { stopped: ['ghost'], notRunning: ['waiting'], failed: [] };
+    });
+    const controller = build({
+      sessionService: { getActiveSessionIds: () => ['ghost', 'waiting'], stopOrphanEngines },
+    });
+    const dump = await controller.exportData().then(readExport);
+
+    try {
+      await expect(controller.importData({ tables: dump.tables, stopOrphans: true })).rejects.toMatchObject({
+        response: {
+          code: 'IMPORT_NESTED_TRANSACTION',
+          message: expect.stringContaining('stay stopped: ghost') as string,
+          stoppedOrphanEngines: ['ghost'],
+          failedOrphanEngines: [],
+          notices: [expect.stringContaining('waiting; they will not start') as string],
+        },
+      });
+    } finally {
+      await outer.rollbackTransaction();
+      await outer.release();
+    }
   });
 
   it('refuses an archive with no rows before stopOrphans tears down any engine', async () => {
@@ -3540,6 +3629,7 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
       ],
       synchronize: true,
     });
@@ -3589,6 +3679,7 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
     };
     const loader = {
       getPlugin: (id: string) => (id === 'chatwoot' ? plugin : undefined),
+      getAllPlugins: () => [plugin],
       setPluginSessionConfig: (_id: string, scope: string, config: unknown) => {
         plugin.sessionConfig = { ...plugin.sessionConfig, [scope]: config };
       },
@@ -3611,13 +3702,16 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
       pluginInstances: dump.tables.pluginInstances?.filter(row => row.instanceId !== 'dropped'),
     };
     const { plugin, loader } = statefulLoader();
+    const instances = new PluginInstanceService(ds.getRepository(PluginInstance));
     const scopeBinding = new ScopeBindingService(
-      new PluginInstanceService(ds.getRepository(PluginInstance)),
+      instances,
       loader as unknown as PluginLoaderService,
       { logInfo: jest.fn(), logWarn: jest.fn() } as never,
       ds.getRepository(Session),
     );
-    const moduleRef = { get: jest.fn(() => scopeBinding) };
+    const moduleRef = {
+      get: jest.fn((token: unknown) => (token === PluginInstanceService ? instances : scopeBinding)),
+    };
 
     const res = await new InfraDataController(serviceWith(moduleRef)).importData({ tables });
 
@@ -3659,7 +3753,12 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
     await seed();
     const dump = await new InfraDataController(serviceWith(undefined)).exportData().then(readExport);
     const resyncAfterImport = jest.fn().mockRejectedValue(new Error('registry write failed'));
-    const moduleRef = { get: () => ({ resyncAfterImport }) };
+    const moduleRef = {
+      get: (token: unknown) =>
+        token === ScopeBindingService
+          ? { holdChanges: () => Promise.resolve(() => undefined), resyncAfterImport }
+          : undefined,
+    };
 
     const res = await new InfraDataController(serviceWith(moduleRef)).importData({ tables: dump.tables });
 
@@ -3673,6 +3772,184 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
         expect.objectContaining({ pluginId: 'chatwoot', sessionScope: 'sess-2', enabled: true }),
       ]),
     );
+  });
+
+  it('names a plugin whose bindings the rebind could not reach in a notice with restartRequired', async () => {
+    await seed();
+    const dump = await new InfraDataController(serviceWith(undefined)).exportData().then(readExport);
+    const resyncAfterImport = jest.fn().mockResolvedValue(['chatwoot']);
+    const moduleRef = {
+      get: (token: unknown) =>
+        token === ScopeBindingService
+          ? { holdChanges: () => Promise.resolve(() => undefined), resyncAfterImport }
+          : undefined,
+    };
+
+    const res = await new InfraDataController(serviceWith(moduleRef)).importData({ tables: dump.tables });
+
+    expect(res.imported).toBe(true);
+    expect(res.restartRequired).toBe(true);
+    expect(res.notices.filter(n => n.includes('chatwoot') && n.includes('not loaded'))).toHaveLength(1);
+  });
+
+  // A change checks the calling key's sessions against the instance row it reads, then writes the row by its id. One
+  // that straddles the restore writes the row the import put in that id's place, in a session it never checked.
+  describe('and an instance change at the same time', () => {
+    const scopedKey = { allowedSessions: ['sess-1'] } as unknown as ApiKey;
+
+    const setup = async () => {
+      await seed();
+      const repo = ds.getRepository(PluginInstance);
+      // The backup holds `dropped` in sess-2 under a secret and config of its own; the live row is in sess-1.
+      const archived = { apiKey: 'archived-key', label: 'archived' };
+      await repo.update({ id: 'chatwoot:dropped' }, { sessionScope: 'sess-2', secret: 'archived', config: archived });
+      const dump = await new InfraDataController(serviceWith(undefined)).exportData('true').then(readExport);
+      const live = { apiKey: 'live-key', label: 'live' };
+      await repo.update({ id: 'chatwoot:dropped' }, { sessionScope: 'sess-1', secret: 'live', config: live });
+      const { loader } = statefulLoader();
+      const instances = new PluginInstanceService(repo);
+      const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as never;
+      const plugins = loader as unknown as PluginLoaderService;
+      const scopeBinding = new ScopeBindingService(instances, plugins, audit, ds.getRepository(Session));
+      const provided = new Map<unknown, unknown>([
+        [ScopeBindingService, scopeBinding],
+        [PluginInstanceService, instances],
+      ]);
+      const moduleRef = { get: (token: unknown) => provided.get(token) };
+      const dropped = () => repo.findOneByOrFail({ id: 'chatwoot:dropped' });
+      return {
+        tables: dump.tables,
+        repo,
+        instances,
+        moduleRef,
+        integration: new IntegrationInstanceController(instances, plugins, audit, scopeBinding),
+        service: serviceWith(moduleRef),
+        secret: async () => (await dropped()).secret,
+        config: async () => (await dropped()).config,
+      };
+    };
+    // A base host redirect strips the secrets of the instances that inherit the host: it reads each row and writes it
+    // back by id, so across the restore it wrote the config it read over the row the import put in that id's place.
+    const redirect = (instances: PluginInstanceService) =>
+      instances.sanitizeForBaseRedirect(
+        'chatwoot',
+        { baseUrl: 'https://a.example' },
+        { baseUrl: 'https://b.example' },
+        {
+          net: { allowConfigHosts: ['baseUrl'] },
+          configSchema: {
+            type: 'object',
+            properties: {
+              baseUrl: { type: 'string' },
+              apiKey: { type: 'string', secret: true },
+              label: { type: 'string' },
+            },
+          },
+        },
+      );
+
+    it('finishes a change already past its check before the import replaces the rows', async () => {
+      const { tables, instances, integration, service, secret } = await setup();
+      let imported = false;
+      const regenerate = instances.regenerateSecret.bind(instances);
+      jest.spyOn(instances, 'regenerateSecret').mockImplementation(async (pluginId, instanceId) => {
+        // Past the key's session check: the write waits for the import to end, unless the import waits for it.
+        for (let turn = 0; turn < 200 && !imported; turn++) await new Promise(resolve => setImmediate(resolve));
+        return regenerate(pluginId, instanceId);
+      });
+
+      const change = integration.regenerate('chatwoot', 'dropped', scopedKey);
+      const restore = service.importData({ tables }).finally(() => (imported = true));
+
+      expect((await change).sessionScope).toBe('sess-1');
+      expect((await restore).imported).toBe(true);
+      expect(await secret()).toBe('archived');
+    });
+
+    it('holds a change sent while the import runs until it has ended, and judges the change by the restored row', async () => {
+      const { tables, integration, service, secret } = await setup();
+
+      const restore = service.importData({ tables });
+      const change = integration.regenerate('chatwoot', 'dropped', scopedKey);
+
+      await expect(change).rejects.toBeInstanceOf(NotFoundException);
+      expect((await restore).imported).toBe(true);
+      expect(await secret()).toBe('archived');
+    });
+
+    it('finishes a redirect strip already under way before the import replaces the rows', async () => {
+      const { tables, repo, instances, service, config } = await setup();
+      let imported = false;
+      const update = repo.update.bind(repo);
+      jest.spyOn(repo, 'update').mockImplementationOnce(async (criteria, partial) => {
+        // Past its read: the write waits for the import to end, unless the import waits for it.
+        for (let turn = 0; turn < 200 && !imported; turn++) await new Promise(resolve => setImmediate(resolve));
+        return update(criteria, partial);
+      });
+
+      const strip = redirect(instances);
+      const restore = service.importData({ tables }).finally(() => (imported = true));
+
+      await strip;
+      expect((await restore).imported).toBe(true);
+      expect(await config()).toEqual({ apiKey: 'archived-key', label: 'archived' });
+    });
+
+    it('holds a redirect strip sent while the restore runs, then strips the restored rows', async () => {
+      const { tables, instances, service, config } = await setup();
+      const hold = instances.holdSanitization.bind(instances);
+      let strip: Promise<void> | undefined;
+      jest.spyOn(instances, 'holdSanitization').mockImplementation(async () => {
+        const release = await hold();
+        strip = redirect(instances);
+        return release;
+      });
+
+      expect((await service.importData({ tables })).imported).toBe(true);
+      await strip;
+      expect(await config()).toEqual({ label: 'archived' });
+    });
+
+    // The strips are held from the start of the import, so one sent before the restore begins, as while the import
+    // stops orphan engines, also waits for it and strips the restored rows.
+    it('holds a redirect strip sent before the restore begins, then strips the restored rows', async () => {
+      const { tables, instances, moduleRef, config } = await setup();
+      let strip: Promise<void> | undefined;
+      const ownership = {
+        heldByOtherNodes: async () => {
+          strip = redirect(instances);
+          // Turns of the event loop in which a strip the import does not hold finishes on the live rows.
+          for (let turn = 0; turn < 50; turn++) await new Promise(resolve => setImmediate(resolve));
+          return [];
+        },
+        suspendLossDetection: () => () => undefined,
+        claimableWhere: () => undefined,
+      };
+      const service = new InfraDataService(
+        cfg as never,
+        ds,
+        undefined,
+        undefined,
+        undefined,
+        ownership as never,
+        undefined,
+        moduleRef as never,
+      );
+
+      expect((await service.importData({ tables })).imported).toBe(true);
+      await strip;
+      expect(await config()).toEqual({ label: 'archived' });
+    });
+
+    it('lets changes through again once an import has failed', async () => {
+      const { integration, service } = await setup();
+
+      await expect(service.importData({ tables: { sessions: 'not-an-array' } } as never)).rejects.toThrow(
+        BadRequestException,
+      );
+
+      expect((await integration.regenerate('chatwoot', 'dropped', scopedKey)).sessionScope).toBe('sess-1');
+    });
   });
 });
 

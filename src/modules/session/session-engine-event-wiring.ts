@@ -143,8 +143,9 @@ export interface SessionEngineWiringHost {
 /**
  * The engine-callback wiring table extracted from SessionEngineLifecycle.initializeEngine: the
  * callbacks passed to engine.initialize(). Plain class (NOT a NestJS provider — the lifecycle's
- * constructor signature is frozen by specs), built inside the lifecycle's constructor. Stateless:
- * buildCallbacks closes over (id, engine, sessionName) and reaches the lifecycle exclusively
+ * constructor signature is frozen by specs), built inside the lifecycle's constructor. Stateless
+ * but for the time of each session's last chat update: buildCallbacks closes over (id, engine,
+ * sessionName) and reaches the lifecycle exclusively
  * through `host`, so the emitted table is behaviorally identical to the inline original — the
  * per-callback liveness gating (onMessage/onMessageCreate/onMessageAck/onMessageRevoked/
  * onCredentialTeardownStarted are deliberately UNGATED) and every nested call's order preserved.
@@ -154,9 +155,19 @@ export interface SessionEngineWiringHost {
  */
 export class SessionEngineEventWiring {
   private readonly logger: ReturnType<typeof createLogger>;
+  /**
+   * The time (epoch ms) the last chat update of each session was stamped with, so no two share one. Kept here and not
+   * in an engine's closure: a reconnect builds a new engine for the session, whose first update follows the old one's.
+   */
+  private readonly lastChatUpdateAt = new Map<string, number>();
 
   constructor(deps: { logger: ReturnType<typeof createLogger> }) {
     this.logger = deps.logger;
+  }
+
+  /** Drop what this wiring keeps for a session whose row is gone (see SessionEngineControls.forgetSession). */
+  forget(sessionId: string): void {
+    this.lastChatUpdateAt.delete(sessionId);
   }
 
   /**
@@ -406,6 +417,10 @@ export class SessionEngineEventWiring {
         host.messages.keepStoredCopy(id, kept);
       },
       isStoredCopyKept: (messageId): boolean => host.messages.isStoredCopyKept(id, messageId),
+      reviseStoredCopy: (messageId, revise): void => {
+        if (!keeps()) return;
+        host.messages.reviseStoredCopy(id, messageId, revise);
+      },
       onStoredAccountCleared: (): void => {
         accountCleared = true;
         host.forgetRetired?.(id);
@@ -447,6 +462,22 @@ export class SessionEngineEventWiring {
         const payload = { sessionId: id, ...event };
         host.eventsGateway.emitPollVote(id, payload);
         void host.webhookService.dispatch(id, 'poll.vote', payload);
+      },
+      onChatUpdate: (event): void => {
+        if (!host.isLiveEngine(id, engine) || !owns()) return;
+        this.logger.debug(`Chat update: ${event.chatId} muted=${event.muted} archived=${event.archived}`, {
+          sessionId: id,
+          chatId: event.chatId,
+          action: 'chat_update',
+        });
+        // Each update is a chat's whole state and carries no time of its own, so it is stamped here, before any retry.
+        // A receiver orders two updates by it, so one reported in the millisecond of the last, or after the clock
+        // stepped back, is stamped just after it.
+        const changedAt = Math.max(Date.now(), (this.lastChatUpdateAt.get(id) ?? 0) + 1);
+        this.lastChatUpdateAt.set(id, changedAt);
+        const payload = { sessionId: id, ...event, changedAt };
+        host.eventsGateway.emitChatUpdate(id, payload);
+        void host.webhookService.dispatch(id, 'chat.update', payload);
       },
       onGroupEvent: (event): void => {
         if (!host.isLiveEngine(id, engine) || !owns()) return;

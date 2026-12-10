@@ -1565,7 +1565,10 @@ describe('MessageSendService', () => {
         quotedMessageId: 'wa-quoted-9',
       });
 
-      expect(repository.findOne).toHaveBeenCalledWith({ where: { sessionId: 'sess-1', waMessageId: 'wa-quoted-9' } });
+      expect(repository.findOne).toHaveBeenCalledWith({
+        where: { sessionId: 'sess-1', waMessageId: 'wa-quoted-9' },
+        select: { id: true, body: true },
+      });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
           metadata: expect.objectContaining({
@@ -1797,6 +1800,36 @@ describe('MessageSendService', () => {
 
       expect(mockEngine.replyToMessage).toHaveBeenCalledWith('group@g.us', 'wa-quoted-1', 'hi @62811', ['62811@c.us']);
     });
+
+    // An earlier version filed an API send under the chat id as its caller wrote it. A reply naming that spelling still
+    // quotes the send's body and goes to the chat the send was delivered to, here the contact's lid.
+    it('quotes and reaches a send an earlier version filed under the id as its caller wrote it', async () => {
+      const legacy = {
+        sessionId: 'sess-1',
+        chatId: '628111:12@s.whatsapp.net',
+        waMessageId: 'wa-legacy',
+        body: 'sent before the upgrade',
+        engineRef: { addressed: true, chatId: '999@lid' },
+      };
+      (repository.findOne as jest.Mock).mockImplementation(
+        (opts: { where: { sessionId: string; waMessageId: string; chatId?: FindOperator<string> } }) =>
+          Promise.resolve(
+            opts.where.sessionId === legacy.sessionId &&
+              opts.where.waMessageId === legacy.waMessageId &&
+              (!opts.where.chatId || (opts.where.chatId.value as unknown as string[]).includes(legacy.chatId))
+              ? legacy
+              : null,
+          ),
+      );
+
+      await service.reply('sess-1', { chatId: legacy.chatId, quotedMessageId: 'wa-legacy', text: 'hi' });
+
+      const calls = (repository.create as jest.Mock).mock.calls as [{ metadata: { quotedMessage: unknown } }][];
+      expect(calls[0][0].metadata.quotedMessage).toEqual({ id: 'wa-legacy', body: 'sent before the upgrade' });
+      expect(mockEngine.replyToMessage).toHaveBeenCalledWith('628111@s.whatsapp.net', 'wa-legacy', 'hi', undefined, {
+        quotedChatId: '999@lid',
+      });
+    });
   });
 
   describe('clickButton', () => {
@@ -1883,6 +1916,7 @@ describe('MessageSendService', () => {
       // into another session's outgoing row.
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { sessionId: 'sess-1', chatId: In(['test@c.us', 'test@s.whatsapp.net']), waMessageId: 'PROMPT-1' },
+        select: { id: true, body: true },
       });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2084,6 +2118,58 @@ describe('MessageSendService', () => {
       });
 
       expect(assertSendAllowed).toHaveBeenCalledWith('sess-1', 'to@c.us', { whilePreparing: true });
+    });
+
+    // Pacing also reads the chat's history under the id as written, where an earlier version filed its sends.
+    it('hands pacing the destination as its caller wrote it when the send files it under another', async () => {
+      const { assertSendAllowed } = (service as unknown as { pacing: { assertSendAllowed: jest.Mock } }).pacing;
+
+      await service.forward('sess-1', {
+        fromChatId: 'from@c.us',
+        toChatId: '628111:12@C.US',
+        messageId: 'wa-msg-to-fwd',
+      });
+      await service.sendText('sess-1', { chatId: '628222@S.WHATSAPP.NET', text: 'hi' });
+
+      expect(assertSendAllowed.mock.calls).toEqual([
+        ['sess-1', '628111@c.us', { whilePreparing: true, writtenAs: '628111:12@C.US' }],
+        ['sess-1', '628222@s.whatsapp.net', { whilePreparing: true, writtenAs: '628222@S.WHATSAPP.NET' }],
+      ]);
+    });
+
+    it('hands the gate the source chat as a send files it, and the engine the source chat as the caller named it', async () => {
+      await service.forward('sess-1', {
+        fromChatId: '6281234567890:5@C.US',
+        toChatId: 'to@c.us',
+        messageId: 'wa-msg-to-fwd',
+      });
+
+      expect(hookManager.execute).toHaveBeenCalledWith(
+        'message:sending',
+        expect.objectContaining({
+          type: 'forward',
+          input: expect.objectContaining({ fromChatId: '6281234567890@c.us', toChatId: 'to@c.us' }) as unknown,
+        }),
+        expect.any(Object),
+      );
+      expect(mockEngine.forwardMessage).toHaveBeenCalledWith('6281234567890:5@C.US', 'to@c.us', 'wa-msg-to-fwd');
+    });
+
+    it('hands message:failed the source chat as a send files it', async () => {
+      mockEngine.forwardMessage.mockRejectedValueOnce(new Error('engine down'));
+
+      await expect(
+        service.forward('sess-1', { fromChatId: '6281234567890:5@C.US', toChatId: 'to@c.us', messageId: 'wa-msg' }),
+      ).rejects.toThrow();
+
+      expect(hookManager.execute).toHaveBeenCalledWith(
+        'message:failed',
+        expect.objectContaining({
+          type: 'forward',
+          input: expect.objectContaining({ fromChatId: '6281234567890@c.us' }) as unknown,
+        }),
+        expect.anything(),
+      );
     });
 
     const pendingRow = (): unknown => ((repository.create as jest.Mock).mock.calls as unknown[][])[0][0];

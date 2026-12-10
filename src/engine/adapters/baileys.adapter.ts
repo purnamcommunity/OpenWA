@@ -1,7 +1,7 @@
 import { ChatLabelsUnsupportedError } from '../../common/errors/chat-labels-unsupported.error';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import type { QrTiming } from '../qr-timing';
-import { isChannelJid, parseWaId, toNeutralJid } from '../identity/wa-id';
+import { isChannelJid, parseWaId, toNeutralJid, userPart } from '../identity/wa-id';
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { GroupMetadata, WASocket } from '@whiskeysockets/baileys';
 import { BaileysChannels } from './baileys-channels';
@@ -127,7 +127,18 @@ export class BaileysAdapter implements IWhatsAppEngine {
   constructor(private readonly config: BaileysAdapterConfig) {
     // Isolate each session's auth state under its own subdirectory of the shared auth dir.
     this.authPath = baileysAuthDir(config.authDir, config.sessionId);
-    this.sessionStore = new BaileysSessionStore(config.lidMappingStore, config.sessionId, config.chatStateStore);
+    this.sessionStore = new BaileysSessionStore(
+      config.lidMappingStore,
+      config.sessionId,
+      config.chatStateStore,
+      event => {
+        try {
+          this.callbacks.onChatUpdate?.(event);
+        } catch (error) {
+          this.logger.warn('chat.update consumer failed', { chatId: event.chatId, error: String(error) });
+        }
+      },
+    );
     // Constructed before messaging: the messaging delegate's own-send echo maps through
     // events.mapMessage (and the lifecycle delegate clears that same live-call cache on teardown).
     // One host literal for every delegate (the wwebjs-host pattern): a new cross-cutting member
@@ -191,18 +202,21 @@ export class BaileysAdapter implements IWhatsAppEngine {
       // stop or a replaced connection unlinks nothing, so a copy refused across one is still kept.
       putStoredMessage: msg => {
         const clears = this.accountClears;
-        return this.config.messageStore?.put(this.config.dbSessionId, msg).catch((error: unknown) => {
+        // A channel post whose acknowledgement was handled before this copy was stored takes its server id here.
+        const copy = this.events.withServerId(msg);
+        return this.config.messageStore?.put(this.config.dbSessionId, copy).catch((error: unknown) => {
           const lib = this.lifecycle.loadedLib;
           const callback = this.callbacks.onStoredCopyRefused;
           const current = clears === this.accountClears;
           if (lib && callback && msg.key.id && current && isDatabaseUnavailable(error)) {
-            callback({ messageId: msg.key.id, raw: keptInboundRaw(lib, msg) });
+            callback({ messageId: msg.key.id, raw: keptInboundRaw(lib, copy) });
           }
           throw error;
         });
       },
       updateStoredMessage: (messageId, change) =>
         this.config.messageStore?.update(this.config.dbSessionId, messageId, change),
+      reviseKeptCopy: (messageId, revise) => this.callbacks.reviseStoredCopy?.(messageId, revise),
       removeStoredMessage: (messageId, shouldRemove) =>
         this.config.messageStore?.remove(this.config.dbSessionId, messageId, shouldRemove),
       wasDeletedForEveryone: messageId => this.events.wasDeletedForEveryone(messageId),
@@ -264,7 +278,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       noteUnreadStoredMessage: key => delegates.events?.noteUnreadStoredMessage(key),
       getStoredMessages: messageIds => this.config.messageStore?.getMessages(this.config.dbSessionId, messageIds),
       recordLidMapping: (lid, pn, isReported = true) =>
-        this.sessionStore.addLidMappings([{ lid: `${lid.split('@')[0].split(':')[0]}@lid`, pn }], isReported),
+        this.sessionStore.addLidMappings([{ lid: `${userPart(lid)}@lid`, pn }], isReported),
       mapMessage: (msg, contentType, opts) => this.events.mapMessage(msg, contentType, opts),
       listContacts: () => this.sessionStore.listContacts(),
       contactCount: () => this.sessionStore.listContacts().length,
@@ -279,6 +293,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
       clearUnread: (chatId, marks) => this.sessionStore.clearUnread(chatId, marks),
       keepUnread: chatId => this.sessionStore.keepUnread(chatId),
       expectReadEcho: jid => this.sessionStore.expectReadEcho(jid),
+      noteOwnChatWrite: (jid, field) => this.sessionStore.noteOwnChatWrite(jid, field),
       endReadEcho: jid => this.sessionStore.endReadEcho(jid),
       dropReadEchoes: () => this.sessionStore.dropReadEchoes(),
       clearNumberIdCache: () => this.messaging.clearNumberIdCache(),
@@ -286,8 +301,12 @@ export class BaileysAdapter implements IWhatsAppEngine {
       chatTwins: jid => this.sessionStore.chatTwins(jid),
       chatDeletedAt: chatId => this.sessionStore.chatDeletedAt(chatId),
       upsertContacts: records => this.sessionStore.upsertContacts(records),
-      upsertChats: records => this.sessionStore.upsertChats(records),
+      upsertChats: (records, history?: boolean) => this.sessionStore.upsertChats(records, history),
       removeChats: ids => this.sessionStore.removeChats(ids),
+      noteSyncAction: action => this.sessionStore.noteSyncAction(action),
+      settleSyncedDeletions: () => this.sessionStore.settleSyncedDeletions(),
+      endSyncActions: settle => this.sessionStore.endSyncActions(settle),
+      setLinkedAt: at => this.sessionStore.setLinkedAt(at),
       seedStoredPreviews: rows => this.sessionStore.seedStoredPreviews(rows),
       extractEphemeralDuration: msg => this.sessionStore.extractEphemeralDuration(msg),
       getOnHistoryMessages: () => this.callbacks.onHistoryMessages,
@@ -420,7 +439,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
   async restoreStoredCopy(raw: string, revoked: boolean, keptAt: number): Promise<boolean> {
     const store = this.config.messageStore;
     if (!store) return true;
-    const msg = revivedInbound(await this.lifecycle.loadLib(), raw);
+    // A channel post's acknowledgement can have named its server id since the copy was kept.
+    const msg = this.events.withServerId(revivedInbound(await this.lifecycle.loadLib(), raw));
     const deleted = revoked || (!!msg.key.id && this.events.wasDeletedForEveryone(msg.key.id));
     await store.put(this.config.dbSessionId, deleted ? { ...msg, message: null } : msg, new Date(keptAt));
     return true;

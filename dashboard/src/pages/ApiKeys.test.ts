@@ -8,7 +8,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { ALLOWED_CHATS_MAX } from '../utils/sessionScope.ts';
+import { ALLOWED_CHATS_MAX, ALLOWED_IPS_MAX, ALLOWED_SESSIONS_MAX } from '../utils/sessionScope.ts';
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
@@ -26,6 +26,7 @@ const billingBot = {
   createdAt: '2026-01-01T00:00:00.000Z',
 };
 let keyList: Record<string, unknown>[] = [billingBot];
+let sessionList: Record<string, unknown>[] = [];
 let createBody: Record<string, unknown> | undefined;
 // When set, POST /auth/api-keys answers only once this settles.
 let createGate: Promise<void> | undefined;
@@ -41,7 +42,7 @@ function installFetchStub(): void {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     const path = url.replace(/^https?:\/\/[^/]+/, '');
     requested.push(path);
-    if (path === '/api/sessions') return Promise.resolve(jsonResponse([]));
+    if (path === '/api/sessions') return Promise.resolve(jsonResponse(sessionList));
     if (init?.method === 'POST' && path === '/api/auth/api-keys') {
       createBody = JSON.parse(String(init.body));
       const created = jsonResponse({ ...billingBot, id: 'key-new', apiKey: 'owa_k1_new' }, 201);
@@ -90,6 +91,7 @@ afterEach(() => {
   queryClient = undefined;
   listStatus = 200;
   keyList = [billingBot];
+  sessionList = [];
   createBody = undefined;
   createGate = undefined;
   updateBodies = [];
@@ -541,6 +543,224 @@ test('an unrestricted signed-in key offers Revoke and Delete on every key', asyn
   assert.equal(rtl.screen.getAllByTitle('Delete').length, 2);
 });
 
+// The gateway holds a capability-restricted admin to its own IP list and expiry: a key it creates with either field
+// empty takes them, and an update that clears or widens them is refused. Restricted is read from the session, the IP
+// list and expiry from the signed-in key's own row.
+const anyAddress = 'One IP address or CIDR range per line. Leave empty to accept any address.';
+const neverExpires = "In this browser's time zone. Leave empty for a key that never expires.";
+const ownIpsOrEmpty =
+  'One IP address or CIDR range per line, within the list of your current API key. Leave empty to use that list.';
+const ownExpiryOrEmpty =
+  "In this browser's time zone, no later than the expiry of your current API key. Leave empty to use that expiry.";
+const ownIps =
+  "One IP address or CIDR range per line, within the list of your current API key. This key's list cannot be left empty.";
+const ownIpsNamed =
+  'One IP address or CIDR range per line, within the list of your current API key. That list is longer than a new key can take, so this field cannot be left empty.';
+const ownExpiry =
+  "In this browser's time zone, no later than the expiry of your current API key. This key's expiry cannot be removed.";
+const limitHints = () =>
+  [...rtl.screen.getByRole('dialog').querySelectorAll('.key-field-hint')]
+    .map(hint => String(hint.textContent))
+    .filter(text => /^(One IP address|In this browser's time zone)/.test(text));
+const signedInRow = (limits: Record<string, unknown>) => ({
+  ...billingBot,
+  id: 'actor-key',
+  name: 'me',
+  keyPrefix: 'owa_k1ef',
+  role: 'admin',
+  deniedPermissions: ['messages:read'],
+  ...limits,
+});
+const ownLimits = { allowedIps: ['10.0.0.0/8'], expiresAt: '2027-03-04T05:06:59.000Z' };
+
+test('a restricted signed-in key with an IP list and an expiry offers its actions only on keys within them, and on itself', async () => {
+  const inside = {
+    deniedPermissions: ['messages:read'],
+    allowedIps: ['10.1.2.0/24'],
+    expiresAt: '2027-01-02T03:04:00Z',
+  };
+  keyList = [
+    { ...billingBot, ...inside },
+    { ...billingBot, ...inside, id: 'key-2', name: 'any-address', allowedIps: [] },
+    { ...billingBot, ...inside, id: 'key-3', name: 'elsewhere', allowedIps: ['10.0.0.1', '192.168.0.1'] },
+    { ...billingBot, ...inside, id: 'key-4', name: 'wider', allowedIps: ['10.0.0.0/7'] },
+    { ...billingBot, ...inside, id: 'key-5', name: 'never-expires', expiresAt: null },
+    { ...billingBot, ...inside, id: 'key-6', name: 'expires-later', expiresAt: '2027-03-04T05:07:00Z' },
+    signedInRow(ownLimits),
+  ];
+  renderApiKeys(['messages:read']);
+  await rtl.screen.findByText('owa_k1ef****');
+  const offered = (name: string) => {
+    const row = rtl.screen.getByText(name).closest('tr')!;
+    return ['Edit access', 'Revoke', 'Delete'].map(title => row.querySelectorAll(`[title="${title}"]`).length);
+  };
+  assert.deepEqual(offered('billing-bot'), [1, 1, 1]);
+  for (const name of ['any-address', 'elsewhere', 'wider', 'never-expires', 'expires-later']) {
+    assert.deepEqual(offered(name), [0, 0, 0], name);
+  }
+  assert.deepEqual(offered('me'), [1, 1, 1]);
+});
+
+test('the create form says a key left without an IP list or expiry takes those of a restricted signed-in key', async () => {
+  for (const [limits, hints] of [
+    [ownLimits, [ownIpsOrEmpty, ownExpiryOrEmpty]],
+    [{ allowedIps: ownLimits.allowedIps }, [ownIpsOrEmpty, neverExpires]],
+    [{ expiresAt: ownLimits.expiresAt }, [anyAddress, ownExpiryOrEmpty]],
+    [{}, [anyAddress, neverExpires]],
+  ] as const) {
+    keyList = [billingBot, signedInRow(limits)];
+    await openCreate(['messages:read']);
+    assert.deepEqual(limitHints(), hints, JSON.stringify(limits));
+    rtl.cleanup();
+  }
+});
+
+test('the create form keeps the open-key hints for an unrestricted signed-in key with an IP list and an expiry', async () => {
+  window.sessionStorage.setItem('openwa_api_key_id', 'actor-key');
+  keyList = [billingBot, signedInRow({ ...ownLimits, deniedPermissions: [] })];
+  await openCreate();
+  assert.deepEqual(limitHints(), [anyAddress, neverExpires]);
+});
+
+test('the editor offers no empty IP list or expiry under a restricted signed-in key that has them', async () => {
+  const fenced = {
+    ...billingBot,
+    deniedPermissions: ['messages:read'],
+    allowedIps: ['10.0.0.5'],
+    expiresAt: '2027-01-02T03:04:00.000Z',
+  };
+  for (const [limits, hints, removable] of [
+    [ownLimits, [ownIps, ownExpiry], false],
+    [{}, [anyAddress, neverExpires], true],
+  ] as const) {
+    keyList = [fenced, signedInRow(limits)];
+    renderApiKeys(['messages:read']);
+    const row = (await rtl.screen.findByText('billing-bot')).closest('tr');
+    assert.ok(row);
+    rtl.fireEvent.click(rtl.within(row).getByTitle('Edit access'));
+    assert.deepEqual(limitHints(), hints, JSON.stringify(limits));
+    // The gateway refuses an update that removes the expiry, so the editor does not offer it.
+    assert.equal(
+      rtl.screen.queryByRole('button', { name: 'Remove expiry' }) !== null,
+      removable,
+      JSON.stringify(limits),
+    );
+    rtl.cleanup();
+  }
+});
+
+test('a half-filled expiry under a restricted signed-in key that expires names that expiry as the limit', async () => {
+  const { screen, fireEvent } = rtl;
+  const ownExpiryInvalid = 'Enter a complete date and time no later than the expiry of your current API key.';
+  keyList = [billingBot, signedInRow(ownLimits)];
+  const create = await openCreate(['messages:read']);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+  markExpiryIncomplete();
+  fireEvent.click(create);
+  assert.equal((await screen.findByText(/^Enter a complete date and time/)).textContent, ownExpiryInvalid);
+  assert.equal(createBody, undefined);
+
+  rtl.cleanup();
+  keyList = [
+    {
+      ...billingBot,
+      deniedPermissions: ['messages:read'],
+      allowedIps: ['10.0.0.5'],
+      expiresAt: '2027-01-02T03:04:00.000Z',
+    },
+    signedInRow(ownLimits),
+  ];
+  renderApiKeys(['messages:read']);
+  const row = (await screen.findByText('billing-bot')).closest('tr');
+  assert.ok(row);
+  fireEvent.click(rtl.within(row).getByTitle('Edit access'));
+  // A blank segment leaves the input without a value, as no expiry at all does.
+  fireEvent.change(screen.getByLabelText('Expires at (optional)'), { target: { value: '' } });
+  markExpiryIncomplete();
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  assert.equal((await screen.findByText(/^Enter a complete date and time/)).textContent, ownExpiryInvalid);
+  assert.deepEqual(updateBodies, []);
+});
+
+test('a restricted signed-in key with an IP list holds Create and Save on a list outside it', async () => {
+  const { screen, fireEvent } = rtl;
+  const ips = () => screen.getByLabelText('Allowed IP addresses (optional)');
+  keyList = [billingBot, signedInRow(ownLimits)];
+  const create = await openCreate(['messages:read']);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+  fireEvent.change(ips(), { target: { value: '10.0.0.7\n11.0.0.1' } });
+  assert.equal(create.disabled, true);
+  screen.getByText('Not within the list of your current API key: 11.0.0.1');
+  fireEvent.change(ips(), { target: { value: '10.0.0.7' } });
+  assert.equal(create.disabled, false);
+  rtl.cleanup();
+
+  const fenced = {
+    ...billingBot,
+    deniedPermissions: ['messages:read'],
+    allowedIps: ['10.0.0.5'],
+    expiresAt: '2027-01-02T03:04:00.000Z',
+  };
+  keyList = [fenced, signedInRow(ownLimits)];
+  renderApiKeys(['messages:read']);
+  const row = (await screen.findByText('billing-bot')).closest('tr');
+  assert.ok(row);
+  fireEvent.click(rtl.within(row).getByTitle('Edit access'));
+  const save = screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+  fireEvent.change(ips(), { target: { value: '192.0.2.1' } });
+  assert.equal(save.disabled, true);
+  screen.getByText('Not within the list of your current API key: 192.0.2.1');
+  fireEvent.change(ips(), { target: { value: '10.0.0.9' } });
+  assert.equal(save.disabled, false);
+});
+
+// Under such a key the gateway refuses, and audits, an update that empties a key's IP list or removes its expiry, and a
+// key created or changed to expire after the signed-in key does.
+test('a restricted signed-in key with an IP list and an expiry holds back the changes the gateway refuses', async () => {
+  const { screen, fireEvent } = rtl;
+  const ownExpiryInvalid = 'Enter a complete date and time no later than the expiry of your current API key.';
+  const fenced = {
+    ...billingBot,
+    deniedPermissions: ['messages:read'],
+    allowedIps: ['10.0.0.5'],
+    expiresAt: '2027-01-02T03:04:00.000Z',
+  };
+  const editFenced = async (): Promise<HTMLButtonElement> => {
+    keyList = [fenced, signedInRow(ownLimits)];
+    renderApiKeys(['messages:read']);
+    const row = (await screen.findByText('billing-bot')).closest('tr');
+    assert.ok(row);
+    fireEvent.click(rtl.within(row).getByTitle('Edit access'));
+    return screen.getByRole<HTMLButtonElement>('button', { name: 'Save' });
+  };
+  // Later than the signed-in key's expiry in every time zone.
+  const later = '2027-03-05T00:00';
+
+  let save = await editFenced();
+  fireEvent.change(screen.getByLabelText('Allowed IP addresses (optional)'), { target: { value: '' } });
+  assert.equal(save.disabled, true, 'an emptied IP list');
+  fireEvent.change(screen.getByLabelText('Allowed IP addresses (optional)'), { target: { value: '10.0.0.6' } });
+  assert.equal(save.disabled, false);
+  rtl.cleanup();
+
+  for (const expires of ['', later]) {
+    save = await editFenced();
+    fireEvent.change(screen.getByLabelText('Expires at (optional)'), { target: { value: expires } });
+    fireEvent.click(save);
+    assert.equal((await screen.findByText(/^Enter a complete date and time/)).textContent, ownExpiryInvalid, expires);
+    assert.deepEqual(updateBodies, [], expires);
+    rtl.cleanup();
+  }
+
+  keyList = [billingBot, signedInRow(ownLimits)];
+  const create = await openCreate(['messages:read']);
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+  fireEvent.change(screen.getByLabelText('Expires at (optional)'), { target: { value: later } });
+  fireEvent.click(create);
+  assert.equal((await screen.findByText(/^Enter a complete date and time/)).textContent, ownExpiryInvalid);
+  assert.equal(createBody, undefined);
+});
+
 async function openEdit(key: Record<string, unknown>): Promise<HTMLButtonElement> {
   keyList = [key];
   renderApiKeys();
@@ -709,6 +929,174 @@ test('a stored list past the limit does not block an unrelated edit, and a new o
     target: { value: chatList(ALLOWED_CHATS_MAX + 1, 100_000) },
   });
   assert.equal(edited.disabled, true);
+});
+
+// The gateway caps the IP list the same way.
+const ipList = (count: number, offset = 0): string =>
+  Array.from({ length: count }, (_, i) => {
+    const n = offset + i;
+    return `10.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}`;
+  }).join('\n');
+
+test('the form holds the IP limit the gateway publishes', () => {
+  const contract = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../../../openapi.json', import.meta.url)), 'utf8'),
+  ) as {
+    components: { schemas: Record<string, { properties: { allowedIps: { maxItems: number } } }> };
+  };
+  for (const dto of ['CreateApiKeyDto', 'UpdateApiKeyDto']) {
+    assert.equal(contract.components.schemas[dto].properties.allowedIps.maxItems, ALLOWED_IPS_MAX);
+  }
+});
+
+test('an IP list at the limit keeps Create enabled and one past it disables it with the reason', async () => {
+  const { screen, fireEvent } = rtl;
+  const create = await openCreate();
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+  const ips = screen.getByLabelText('Allowed IP addresses (optional)');
+  fireEvent.change(ips, { target: { value: ipList(ALLOWED_IPS_MAX) } });
+  assert.equal(create.disabled, false);
+  fireEvent.change(ips, { target: { value: ipList(ALLOWED_IPS_MAX + 1) } });
+  assert.equal(create.disabled, true);
+  screen.getByText('Too many IP addresses and ranges (2001): a key may list at most 2000.');
+});
+
+test('a restricted signed-in key whose own IP list is past the limit holds Create until the new key names one', async () => {
+  const { screen, fireEvent } = rtl;
+  for (const [count, hint, createsEmpty] of [
+    [ALLOWED_IPS_MAX, ownIpsOrEmpty, true],
+    [ALLOWED_IPS_MAX + 1, ownIpsNamed, false],
+  ] as const) {
+    keyList = [billingBot, signedInRow({ allowedIps: ipList(count).split('\n') })];
+    const create = await openCreate(['messages:read']);
+    assert.deepEqual(limitHints(), [hint, neverExpires], String(count));
+    fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+    assert.equal(create.disabled, !createsEmpty, String(count));
+    fireEvent.change(screen.getByLabelText('Allowed IP addresses (optional)'), { target: { value: '10.0.0.1' } });
+    assert.equal(create.disabled, false, String(count));
+    rtl.cleanup();
+  }
+});
+
+test('a stored IP list past the limit does not block an unrelated edit, and a new one does', async () => {
+  const { screen, fireEvent } = rtl;
+  const stored = ipList(ALLOWED_IPS_MAX + 1).split('\n');
+  const save = await openEdit({ ...billingBot, allowedIps: stored });
+  assert.equal(save.disabled, false);
+
+  rtl.cleanup();
+  const edited = await openEdit({ ...billingBot, allowedIps: stored });
+  fireEvent.change(screen.getByLabelText('Allowed IP addresses (optional)'), {
+    target: { value: ipList(ALLOWED_IPS_MAX + 1, 100_000) },
+  });
+  assert.equal(edited.disabled, true);
+});
+
+test('the form holds the session limit the gateway publishes', () => {
+  const contract = JSON.parse(
+    readFileSync(fileURLToPath(new URL('../../../openapi.json', import.meta.url)), 'utf8'),
+  ) as {
+    components: { schemas: Record<string, { properties: { allowedSessions: { maxItems: number } } }> };
+  };
+  for (const dto of ['CreateApiKeyDto', 'UpdateApiKeyDto']) {
+    assert.equal(contract.components.schemas[dto].properties.allowedSessions.maxItems, ALLOWED_SESSIONS_MAX);
+  }
+});
+
+test('a stored session list past the limit does not block an unrelated edit, and unticking one of it does', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const stored = Array.from({ length: ALLOWED_SESSIONS_MAX + 2 }, (_, index) => `sess-${index}`);
+  const save = await openEdit({ ...billingBot, allowedSessions: stored, expiresAt: '2027-03-04T05:06:59.000Z' });
+  // Left as stored it is not sent, so its length is not checked.
+  assert.equal(save.disabled, false);
+  fireEvent.click(screen.getByRole('button', { name: 'Remove expiry' }));
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateBodies.length, 1));
+  assert.deepEqual(updateBodies[0], { expiresAt: null });
+
+  rtl.cleanup();
+  const edited = await openEdit({ ...billingBot, allowedSessions: stored });
+  fireEvent.click(screen.getByLabelText('sess-0'));
+  assert.equal(edited.disabled, true);
+  screen.getByText('Too many sessions (2001): a key may list at most 2000.');
+
+  fireEvent.click(screen.getByLabelText('sess-1'));
+  assert.equal(edited.disabled, false);
+});
+
+// A promotion to admin clears the session list, so its length no longer holds the form.
+test('a session list past the limit stops holding Save once the key is made an admin', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const stored = Array.from({ length: ALLOWED_SESSIONS_MAX + 2 }, (_, index) => `sess-${index}`);
+  const save = await openEdit({ ...billingBot, allowedSessions: stored });
+  fireEvent.click(screen.getByLabelText('sess-0'));
+  assert.equal(save.disabled, true);
+
+  fireEvent.change(screen.getByLabelText('Role'), { target: { value: 'admin' } });
+  assert.equal(save.disabled, false);
+  assert.equal(screen.queryByText('Too many sessions (2001): a key may list at most 2000.'), null);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateBodies.length, 1));
+  assert.equal(updateBodies[0].role, 'admin');
+  assert.deepEqual(updateBodies[0].allowedSessions, []);
+});
+
+// A key written before the gateway checked its session list can hold a repeat or a padded id, which an update refuses.
+test('a stored session list with a repeat is saved without it once a session is unticked', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const save = await openEdit({ ...billingBot, allowedSessions: ['sess-a', 'sess-a', 'sess-b'] });
+  fireEvent.click(screen.getByLabelText('sess-b'));
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateBodies.length, 1));
+  assert.deepEqual(updateBodies[0], { allowedSessions: ['sess-a'] });
+});
+
+test('a stored session id the gateway would refuse holds Save, named, until it is unticked', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const save = await openEdit({ ...billingBot, allowedSessions: [' sess-a', 'sess-b', 'sess-c'] });
+  assert.equal(save.disabled, false);
+  fireEvent.click(screen.getByLabelText('sess-b'));
+  assert.equal(save.disabled, true);
+  screen.getByText('Not a session ID a key can hold: " sess-a". Untick it.');
+
+  fireEvent.click(screen.getByLabelText('" sess-a"'));
+  assert.equal(save.disabled, false);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateBodies.length, 1));
+  assert.deepEqual(updateBodies[0], { allowedSessions: ['sess-c'] });
+});
+
+// A list stored with a trailing comma reads back with a blank id; one padded with a tab is shown escaped, in its row and
+// in the message alike, so the row the message names can be found.
+test('a stored blank or tab-padded session id is named as its row shows it', async () => {
+  const { screen, fireEvent, waitFor } = rtl;
+  const save = await openEdit({ ...billingBot, allowedSessions: ['sess-a', '', 'sess-b\t', 'sess-c'] });
+  fireEvent.click(screen.getByLabelText('sess-c'));
+  assert.equal(save.disabled, true);
+  screen.getByText('Not a session ID a key can hold: "". Untick it.');
+
+  fireEvent.click(screen.getByLabelText('""'));
+  assert.equal(save.disabled, true);
+  screen.getByText('Not a session ID a key can hold: "sess-b\\t". Untick it.');
+
+  fireEvent.click(screen.getByLabelText('"sess-b\\t"'));
+  assert.equal(save.disabled, false);
+  fireEvent.click(save);
+  await waitFor(() => assert.equal(updateBodies.length, 1));
+  assert.deepEqual(updateBodies[0], { allowedSessions: ['sess-a'] });
+});
+
+// No live session should carry such an id; the create form checks the sessions it sends all the same, and shows the id
+// quoted rather than the session's name, as the message names it.
+test('the create form names a session id the gateway would refuse and holds Create', async () => {
+  const { screen, fireEvent } = rtl;
+  sessionList = [{ id: 'sess-x ', name: 'trailing-space', status: 'ready' }];
+  const create = await openCreate();
+  fireEvent.change(screen.getByLabelText('Name'), { target: { value: 'crm-bot' } });
+  assert.equal(create.disabled, false);
+  fireEvent.click(await screen.findByLabelText('"sess-x "'));
+  assert.equal(create.disabled, true);
+  screen.getByText('Not a session ID a key can hold: "sess-x ". Untick it.');
 });
 
 test('a refused update keeps the editor open and shows the reason', async () => {

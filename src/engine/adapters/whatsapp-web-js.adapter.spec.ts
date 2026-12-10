@@ -475,6 +475,45 @@ describe('WhatsAppWebJsAdapter initialize() retry on a navigation-killed first i
     expect(adapter.getStatus()).toBe(EngineStatus.DISCONNECTED);
   });
 
+  /** A launch that runs `before`, hands over a browser, and then waits on a page that never loads. */
+  const launchHandingOver = (before: () => Promise<void>) => {
+    const kill = jest.fn();
+    let handedOver!: () => void;
+    const done = new Promise<void>(resolve => (handedOver = resolve));
+    clientInitSpy.mockImplementationOnce(async function (this: unknown) {
+      await before();
+      const client = this as { pupBrowser: unknown; authStrategy: { afterBrowserInitialized: () => Promise<void> } };
+      client.pupBrowser = { process: () => ({ kill }), on: jest.fn() };
+      await client.authStrategy.afterBrowserInitialized();
+      handedOver();
+      await new Promise<never>(() => undefined);
+    });
+    return { kill, done };
+  };
+
+  // A force-kill that lands before whatsapp-web.js hands the browser over finds nothing to kill, and a launch whose
+  // page never loads never reaches the end that would close it: the browser stayed running with no owner, and the
+  // next launch of the session was refused as already running.
+  it('kills a browser handed over after the engine was torn down', async () => {
+    const adapter = newAdapter();
+    const { kill, done } = launchHandingOver(() => adapter.forceDestroy());
+
+    void adapter.initialize({ onError: jest.fn() });
+    await done;
+
+    expect(kill).toHaveBeenCalledWith('SIGKILL');
+  });
+
+  it('leaves the browser of a live engine running when it is handed over', async () => {
+    const adapter = newAdapter();
+    const { kill, done } = launchHandingOver(() => Promise.resolve());
+
+    void adapter.initialize({ onError: jest.fn() });
+    await done;
+
+    expect(kill).not.toHaveBeenCalled();
+  });
+
   it('does not launch when a teardown lands during the pre-launch sweep', async () => {
     const adapter = newAdapter();
     clientInitSpy.mockResolvedValue(undefined);
@@ -1587,9 +1626,9 @@ describe('WhatsAppWebJsAdapter.sendPollMessage', () => {
 
   it('rejects with EngineNotReadyError when the session is not connected', async () => {
     const adapter = new WhatsAppWebJsAdapter({ sessionId: 's', sessionDataPath: './data/sessions', puppeteer: {} });
-    await expect(adapter.sendPollMessage('x@c.us', { name: 'Q', options: ['A', 'B'] })).rejects.toBeInstanceOf(
-      EngineNotReadyError,
-    );
+    await expect(
+      adapter.sendPollMessage('6281200000011@c.us', { name: 'Q', options: ['A', 'B'] }),
+    ).rejects.toBeInstanceOf(EngineNotReadyError);
   });
 });
 
@@ -1617,7 +1656,7 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
       getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', '6281200000002@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
     expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     expect(result.id).toBe('REAL_FWD');
@@ -1637,7 +1676,7 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
       getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', '6281200000002@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
     expect(result.id).toBe('');
     expect(result.id).not.toMatch(/^fwd_/);
@@ -1652,7 +1691,7 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
       ),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', '6281200000002@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
     expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     expect(result.id).toBe('');
@@ -1667,7 +1706,7 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
     const client = {
       getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
-    const result = await readyAdapter(client).forwardMessage('src@c.us', '6281200000002@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
     expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     return result.id;
   };
@@ -1705,7 +1744,7 @@ describe('WhatsAppWebJsAdapter.forwardMessage (returns the real sent id, not a s
       getChatById: jest.fn((id: string) => Promise.resolve(id === '6281200000002@c.us' ? destChat : sourceChat)),
     };
 
-    const result = await readyAdapter(client).forwardMessage('src@c.us', '6281200000002@c.us', 'SRC1');
+    const result = await readyAdapter(client).forwardMessage('6281200000013@c.us', '6281200000002@c.us', 'SRC1');
 
     expect(forward).toHaveBeenCalledWith('6281200000002@c.us');
     expect(result.id).toBe('');
@@ -1888,10 +1927,10 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
         ...groupChat({ setPicture }),
         setProfilePicture,
         pupPage: { evaluate },
-      }).setGroupPicture('g@g.us', { mimetype: 'image/png', data: 'QUJD' });
+      }).setGroupPicture('120363000000000077@g.us', { mimetype: 'image/png', data: 'QUJD' });
       expect(evaluate).toHaveBeenCalledWith(
         expect.any(Function),
-        expect.objectContaining({ kind: 'picture', chatId: 'g@g.us' }),
+        expect.objectContaining({ kind: 'picture', chatId: '120363000000000077@g.us' }),
       );
       expect(setPicture).not.toHaveBeenCalled();
       expect(setProfilePicture).not.toHaveBeenCalled();
@@ -1900,7 +1939,7 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
     it('treats a refusal status as a refusal (admin rights required)', async () => {
       const evaluate = jest.fn().mockResolvedValue({ status: 403 });
       await expect(
-        readyAdapter({ ...groupChat(), pupPage: { evaluate } }).setGroupPicture('g@g.us', {
+        readyAdapter({ ...groupChat(), pupPage: { evaluate } }).setGroupPicture('120363000000000077@g.us', {
           mimetype: 'image/png',
           data: 'QUJD',
         }),
@@ -1912,15 +1951,17 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
       const deletePicture = jest.fn();
       const accepted = jest.fn().mockResolvedValue(200);
       await readyAdapter({ ...groupChat({ deletePicture }), pupPage: { evaluate: accepted } }).deleteGroupPicture(
-        'g@g.us',
+        '120363000000000077@g.us',
       );
-      expect(accepted).toHaveBeenCalledWith(expect.any(Function), 'g@g.us');
+      expect(accepted).toHaveBeenCalledWith(expect.any(Function), '120363000000000077@g.us');
       // GroupChat.deletePicture answers nothing for a picture the page never loaded, so it is not asked.
       expect(deletePicture).not.toHaveBeenCalled();
 
       const refused = jest.fn().mockResolvedValue(403);
       await expect(
-        readyAdapter({ ...groupChat({}), pupPage: { evaluate: refused } }).deleteGroupPicture('g@g.us'),
+        readyAdapter({ ...groupChat({}), pupPage: { evaluate: refused } }).deleteGroupPicture(
+          '120363000000000077@g.us',
+        ),
       ).rejects.toBeInstanceOf(EngineRefusedError);
     });
   });
@@ -1954,7 +1995,9 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
 
     it('returns the code when WA Web supplies one', async () => {
       const getInviteCode = jest.fn().mockResolvedValue('ABC123');
-      await expect(readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('g@g.us')).resolves.toBe('ABC123');
+      await expect(
+        readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('120363000000000077@g.us'),
+      ).resolves.toBe('ABC123');
     });
 
     // WA Web yields no code when the account is not an admin of the group. String(undefined)
@@ -1962,9 +2005,9 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
     // "https://chat.whatsapp.com/undefined" and returned with a 200.
     it('getGroupInviteCode treats a missing code as a refusal, not the string "undefined"', async () => {
       const getInviteCode = jest.fn().mockResolvedValue(undefined);
-      await expect(readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('g@g.us')).rejects.toBeInstanceOf(
-        EngineRefusedError,
-      );
+      await expect(
+        readyAdapter(groupChat({ getInviteCode })).getGroupInviteCode('120363000000000077@g.us'),
+      ).rejects.toBeInstanceOf(EngineRefusedError);
     });
 
     describe('revokeGroupInviteCode', () => {
@@ -1980,7 +2023,9 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
         const evaluate = jest.fn(<T, A>(fn: (arg: A) => Promise<T>, arg: A) => fn(arg));
         // What upstream's GroupChat.revokeInvite hands back for a refusal: the page error, its name lost.
         const revokeInvite = jest.fn().mockRejectedValue(new Error('Evaluation failed: ServerStatusCodeError'));
-        return readyAdapter({ ...groupChat({ revokeInvite }), pupPage: { evaluate } }).revokeGroupInviteCode('g@g.us');
+        return readyAdapter({ ...groupChat({ revokeInvite }), pupPage: { evaluate } }).revokeGroupInviteCode(
+          '120363000000000077@g.us',
+        );
       };
 
       it('returns the new code', async () => {
@@ -2018,10 +2063,10 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
       ['all', 1],
     ] as const)("maps '%s' to the member_add_mode value %i", async (mode, value) => {
       const evaluate = jest.fn().mockResolvedValue({ status: 200 });
-      await readyAdapter(onPage(evaluate)).setGroupMemberAddMode('g@g.us', mode);
+      await readyAdapter(onPage(evaluate)).setGroupMemberAddMode('120363000000000077@g.us', mode);
       expect(evaluate).toHaveBeenCalledWith(expect.any(Function), {
         kind: 'property',
-        chatId: 'g@g.us',
+        chatId: '120363000000000077@g.us',
         property: 'member_add_mode',
         value,
       });
@@ -2029,9 +2074,9 @@ describe('WhatsAppWebJsAdapter channel-JID guard (#554 — wwebjs Channel lacks 
 
     it('treats a refusal status as a refusal (admin rights required), not a silent no-op', async () => {
       const evaluate = jest.fn().mockResolvedValue({ status: 403 });
-      await expect(readyAdapter(onPage(evaluate)).setGroupMemberAddMode('g@g.us', 'admins')).rejects.toBeInstanceOf(
-        EngineRefusedError,
-      );
+      await expect(
+        readyAdapter(onPage(evaluate)).setGroupMemberAddMode('120363000000000077@g.us', 'admins'),
+      ).rejects.toBeInstanceOf(EngineRefusedError);
     });
   });
 
@@ -4711,6 +4756,29 @@ describe('WhatsAppWebJsAdapter inbound media (MEDIA_DOWNLOAD_ENABLED=false)', ()
   });
 });
 
+describe('WhatsAppWebJsAdapter chat_archived (chat.update)', () => {
+  it('registers the chat events on the client it builds', () => {
+    const adapter = new WhatsAppWebJsAdapter({
+      sessionId: 'sess-chat-update-test',
+      sessionDataPath: './data/sessions',
+      puppeteer: {},
+    });
+    const client = Object.assign(new EventEmitter(), {
+      info: { wid: { _serialized: 'me@c.us', user: '628123' }, pushname: 'Tester' },
+      getState: jest.fn().mockResolvedValue(WAState.CONNECTED),
+      pupPage: { evaluate: jest.fn().mockResolvedValue(true) },
+    });
+    (adapter as unknown as { client: unknown }).client = client;
+    const onChatUpdate = jest.fn();
+    (adapter as unknown as { callbacks: unknown }).callbacks = { onChatUpdate };
+    (adapter as unknown as { lifecycle: WwebjsLifecycle }).lifecycle.setupEventHandlers();
+
+    client.emit('chat_archived', { id: { _serialized: 'peer@c.us' }, isMuted: false, muteExpiration: 0 }, true, false);
+
+    expect(onChatUpdate).toHaveBeenCalledWith({ chatId: 'peer@c.us', muted: false, archived: true });
+  });
+});
+
 describe('WhatsAppWebJsAdapter vote_update (poll.vote)', () => {
   const wireVoteHandler = (): { onPollVote: jest.Mock; client: EventEmitter } => {
     const adapter = new WhatsAppWebJsAdapter({
@@ -6099,7 +6167,7 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
     const sendMessage = jest.fn().mockResolvedValue(sentMessage);
     await ready({ getNumberId, sendMessage }).sendTextMessage('529934031058@c.us', 'hi');
-    expect(getNumberId).toHaveBeenCalledWith('529934031058@c.us');
+    expect(getNumberId).toHaveBeenCalledWith('529934031058');
     expect(sendMessage).toHaveBeenCalledWith('159442138038327@lid', 'hi');
   });
 
@@ -6283,7 +6351,11 @@ describe('LID resolution for individual sends (#573 — WhatsApp @c.us → @lid 
     };
     const getChatById = jest.fn().mockResolvedValueOnce(srcChat).mockResolvedValue(destChat);
     const getNumberId = jest.fn().mockResolvedValue({ _serialized: '159442138038327@lid' });
-    const res = await ready({ getChatById, getNumberId }).forwardMessage('src@c.us', '529934031058@c.us', 'M1');
+    const res = await ready({ getChatById, getNumberId }).forwardMessage(
+      '6281200000013@c.us',
+      '529934031058@c.us',
+      'M1',
+    );
     expect(forward).toHaveBeenCalledWith('159442138038327@lid');
     expect(getChatById).toHaveBeenNthCalledWith(2, '159442138038327@lid');
     expect(getChatById).toHaveBeenNthCalledWith(3, '159442138038327@lid');
@@ -6351,7 +6423,7 @@ describe('editMessage', () => {
 
   it('throws MessageNotFoundError when the chat id itself is unknown (getChatById resolves undefined)', async () => {
     const adapter = ready({ getChatById: jest.fn().mockResolvedValue(undefined) });
-    await expect(adapter.editMessage('nobody@c.us', 'M1', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.editMessage('6281299999999@c.us', 'M1', 'x')).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('treats a null edit result as a refusal (EngineRefusedError, 403), not a phantom success', async () => {
@@ -6504,7 +6576,7 @@ describe('pinMessage / unpinMessage', () => {
 
   it('throws MessageNotFoundError when the chat id itself is unknown (getChatById resolves undefined)', async () => {
     const adapter = ready({ getChatById: jest.fn().mockResolvedValue(undefined) });
-    await expect(adapter.pinMessage('nobody@c.us', 'M1', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
+    await expect(adapter.pinMessage('6281299999999@c.us', 'M1', 86400)).rejects.toBeInstanceOf(MessageNotFoundError);
   });
 
   it('unpins without passing any duration', async () => {
@@ -8688,20 +8760,20 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
 
   it('getContactById maps the renamed `$1` id shape too', async () => {
     const getContactById = jest.fn().mockResolvedValue({
-      id: { $1: '333@c.us' },
+      id: { $1: '6283330000@c.us' },
       name: 'Cara',
       pushname: 'C',
-      number: '333',
+      number: '6283330000',
       isMyContact: true,
       isBlocked: false,
     });
     const { adapter } = readyAdapter({ getContactById });
 
-    await expect(adapter.getContactById('333@c.us')).resolves.toEqual({
-      id: '333@c.us',
+    await expect(adapter.getContactById('6283330000@c.us')).resolves.toEqual({
+      id: '6283330000@c.us',
       name: 'Cara',
       pushName: 'C',
-      number: '333',
+      number: '6283330000',
       isMyContact: true,
       isBlocked: false,
       isMe: false,
@@ -8792,7 +8864,7 @@ describe('WhatsAppWebJsAdapter page transport error detection (wedged page fast-
     const getContactById = jest.fn().mockResolvedValue({ id: {}, name: 'Ghost', number: '000' });
     const { adapter } = readyAdapter({ getContactById });
 
-    await expect(adapter.getContactById('000@c.us')).resolves.toBeNull();
+    await expect(adapter.getContactById('6281234567890@c.us')).resolves.toBeNull();
   });
 
   // joinGroupViaInviteCode answers 503 for a transport failure (a refused invite is no longer
@@ -8878,10 +8950,10 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
       ['setGroupInfoAdminsOnly', false, 'restrict', 0],
     ] as const)('%s(%s) is sent as the property %s with the value %i', async (method, adminsOnly, property, value) => {
       const evaluate = jest.fn().mockResolvedValue({ status: 200 });
-      await readyAdapter(groupClient(evaluate))[method]('g@g.us', adminsOnly);
+      await readyAdapter(groupClient(evaluate))[method]('120363000000000077@g.us', adminsOnly);
       expect(evaluate).toHaveBeenCalledWith(expect.any(Function), {
         kind: 'property',
-        chatId: 'g@g.us',
+        chatId: '120363000000000077@g.us',
         property,
         value,
       });
@@ -8896,9 +8968,9 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
 
     it('throws GroupNotFoundError (404) when the chat id is unknown (getChatById resolves undefined)', async () => {
       const getChatById = jest.fn().mockResolvedValue(undefined);
-      await expect(readyAdapter({ getChatById }).setGroupMessagesAdminsOnly('gone@g.us', true)).rejects.toBeInstanceOf(
-        GroupNotFoundError,
-      );
+      await expect(
+        readyAdapter({ getChatById }).setGroupMessagesAdminsOnly('120363000000000078@g.us', true),
+      ).rejects.toBeInstanceOf(GroupNotFoundError);
     });
 
     // The nine write routes that previously threw a bare Error('Chat is not a group') for a
@@ -8935,7 +9007,7 @@ describe('WhatsAppWebJsAdapter group join + settings + own profile', () => {
       async method => {
         const evaluate = jest.fn().mockResolvedValue({ status: 403 });
         const err = await readyAdapter(groupClient(evaluate))
-          [method]('g@g.us', true)
+          [method]('120363000000000077@g.us', true)
           .catch((e: unknown) => e);
         expect(err).toBeInstanceOf(EngineRefusedError);
         expect((err as Error).message).toMatch(/WhatsApp refused it \(403\)/);
@@ -9346,9 +9418,9 @@ describe('WhatsAppWebJsAdapter honest outcomes (no phantom success)', () => {
       await (adapter as unknown as Record<string, (g: string, p: string[]) => Promise<unknown>>)[op](GROUP, [
         '628111',
         '628222@c.us',
-        '12345678901234567890@lid',
+        '123456789012345@lid',
       ]);
-      expect(libOp).toHaveBeenCalledWith(['628111@c.us', '628222@c.us', '12345678901234567890@lid']);
+      expect(libOp).toHaveBeenCalledWith(['628111@c.us', '628222@c.us', '123456789012345@lid']);
     });
   });
 
@@ -11087,7 +11159,7 @@ describe('WhatsAppWebJsAdapter raw-id extraction hardening', () => {
 
     await expect(adapter.getNumberId(input)).resolves.toBe('628111@c.us');
     await expect(adapter.checkNumberExists(input)).resolves.toBe(true);
-    expect(getNumberId).toHaveBeenCalledWith(input);
+    expect(getNumberId).toHaveBeenCalledWith('628111');
     expect(getContactLidAndPhone).toHaveBeenCalledWith(['159442138038327@lid']);
   });
 

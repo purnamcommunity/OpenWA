@@ -221,6 +221,13 @@
     "today": "Today",
     "switchSession": "Switch session",
     "searchMessages": "Search messages",
+    "alerts": {
+      "toggle": "New message alerts for this session",
+      "blocked": "Notifications are blocked for this site, so only the sound plays. Allow them in the browser's site settings to see who wrote.",
+      "unsupported": "This browser cannot show notifications, so only the sound plays.",
+      "insecure": "Browser notifications need the dashboard over HTTPS or on localhost, so only the sound plays."
+    },
+    "tooManySubscriptions": "Some live updates and alerts are missing: this key's chat allowlist is too long for one connection. Shorten the list, or turn off alerts for other sessions.",
     "clearSearch": "Clear search",
     "filters": {
       "label": "Filter chats",
@@ -713,6 +720,7 @@
       "presence.update": "When a subscribed chat comes online, types or goes offline",
       "event.response": "When a guest answers a WhatsApp event invitation (going, not going, maybe) (Baileys only)",
       "poll.vote": "When a voter selects or clears options on a poll",
+      "chat.update": "When a chat is muted, unmuted, archived or unarchived",
       "group.join": "When participants join or are added to a group",
       "group.leave": "When participants leave or are removed from a group",
       "group.update": "When a group's name, description or settings change",
@@ -877,7 +885,9 @@
       "restricted": "{{count}} selected",
       "save": "Save",
       "choose": "Choose sessions",
-      "leaveAll": "Leave for all sessions"
+      "leaveAll": "Leave for all sessions",
+      "tooMany": "Too many sessions ({{count}}): a key may list at most {{max}}.",
+      "invalid": "Not a session ID a key can hold: {{value}}. Untick it."
     },
     "edit": {
       "title": "Edit key access",
@@ -894,7 +904,12 @@
     "ips": {
       "label": "Allowed IP addresses (optional)",
       "hint": "One IP address or CIDR range per line. Leave empty to accept any address.",
-      "invalid": "Not an IPv4 address or CIDR range: {{value}}"
+      "invalid": "Not an IPv4 address or CIDR range: {{value}}",
+      "ownCreateHint": "One IP address or CIDR range per line, within the list of your current API key. Leave empty to use that list.",
+      "ownCreateNamedHint": "One IP address or CIDR range per line, within the list of your current API key. That list is longer than a new key can take, so this field cannot be left empty.",
+      "ownEditHint": "One IP address or CIDR range per line, within the list of your current API key. This key's list cannot be left empty.",
+      "outsideOwn": "Not within the list of your current API key: {{value}}",
+      "tooMany": "Too many IP addresses and ranges ({{count}}): a key may list at most {{max}}."
     },
     "chats": {
       "label": "Chat access (optional)",
@@ -907,7 +922,10 @@
       "label": "Expires at (optional)",
       "hint": "In this browser's time zone. Leave empty for a key that never expires.",
       "clear": "Remove expiry",
-      "invalid": "Enter a complete date and time no later than the year 9999, or clear the field for a key that never expires."
+      "invalid": "Enter a complete date and time no later than the year 9999, or clear the field for a key that never expires.",
+      "ownCreateHint": "In this browser's time zone, no later than the expiry of your current API key. Leave empty to use that expiry.",
+      "ownEditHint": "In this browser's time zone, no later than the expiry of your current API key. This key's expiry cannot be removed.",
+      "ownInvalid": "Enter a complete date and time no later than the expiry of your current API key."
     }
   },
   "logs": {

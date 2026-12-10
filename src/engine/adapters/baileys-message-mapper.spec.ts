@@ -1370,7 +1370,7 @@ describe('storedKeyInChatPersisted', () => {
 });
 
 /**
- * Baileys 7.0.0-rc14 `getContentType` (lib/Utils/messages.js), copied because the library is ESM-only and stubbed here:
+ * Baileys 7.1.1 `getContentType` (lib/Utils/messages.js), copied because the library is ESM-only and stubbed here:
  * the first key that is `conversation` or contains `Message`, except senderKeyDistributionMessage, by name.
  */
 const libraryContentType: ContentTypeLib['getContentType'] = content =>
@@ -1734,6 +1734,20 @@ describe('what is no message of its own', () => {
       expect(countedMessageKind(wire({ conversation: 'hi' }), notReal)).toBeUndefined();
     });
 
+    it('counts a comment the library decrypted as none of its own, so a flush of two leaves the chat without them', () => {
+      // The library replaces the encrypted comment of a flush by its decrypted copy under the same key, and its unread
+      // count took the encrypted one. The adapter drops the copy as it dropped the original, so neither is a message.
+      const comment = wire(
+        { conversation: 'nice' },
+        { commentMetadata: { commentParentKey: { remoteJid: CHAT_ID, id: 'POST1' } } },
+      );
+      expect(countedMessageKind(comment, lib)).toBe('noContent');
+      expect(countedMessageKind(wire({ conversation: 'nice' }), lib)).toBe('content');
+
+      // Two comments in one flush: the update ends in the encrypted one, with the count of both.
+      expect(withoutNonContentOnlyFlush(raised({ encCommentMessage: {} }, 2), lib, 2)).toBeUndefined();
+    });
+
     it('files a message under the chat the library gives its update', () => {
       expect(countedChatId({ remoteJid: CHAT_ID, fromMe: false }, lib)).toBe(CHAT_ID);
       expect(countedChatId({ remoteJid: '628111@c.us', fromMe: false }, lib)).toBe(CHAT_ID);
@@ -1898,6 +1912,7 @@ describe('what is no message of its own', () => {
 
 describe('the associations a Baileys message names', () => {
   // proto.MessageAssociation.AssociationType, by value: the library is mocked under jest (see the first test).
+  // Since Baileys 7.1, the generated protobuf bindings live in `protococktail` (WAProto/index.d.ts re-exports it).
   const AssociationType = { UNKNOWN: 0, MEDIA_ALBUM: 1, HD_VIDEO_DUAL_UPLOAD: 5, HD_IMAGE_DUAL_UPLOAD: 10 };
   const association = (associationType: number, id = 'PARENT') => ({
     messageContextInfo: { messageAssociation: { associationType, parentMessageKey: { id } } },
@@ -1923,10 +1938,9 @@ describe('the associations a Baileys message names', () => {
     });
 
   it("uses the values the installed library's proto declares", () => {
-    const types = readFileSync(
-      join(__dirname, '../../../node_modules/@whiskeysockets/baileys/WAProto/index.d.ts'),
-      'utf8',
-    ).match(/enum AssociationType \{[^}]*\}/)?.[0];
+    const types = readFileSync(join(__dirname, '../../../node_modules/protococktail/index.d.ts'), 'utf8').match(
+      /enum AssociationType \{[^}]*\}/,
+    )?.[0];
 
     for (const [name, value] of Object.entries(AssociationType)) {
       expect(types).toMatch(new RegExp(String.raw`\b${name} = ${value},`));

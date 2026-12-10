@@ -15,9 +15,10 @@ import { BAILEYS_QUERY_BUDGET_MS, confirmedWrite, guardLookup, withQueryDeadline
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
 import { LidNotMappedError } from '../../common/errors/lid-not-mapped.error';
-import { canBePhoneNumber, chatKind, parseWaId, toNeutralJid, userPart } from '../identity/wa-id';
+import { canBePhoneNumber, chatKind, parseWaId, phoneDigits, toNeutralJid, userPart } from '../identity/wa-id';
 import { storedKeyInChat, storedKeyInChatPersisted } from './baileys-message-mapper';
 import { refusedStatusCode } from './baileys-groups';
+import type { OwnChatWriteField } from './baileys-session-store';
 
 /**
  * Contacts/profile/chats-domain operations extracted from BaileysAdapter. The adapter keeps the
@@ -65,6 +66,11 @@ export interface BaileysContactsHost {
    * zero reaches the session after the read has returned. `jid` is the id the write was keyed to.
    */
   expectReadEcho?(jid: string): void;
+  /**
+   * A write of the chat's mute, archive, pin or deletion, keyed to `jid`, is about to go out: the echo of that field is
+   * made now, whatever the clock says against the link of the device.
+   */
+  noteOwnChatWrite?(jid: string, field: OwnChatWriteField): void;
   /** The `<lid>@lid` known for a 1:1 chat or a person under any spelling of it, or null (always for a group). */
   lidOf(jid: string): string | null;
   /** Every spelling of one chat the session can connect: the id, its engine form, and its lid or phone twin. */
@@ -113,7 +119,7 @@ export class BaileysContacts {
       // stall into a throw — which this catch would swallow into the same null. The deadline has
       // to be ours, and the catch has to let it past.
       const url = await withQueryDeadline(
-        this.sock().profilePictureUrl(contactId, 'image'),
+        this.sock().profilePictureUrl(this.host.toEngineJid(contactId), 'image'),
         this.queryBudgetMs,
         'WhatsApp did not answer the profile picture lookup in time',
       );
@@ -395,15 +401,20 @@ export class BaileysContacts {
    */
   async resolveContactPhone(contactId: string): Promise<string | null> {
     this.host.ensureReady();
+    const parsed = parseWaId(contactId);
+    // A phone id carries its number: its digits, as whatsapp-web.js answers, or null when it names none.
+    if (parsed.kind === 'user') return phoneDigits(contactId) || null;
     const cached = this.host.resolvePhone(contactId);
-    if (cached || parseWaId(contactId).kind !== 'lid') return cached;
-    const persisted = await this.host.findPersistedLidPhone(contactId);
+    if (cached || parsed.kind !== 'lid') return cached;
+    // The lid as WhatsApp writes it, which Baileys is asked about: the table is read and written under it too.
+    const lid = `${parsed.userPart}@lid`;
+    const persisted = await this.host.findPersistedLidPhone(lid);
     if (persisted) return persisted;
     const pn = await this.sock()
-      .signalRepository?.lidMapping?.getPNForLID(contactId)
+      .signalRepository?.lidMapping?.getPNForLID(this.host.toEngineJid(contactId))
       .catch(() => null);
     if (pn) {
-      this.host.recordLidMapping(contactId, pn, false);
+      this.host.recordLidMapping(lid, pn, false);
       return userPart(pn);
     }
     throw new LidNotMappedError(contactId);
@@ -417,7 +428,7 @@ export class BaileysContacts {
    */
   async getContactLid(number: string): Promise<string | null> {
     this.host.ensureReady();
-    const phone = userPart(number).replace(/\D/g, '');
+    const phone = phoneDigits(number);
     // WhatsApp leaves the query for a number written with a leading 0 unanswered, which held the caller until the
     // deadline and then read as a lookup to retry.
     if (!canBePhoneNumber(phone)) return null;
@@ -432,7 +443,7 @@ export class BaileysContacts {
       ),
       'The LID lookup',
     );
-    // Baileys resolves undefined, not an error, when its own timeout passes: no answer is not "no LID".
+    // Baileys resolves undefined for an answer that is not a result: no answer is not "no LID".
     if (result === undefined) throw new EngineTransportError('WhatsApp did not answer the LID lookup');
     return lidOfPhone(result, phone);
   }
@@ -781,6 +792,7 @@ export class BaileysContacts {
     const socket = this.sock();
     const range = await this.chatWriteRange(socket, chatId, stored, () => true);
     if (!range) return false;
+    this.host.noteOwnChatWrite?.(range.jid, 'archived');
     await this.confirmed(
       this.sock(socket).chatModify({ archive, lastMessages: range.lastMessages }, range.jid),
       'the archive change',
@@ -794,6 +806,7 @@ export class BaileysContacts {
     // Deliberately no lastMessage lookup: the `mute` member of ChatModification carries no
     // `lastMessages`, unlike archive/clear/delete, so a chat with no known history mutes fine.
     const jid = await this.confirmedChatJid(chatId);
+    this.host.noteOwnChatWrite?.(jid, 'muteEndTime');
     await this.confirmed(this.sock(socket).chatModify({ mute: muteUntil }, jid), 'the mute change');
   }
 
@@ -805,6 +818,7 @@ export class BaileysContacts {
     // the app-state patch and reports nothing back, so it has no equivalent of the whatsapp-web.js
     // three-pin refusal to surface.
     const jid = await this.confirmedChatJid(chatId);
+    this.host.noteOwnChatWrite?.(jid, 'pinned');
     await this.confirmed(this.sock(socket).chatModify({ pin }, jid), 'the pin change');
     return true;
   }
@@ -816,6 +830,7 @@ export class BaileysContacts {
     if (!range) {
       return false; // the delete removes messages up to the one it is keyed to; never guess one
     }
+    this.host.noteOwnChatWrite?.(range.jid, 'deletion');
     await this.confirmed(
       this.sock(socket).chatModify({ delete: true, lastMessages: range.lastMessages }, range.jid),
       'the chat delete',
@@ -843,13 +858,16 @@ function toRange(write: WriteTarget): ChatWriteRange {
 
 /**
  * Whether a chat id is spelled the way the engine keys chats: `<id>@g.us`, `<lid>@lid` or a phone in
- * either user dialect, lowercase, with no device suffix or surrounding space. chatJid folds a phone's
- * two dialects and nothing else, so `120363@G.US` or a bare `628111` would index a patch by a jid that
- * names no chat.
+ * either user dialect, in any case, with no device suffix or surrounding space. chatJid folds the case,
+ * a phone's two dialects and the `.0` agent suffix of a phone or privacy id, written once or more, so a
+ * bare `628111` would index a patch by a jid that names no chat.
  */
 function isEngineChatId(chatId: string): boolean {
   const { kind, userPart: id } = parseWaId(chatId);
   const domains =
     kind === 'group' ? ['g.us'] : kind === 'lid' ? ['lid'] : kind === 'user' ? ['c.us', 's.whatsapp.net'] : [];
-  return domains.some(domain => chatId === `${id}@${domain}`);
+  const written = chatId.toLowerCase();
+  return (
+    domains.includes(written.slice(written.lastIndexOf('@') + 1)) && !written.includes(':') && userPart(written) === id
+  );
 }

@@ -46,11 +46,16 @@ import {
   canScopeSessions,
   invalidChatEntry,
   ALLOWED_CHATS_MAX,
+  ALLOWED_IPS_MAX,
+  ALLOWED_SESSIONS_MAX,
   invalidIpEntry,
+  invalidSessionEntry,
+  ipFence,
   isExpired,
   normalizeChatScope,
   parseScopeList,
   sameSessionScope,
+  sessionIdLabel,
   sessionScopeNames,
   toDateTimeLocal,
   type ApiKeyDraft,
@@ -90,35 +95,55 @@ const MASTER_KEY_PREFIX = '(master key)';
 // apiKeyPatch), so an entry saved before the gateway checked it does not block an unrelated change.
 interface LimitErrors {
   ip: string | null;
+  /** The first IP line outside the signed-in key's own list, which the gateway holds a restricted admin's keys to. */
+  ipOutside: string | null;
   chat: string | null;
   /** How many chats were listed, when that is more than the gateway takes. */
   chatCount: number | null;
+  ipCount: number | null;
+  sessionCount: number | null;
+  /** The first session id the gateway would refuse, as a key written before it checked can hold. */
+  session: string | null;
 }
 
 function limitErrors(
   role: string,
   ips: string,
   chats: string,
-  stored?: Pick<ApiKey, 'allowedIps' | 'allowedChats'>,
+  sessions: string[],
+  withinOwnList?: (entry: string) => boolean,
+  stored?: Pick<ApiKey, 'allowedIps' | 'allowedChats' | 'allowedSessions'>,
 ): LimitErrors {
   const ipList = parseScopeList(ips);
   const chatList = normalizeChatScope(chats);
   const unchanged = (list: string[], storedList: string[] | undefined) =>
     !!stored && sameSessionScope(list, storedList ?? []);
   const checksChats = canScopeSessions(role) && !unchanged(chatList, stored?.allowedChats);
+  const checksSessions = canScopeSessions(role) && !unchanged(sessions, stored?.allowedSessions);
+  const checksIps = !unchanged(ipList, stored?.allowedIps);
+  const invalidIp = checksIps ? invalidIpEntry(ipList) : null;
   return {
-    ip: unchanged(ipList, stored?.allowedIps) ? null : invalidIpEntry(ipList),
+    ip: invalidIp,
+    ipOutside:
+      checksIps && invalidIp === null && withinOwnList ? (ipList.find(entry => !withinOwnList(entry)) ?? null) : null,
     chat: checksChats ? invalidChatEntry(chatList) : null,
     chatCount: checksChats && chatList.length > ALLOWED_CHATS_MAX ? chatList.length : null,
+    ipCount: checksIps && ipList.length > ALLOWED_IPS_MAX ? ipList.length : null,
+    sessionCount: checksSessions && sessions.length > ALLOWED_SESSIONS_MAX ? sessions.length : null,
+    session: checksSessions ? invalidSessionEntry(sessions) : null,
   };
 }
 
-// The latest expiry the gateway takes: a UTC year past 9999 serializes with a six-digit year that it
-// refuses. West of UTC that is earlier than 9999-12-31T23:59 local. East of it the UTC cap falls in the
-// local year 10000, which new Date() cannot parse, so the local cap (still in 9999 UTC) is kept.
-function expiryMax(): string {
-  const utcCap = toDateTimeLocal('9999-12-31T23:59:00.000Z');
-  return utcCap.startsWith('9999-') ? utcCap : '9999-12-31T23:59';
+/** Each check passed, so the gateway takes the form as it stands. */
+const withinLimits = (errors: LimitErrors) => Object.values(errors).every(error => error === null);
+
+// The latest expiry the gateway takes: `limit`, the signed-in key's own expiry when it holds a key to it, else
+// one in the year 9999, as a UTC year past it serializes with a six-digit year that it refuses. West of UTC that
+// is earlier than 9999-12-31T23:59 local. East of it the UTC cap falls in the local year 10000, which new Date()
+// cannot parse, so the local cap (still in 9999 UTC) is kept.
+function expiryMax(limit?: string | null): string {
+  const cap = toDateTimeLocal(limit || '9999-12-31T23:59:00.000Z');
+  return /^\d{4}-/.test(cap) ? cap : '9999-12-31T23:59';
 }
 
 // IP, chat and expiry limits shared by the create and edit modals. Chats are offered only where
@@ -137,6 +162,10 @@ function KeyLimitFields({
   lockedPermissions = [],
   lockAllCapabilities = false,
   expiresRef,
+  ipsHint,
+  expiryHint,
+  keepsExpiry = false,
+  expiryLimit,
 }: {
   idPrefix: string;
   role: string;
@@ -152,6 +181,13 @@ function KeyLimitFields({
   lockedPermissions?: readonly ApiKeyCapability[];
   lockAllCapabilities?: boolean;
   expiresRef: RefObject<HTMLInputElement | null>;
+  /** Shown in place of the default IP and expiry hints, which say an empty field leaves the key unlimited. */
+  ipsHint?: string;
+  expiryHint?: string;
+  /** The key's expiry may be changed but not removed: the gateway refuses an update that clears it. */
+  keepsExpiry?: boolean;
+  /** The signed-in key's own expiry, which a key it creates or changes may not pass. */
+  expiryLimit?: string | null;
 }) {
   const { t } = useTranslation();
   // A datetime-local with a blank segment reports value '', like an empty field, so only badInput says
@@ -195,6 +231,17 @@ function KeyLimitFields({
   const lidHintId = normalizeChatScope(chats).some(entry => /@lid$/i.test(entry)) ? `${idPrefix}-chats-lid` : undefined;
   return (
     <>
+      {/* Both forms place the session picker right above these fields. */}
+      {errors.sessionCount !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.sessions.tooMany', { count: errors.sessionCount, max: ALLOWED_SESSIONS_MAX })}
+        </span>
+      )}
+      {errors.session !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.sessions.invalid', { value: sessionIdLabel(errors.session) })}
+        </span>
+      )}
       <div className="access-scope-field key-permissions-field">
         <span className="access-scope-label">
           {t('apiKeys.capabilities.accessLabel')} ({t('common.optional')})
@@ -286,7 +333,17 @@ function KeyLimitFields({
           {t('apiKeys.ips.invalid', { value: errors.ip })}
         </span>
       )}
-      <span className="key-field-hint">{t('apiKeys.ips.hint')}</span>
+      {errors.ipCount !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.ips.tooMany', { count: errors.ipCount, max: ALLOWED_IPS_MAX })}
+        </span>
+      )}
+      {errors.ipOutside !== null && (
+        <span className="key-field-hint error" role="alert">
+          {t('apiKeys.ips.outsideOwn', { value: errors.ipOutside })}
+        </span>
+      )}
+      <span className="key-field-hint">{ipsHint ?? t('apiKeys.ips.hint')}</span>
       {canScopeSessions(role) && (
         <>
           <label htmlFor={`${idPrefix}-chats`}>{t('apiKeys.chats.label')}</label>
@@ -323,7 +380,7 @@ function KeyLimitFields({
           id={`${idPrefix}-expires`}
           ref={expiresRef}
           type="datetime-local"
-          max={expiryMax()}
+          max={expiryMax(expiryLimit)}
           value={expires}
           disabled={disabled}
           onChange={e => {
@@ -334,7 +391,7 @@ function KeyLimitFields({
           // badInput is read again when focus leaves the field (clicking Create or Save does that).
           onBlur={e => setPartialExpiry(e.currentTarget.validity.badInput)}
         />
-        {(expires || partialExpiry) && (
+        {!keepsExpiry && (expires || partialExpiry) && (
           <button
             type="button"
             className="btn-secondary"
@@ -351,7 +408,7 @@ function KeyLimitFields({
           </button>
         )}
       </div>
-      <span className="key-field-hint">{t('apiKeys.expiry.hint')}</span>
+      <span className="key-field-hint">{expiryHint ?? t('apiKeys.expiry.hint')}</span>
     </>
   );
 }
@@ -404,6 +461,19 @@ export function ApiKeys() {
   );
   const signedInApiKeyId = roleContext?.apiKeyId !== undefined ? roleContext.apiKeyId : getActiveApiKeyId();
   const isSignedInKey = (apiKey: ApiKey): boolean => Boolean(signedInApiKeyId && apiKey.id === signedInApiKeyId);
+  // The gateway holds a key with blocked capabilities to its own IP list and expiry: a key it creates with either field
+  // empty takes them, and an update that clears or widens them is refused. They are read from its own row in the list.
+  const ownLimits = inheritedDeniedPermissions.length > 0 ? apiKeys.find(isSignedInKey) : undefined;
+  const withinOwnIps = Boolean(ownLimits?.allowedIps?.length);
+  // Built once for the list, as every row and both forms are judged against it.
+  const ownIpFence = useMemo(
+    () => (ownLimits?.allowedIps?.length ? ipFence(ownLimits.allowedIps) : undefined),
+    [ownLimits],
+  );
+  // A list stored before the limit can be longer than a key may hold; a key it creates cannot take it and must name one.
+  const ownIpsTooLong = (ownLimits?.allowedIps?.length ?? 0) > ALLOWED_IPS_MAX;
+  const withinOwnExpiry = Boolean(ownLimits?.expiresAt);
+  const invalidExpiry = withinOwnExpiry ? t('apiKeys.expiry.ownInvalid') : t('apiKeys.expiry.invalid');
 
   const windowWidth = useWindowSize();
   const isMobile = windowWidth <= 768;
@@ -431,7 +501,7 @@ export function ApiKeys() {
   const handleCreate = async () => {
     if (!canCreate) return;
     if (newExpiresRef.current && !newExpiresRef.current.validity.valid) {
-      toast.error(t('apiKeys.createBtn'), t('apiKeys.expiry.invalid'));
+      toast.error(t('apiKeys.createBtn'), invalidExpiry);
       return;
     }
     const scoped = canScopeSessions(newKey.role);
@@ -478,8 +548,10 @@ export function ApiKeys() {
     // A stored expiry left as it is is not sent (see apiKeyPatch), so one past this browser's max (set
     // from another time zone or through the API) does not block an unrelated change.
     const expiryUntouched = editDraft.expires !== '' && editDraft.expires === toDateTimeLocal(editingKey.expiresAt);
-    if (!expiryUntouched && editExpiresRef.current && !editExpiresRef.current.validity.valid) {
-      toast.error(t('apiKeys.edit.title'), t('apiKeys.expiry.invalid'));
+    // Under a signed-in key that expires, the gateway refuses an update that removes the key's expiry too.
+    const expiryRemoved = withinOwnExpiry && editDraft.expires === '';
+    if (expiryRemoved || (!expiryUntouched && editExpiresRef.current && !editExpiresRef.current.validity.valid)) {
+      toast.error(t('apiKeys.edit.title'), invalidExpiry);
       return;
     }
     try {
@@ -497,9 +569,11 @@ export function ApiKeys() {
     }
   };
 
-  const newErrors = limitErrors(newKey.role, newKey.ips, newKey.chats);
+  const newErrors = limitErrors(newKey.role, newKey.ips, newKey.chats, newKey.allowedSessions, ownIpFence);
   const editErrors =
-    editDraft && editingKey ? limitErrors(editDraft.role, editDraft.ips, editDraft.chats, editingKey) : null;
+    editDraft && editingKey
+      ? limitErrors(editDraft.role, editDraft.ips, editDraft.chats, editDraft.sessions, ownIpFence, editingKey)
+      : null;
   // The gateway takes a name of 3 to 100 characters, counted the way its validators count them (an
   // emoji is one); Create is held outside that range.
   const nameTooShort = captionLength(newKey.name.trim()) < 3;
@@ -509,11 +583,14 @@ export function ApiKeys() {
     !createMutation.isPending &&
     !nameTooShort &&
     !nameTooLong &&
-    newErrors.ip === null &&
-    newErrors.chat === null &&
-    newErrors.chatCount === null;
+    withinLimits(newErrors) &&
+    (!ownIpsTooLong || parseScopeList(newKey.ips).length > 0);
   const canSave =
-    !updateMutation.isPending && editErrors?.ip === null && editErrors.chat === null && editErrors.chatCount === null;
+    !updateMutation.isPending &&
+    !!editErrors &&
+    withinLimits(editErrors) &&
+    // Under a signed-in key with an IP list, the gateway refuses an update that empties the key's list.
+    (!withinOwnIps || parseScopeList(editDraft?.ips ?? '').length > 0);
 
   const handleRevoke = async (id: string) => {
     try {
@@ -658,17 +735,20 @@ export function ApiKeys() {
           header: () => t('apiKeys.columns.actions'),
           cell: info => {
             const apiKey = info.row.original;
-            // A restricted key may change or remove only keys that block everything it blocks, and remove itself. The
-            // API refuses the rest; it also checks the key's IP list and expiry, which are not judged here.
-            const blocksAll = inheritedDeniedPermissions.every(capability =>
-              apiKey.deniedPermissions?.includes(capability),
-            );
-            const mayRemove = blocksAll || apiKey.id === signedInApiKeyId;
+            // A restricted key may change or remove only keys that block everything it blocks and stay within its own
+            // IP list and expiry, and remove itself; the API refuses the rest.
+            const ips = apiKey.allowedIps ?? [];
+            const manageable =
+              inheritedDeniedPermissions.every(capability => apiKey.deniedPermissions?.includes(capability)) &&
+              (!ownIpFence || (ips.length > 0 && ips.every(ownIpFence))) &&
+              (!ownLimits?.expiresAt ||
+                (!!apiKey.expiresAt && new Date(apiKey.expiresAt) <= new Date(ownLimits.expiresAt)));
+            const mayRemove = manageable || apiKey.id === signedInApiKeyId;
             return (
               <span className="actions-cell">
                 {/* No per-row copy: the full key only exists once (post-creation modal); the row
                     only has the prefix, so a copy button here could only copy a useless fragment. */}
-                {apiKey.isActive && blocksAll && (
+                {apiKey.isActive && manageable && (
                   <button className="icon-btn" onClick={() => openEdit(apiKey)} title={t('apiKeys.actions.edit')}>
                     <Pencil size={16} />
                   </button>
@@ -696,7 +776,7 @@ export function ApiKeys() {
           },
         }),
       ]),
-    [t, sessions, openEdit, inheritedDeniedPermissions, signedInApiKeyId],
+    [t, sessions, openEdit, inheritedDeniedPermissions, signedInApiKeyId, ownLimits, ownIpFence],
   );
 
   const table = useTable({
@@ -852,6 +932,13 @@ export function ApiKeys() {
                 disabled={createMutation.isPending}
                 lockedPermissions={inheritedDeniedPermissions}
                 expiresRef={newExpiresRef}
+                ipsHint={
+                  withinOwnIps
+                    ? t(ownIpsTooLong ? 'apiKeys.ips.ownCreateNamedHint' : 'apiKeys.ips.ownCreateHint')
+                    : undefined
+                }
+                expiryHint={withinOwnExpiry ? t('apiKeys.expiry.ownCreateHint') : undefined}
+                expiryLimit={ownLimits?.expiresAt}
               />
             </>
           )}
@@ -913,7 +1000,17 @@ export function ApiKeys() {
             deniedPermissions={editDraft.deniedPermissions}
             unknownPermissions={editingKey.deniedPermissions?.filter(name => !API_KEY_CAPABILITIES.includes(name))}
             expires={editDraft.expires}
-            errors={editErrors ?? { ip: null, chat: null, chatCount: null }}
+            errors={
+              editErrors ?? {
+                ip: null,
+                ipOutside: null,
+                chat: null,
+                chatCount: null,
+                ipCount: null,
+                sessionCount: null,
+                session: null,
+              }
+            }
             onChange={patch =>
               setEditDraft(prev => {
                 if (!prev) return prev;
@@ -926,6 +1023,10 @@ export function ApiKeys() {
             lockedPermissions={inheritedDeniedPermissions}
             lockAllCapabilities={isSignedInKey(editingKey) && inheritedDeniedPermissions.length > 0}
             expiresRef={editExpiresRef}
+            ipsHint={withinOwnIps ? t('apiKeys.ips.ownEditHint') : undefined}
+            expiryHint={withinOwnExpiry ? t('apiKeys.expiry.ownEditHint') : undefined}
+            keepsExpiry={withinOwnExpiry}
+            expiryLimit={ownLimits?.expiresAt}
           />
         </Modal>
       )}

@@ -43,26 +43,27 @@
  *  16. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
  *      private-invite bundle and calling its send with one options object, so a participant who
  *      cannot be added directly is invited instead. It runs after every other Client.js patcher.
- *  17. `node scripts/patch-baileys-appstate.js --best-effort` when present, the app-state resync
- *      bound, gated the same way.
- *  18. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 17-23 are the Baileys patches. Every patcher runs whenever
+ *  17. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
+ *      newsletter-create parse fix. Steps 17-22 are the Baileys patches. Every patcher runs whenever
  *      its script is present, whatever ENGINE_TYPE is set to.
- *  19. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
+ *  18. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
  *      notification ACKs and refreshing pairing credentials. A partial patch remains fatal.
- *  20. `node scripts/patch-baileys-media-stream.js --best-effort` when present, so an abandoned
- *      inbound media download cannot crash the process.
- *  21. `node scripts/patch-baileys-media-signal.js --best-effort` when present, forwarding
- *      `options.signal` into `getHttpStream`'s `fetch()` call so aborted downloads cancel promptly.
- *  22. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *  19. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza, so its status is delivered and the server stops
  *      ending the stream over it.
- *  23. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *  20. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  24. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  21. `node scripts/patch-baileys-ciphertext-retry.js --best-effort` when present, so a message that
+ *      decrypts only after its CIPHERTEXT stub is processed rather than skipped as a repeat.
+ *  22. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
+ *      app-state sync, a deletion included, reaches the adapter with its date.
+ *  23. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
- *  25. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
+ *  24. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
  *      yet still gets a QR or pairing code on WhatsApp Web's /login/ page, gated the same way.
+ *  25. `node scripts/patch-wwebjs-chat-removed.js --best-effort` when present, so a deleted chat is
+ *      reported without whatsapp-web.js creating it again, gated the same way. It runs last of all
+ *      Client.js patchers; its anchor (the onRemoveChatEvent handler) is one no other patcher touches.
  *      This list is the order `planSteps` plans, which `scripts/postinstall.spec.js` pins
  *      against the patchers on disk.
  *
@@ -243,16 +244,6 @@ function planSteps(root, env = process.env) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
-
-  const baileysAppStatePatcher = path.join(root, 'scripts', 'patch-baileys-appstate.js');
-  if (fs.existsSync(baileysAppStatePatcher)) {
-    steps.push({
-      name: 'Baileys app-state resync bound (scripts/patch-baileys-appstate.js --best-effort)',
-      command: process.execPath,
-      args: [baileysAppStatePatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
   const baileysNewsletterPatcher = path.join(root, 'scripts', 'patch-baileys-newsletter-create.js');
   if (fs.existsSync(baileysNewsletterPatcher)) {
     steps.push({
@@ -268,24 +259,6 @@ function planSteps(root, env = process.env) {
       name: 'Baileys pairing refresh (scripts/patch-baileys-pairing.js --best-effort)',
       command: process.execPath,
       args: [baileysPairingPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const baileysMediaStreamPatcher = path.join(root, 'scripts', 'patch-baileys-media-stream.js');
-  if (fs.existsSync(baileysMediaStreamPatcher)) {
-    steps.push({
-      name: 'Baileys media download stream fix (scripts/patch-baileys-media-stream.js --best-effort)',
-      command: process.execPath,
-      args: [baileysMediaStreamPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const baileysMediaSignalPatcher = path.join(root, 'scripts', 'patch-baileys-media-signal.js');
-  if (fs.existsSync(baileysMediaSignalPatcher)) {
-    steps.push({
-      name: 'Baileys media download AbortSignal forwarding (scripts/patch-baileys-media-signal.js --best-effort)',
-      command: process.execPath,
-      args: [baileysMediaSignalPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
@@ -307,6 +280,24 @@ function planSteps(root, env = process.env) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
+  const baileysCiphertextRetryPatcher = path.join(root, 'scripts', 'patch-baileys-ciphertext-retry.js');
+  if (fs.existsSync(baileysCiphertextRetryPatcher)) {
+    steps.push({
+      name: 'Baileys retried message processing (scripts/patch-baileys-ciphertext-retry.js --best-effort)',
+      command: process.execPath,
+      args: [baileysCiphertextRetryPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const baileysSyncActionsPatcher = path.join(root, 'scripts', 'patch-baileys-sync-actions.js');
+  if (fs.existsSync(baileysSyncActionsPatcher)) {
+    steps.push({
+      name: 'Baileys app-state sync actions (scripts/patch-baileys-sync-actions.js --best-effort)',
+      command: process.execPath,
+      args: [baileysSyncActionsPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
   const puppeteerPatcher = path.join(root, 'scripts', 'patch-wwebjs-puppeteer.js');
   if (fs.existsSync(puppeteerPatcher)) {
     steps.push({
@@ -322,6 +313,15 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js /login/ route handling (scripts/patch-wwebjs-login-route.js --best-effort)',
       command: process.execPath,
       args: [loginRoutePatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const chatRemovedPatcher = path.join(root, 'scripts', 'patch-wwebjs-chat-removed.js');
+  if (fs.existsSync(chatRemovedPatcher)) {
+    steps.push({
+      name: 'whatsapp-web.js removed chat report (scripts/patch-wwebjs-chat-removed.js --best-effort)',
+      command: process.execPath,
+      args: [chatRemovedPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

@@ -13,12 +13,15 @@
 # `source.once is not a function`. Remove it when an npm release bundles tar 8.0.0 or later.
 CVE-2026-140252
 #
-# The sixteen IDs below (node-tar 7.5.22, HIGH, published with CVE-2026-140252 on 2026-12-01): the same
+# The nineteen IDs below (node-tar 7.5.22, HIGH, published with CVE-2026-140252 on 2026-12-01): the same
 # copy in the npm CLI. Fixed in 8.0.0, except CVE-2026-140240 (8.0.2) and CVE-2026-140242 (7.5.24). Each
 # needs the CLI to parse, extract or pack an archive (PAX and name parsing, symlink containment, resource
 # use, a zstd header, re-packing), which the image never asks of it: `npm run` opens no archive, and
-# nothing in the image runs `npm install` or `npm pack`. A swap to 7.5.24 would close one of the sixteen,
+# nothing in the image runs `npm install` or `npm pack`. A swap to 7.5.24 would close one of the nineteen,
 # so it is no reason to replace the bundled copy. Remove them together with CVE-2026-140252.
+CVE-2026-140229
+CVE-2026-140230
+CVE-2026-140231
 CVE-2026-140234
 CVE-2026-140235
 CVE-2026-140236
@@ -35,6 +38,14 @@ CVE-2026-140248
 CVE-2026-140249
 CVE-2026-140250
 CVE-2026-140251
+#
+# CVE-2026-140118 and CVE-2026-140119 (node-tar 7.5.22, HIGH, published 2026-12-07, fixed in 8.0.0): the same
+# copy in the npm CLI. A deep link path makes the extractor's directory bookkeeping quadratic until the process
+# runs out of memory, which needs the CLI to extract an archive. The image never asks that of it: `npm run`
+# opens no archive, and nothing in the image runs `npm install` or `npm pack`. Remove them together with
+# CVE-2026-140252.
+CVE-2026-140118
+CVE-2026-140119
 
 # Chromium: no entry, and the two architectures are not scanned alike.
 #

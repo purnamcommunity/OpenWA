@@ -226,6 +226,13 @@
     "today": "Hoy",
     "switchSession": "Cambiar sesión",
     "searchMessages": "Buscar mensajes",
+    "alerts": {
+      "toggle": "Avisos de mensajes nuevos para esta sesión",
+      "blocked": "Las notificaciones están bloqueadas para este sitio, así que solo suena el aviso. Permítelas en la configuración del sitio del navegador para ver quién escribió.",
+      "unsupported": "Este navegador no puede mostrar notificaciones, así que solo suena el aviso.",
+      "insecure": "Las notificaciones del navegador necesitan el panel por HTTPS o en localhost, así que solo suena el aviso."
+    },
+    "tooManySubscriptions": "Faltan algunas actualizaciones en vivo y avisos: la lista de chats permitidos de esta clave es demasiado larga para una sola conexión. Acorta la lista o desactiva los avisos de otras sesiones.",
     "clearSearch": "Borrar búsqueda",
     "filters": {
       "label": "Filtrar chats",
@@ -719,6 +726,7 @@
       "presence.update": "Cuando un chat suscrito se conecta, escribe o se desconecta",
       "event.response": "Cuando un invitado responde a un evento de WhatsApp (asistirá, no asistirá, quizás) (solo Baileys)",
       "poll.vote": "Cuando alguien marca o desmarca opciones de una encuesta",
+      "chat.update": "Cuando un chat se silencia, se deja de silenciar, se archiva o se desarchiva",
       "group.join": "Cuando participantes se unen a un grupo o son añadidos",
       "group.leave": "Cuando participantes salen de un grupo o son eliminados",
       "group.update": "Cuando cambian el nombre, la descripción o los ajustes de un grupo",
@@ -833,7 +841,9 @@
       "restricted": "{{count}} seleccionadas",
       "save": "Guardar",
       "choose": "Elegir sesiones",
-      "leaveAll": "Dejar para todas las sesiones"
+      "leaveAll": "Dejar para todas las sesiones",
+      "tooMany": "Demasiadas sesiones ({{count}}): una clave puede listar como máximo {{max}}.",
+      "invalid": "No es un ID de sesión que una clave pueda contener: {{value}}. Desmárcalo."
     },
     "edit": {
       "title": "Editar acceso de la clave",
@@ -850,7 +860,12 @@
     "ips": {
       "label": "Direcciones IP permitidas (opcional)",
       "hint": "Una dirección IP o un rango CIDR por línea. Déjalo vacío para aceptar cualquier dirección.",
-      "invalid": "No es una dirección IPv4 ni un rango CIDR: {{value}}"
+      "invalid": "No es una dirección IPv4 ni un rango CIDR: {{value}}",
+      "ownCreateHint": "Una dirección IP o un rango CIDR por línea, dentro de la lista de tu clave API actual. Déjalo vacío para usar esa lista.",
+      "ownCreateNamedHint": "Una dirección IP o un rango CIDR por línea, dentro de la lista de tu clave API actual. Esa lista es más larga de lo que una clave nueva puede tomar, así que este campo no puede quedar vacío.",
+      "ownEditHint": "Una dirección IP o un rango CIDR por línea, dentro de la lista de tu clave API actual. La lista de esta clave no puede quedar vacía.",
+      "outsideOwn": "No está dentro de la lista de tu clave API actual: {{value}}",
+      "tooMany": "Demasiadas direcciones IP y rangos ({{count}}): una clave puede listar como máximo {{max}}."
     },
     "chats": {
       "label": "Acceso a chats (opcional)",
@@ -863,7 +878,10 @@
       "label": "Caduca el (opcional)",
       "hint": "En la zona horaria de este navegador. Déjalo vacío para una clave que nunca caduca.",
       "clear": "Quitar caducidad",
-      "invalid": "Introduce una fecha y hora completas, no posteriores al año 9999, o vacía el campo para una clave que nunca caduca."
+      "invalid": "Introduce una fecha y hora completas, no posteriores al año 9999, o vacía el campo para una clave que nunca caduca.",
+      "ownCreateHint": "En la zona horaria de este navegador, no posterior a la caducidad de tu clave API actual. Déjalo vacío para usar esa caducidad.",
+      "ownEditHint": "En la zona horaria de este navegador, no posterior a la caducidad de tu clave API actual. La caducidad de esta clave no se puede eliminar.",
+      "ownInvalid": "Introduce una fecha y hora completas, no posteriores a la caducidad de tu clave API actual."
     }
   },
   "logs": {
