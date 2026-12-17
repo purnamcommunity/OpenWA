@@ -15,24 +15,30 @@
  * The rollout is server-side and gradual, so an account either receives statuses this way or does not.
  *
  * Since 7.0.1 the library registers a `CB:status` handler of its own, which hands the node to
- * `handleMessage` as if it were a `<message>`. This patch replaces that registration with the handler
- * OpenWA has shipped since 0.30.2. The node still goes through `processNode`, so an ignored JID is
- * acknowledged on its fast path and an `offline` node waits its turn in the offline queue, under a
- * `status` entry added to that queue's handler map.
+ * `handleMessage` as if it were a `<message>` (in 7.2.0 via a `handleStatus` wrapper that sends a
+ * ParsingError nack for non-status/group/newsletter JIDs and still forwards the rest to
+ * `handleMessage`). This patch replaces that wrapper and registration with the handler
+ * OpenWA has shipped since 0.30.2. The node still goes through `processNode` and the offline queue's
+ * `status` entry, so an ignored JID is acknowledged on its fast path and an `offline` node waits its
+ * turn in the offline queue.
  *
  * On the accounts observed the node is the status message itself under another tag
  * (`from="status@broadcast"`, the poster in `participant`, the content in an skmsg `<enc>` and the
  * sender key in a pkmsg or msg one), and it is the only delivery of that status. A node of that shape
  * goes through the library's own `decryptMessageNode` and `upsertMessage`, as `handleMessage` takes a
- * `<message>`, with the two differences that keep this handler in place of the library's:
+ * `<message>`, with the three differences that keep this handler in place of the library's:
  *
- *  - Every outcome ends in one ack with no error code. `handleMessage` answers a decrypted message with
- *    a receipt and no ack, and a failed decryption with a retry receipt and an error ack. The stream
- *    error names an `<ack class="status">` it never got, an error ack is reported to leave the stanza
- *    pending, and the plain ack is the only answer shown to clear it, so a status that does not decrypt
- *    is dropped, not retried.
- *  - Any other shape is acknowledged undecoded. `decodeMessageNode` never reads the tag, so a contact
- *    JID in `from`, the form one upstream report describes, would surface the status as a direct message.
+ *  - Group (`@g.us` with `participant`) and newsletter (`@newsletter`) `<status>` stanzas are forwarded
+ *    to Baileys' `handleMessage` so group statuses and channel statuses decode normally.
+ *  - Personal contact statuses (`from="status@broadcast"` with `participant`) use the custom decrypt path
+ *    where every outcome ends in one plain ack with no error code. `handleMessage` answers a decrypted
+ *    message with a receipt and no ack, and a failed decryption with a retry receipt and an error ack.
+ *    The stream error names an `<ack class="status">` it never got, an error ack is reported to leave the
+ *    stanza pending, and the plain ack is the only answer shown to clear it, so a status that does not
+ *    decrypt is dropped, not retried.
+ *  - Any other shape is acknowledged undecoded with a plain ack. `decodeMessageNode` never reads the tag,
+ *    so a contact JID in `from`, the form one upstream report describes, would surface the status as a
+ *    direct message.
  *
  * Exact and self-disabling, like the other patchers: an unknown shape fails rather than silently
  * shipping unpatched, and that includes a library whose own `CB:status` registration is no longer the
@@ -53,8 +59,17 @@ const RECV_PATH = path.join('lib', 'Socket', 'messages-recv.js');
 
 const MARKER = 'OpenWA: decode and acknowledge the top-level <status> stanza';
 
-const MAP_FIND = `    const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
+const MAP_FIND = `    const handleStatus = async (node) => {
+        const from = node.attrs.from;
+        if (!from || (!isJidStatusBroadcast(from) && !isJidGroup(from) && !isJidNewsletter(from))) {
+            await sendMessageAck(node, NACK_REASONS.ParsingError);
+            return;
+        }
+        await handleMessage(node);
+    };
+    const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
         ['message', handleMessage],
+        ['status', handleStatus],
         ['call', handleCall],
         ['receipt', handleReceipt],
         ['notification', handleNotification]
@@ -62,10 +77,10 @@ const MAP_FIND = `    const offlineNodeProcessor = makeOfflineNodeProcessor(new 
 
 const MAP_WITH_STATUS = `    const offlineNodeProcessor = makeOfflineNodeProcessor(new Map([
         ['message', handleMessage],
+        ['status', handleStatus],
         ['call', handleCall],
         ['receipt', handleReceipt],
-        ['notification', handleNotification],
-        ['status', handleStatus]
+        ['notification', handleNotification]
     ]), {`;
 
 const MAP_REPLACE = `    // ${MARKER}.
@@ -75,24 +90,30 @@ const MAP_REPLACE = `    // ${MARKER}.
     // as a message, with a receipt when it decrypts and an error ack when it does not; only a plain ack is shown
     // to clear it.
     const handleStatus = async (node) => {
-        // The status message under another tag. Any other shape is only acknowledged: decodeMessageNode
+        const from = node.attrs.from;
+        // Group and newsletter <status> stanzas follow Baileys' standard message pipeline.
+        if (from && ((isJidGroup(from) && node.attrs.participant) || isJidNewsletter(from))) {
+            await handleMessage(node);
+            return;
+        }
+        // The personal status message under another tag. Any other shape is only acknowledged: decodeMessageNode
         // would file a contact JID in \`from\` under that contact's chat.
-        if (isJidStatusBroadcast(node.attrs.from) && node.attrs.participant) {
+        if (isJidStatusBroadcast(from) && node.attrs.participant) {
             try {
-                const { fullMessage: msg, decrypt } = decryptMessageNode(node, authState.creds.me.id, authState.creds.me.lid || '', signalRepository, logger);
-                // As handleMessage does: learn the poster's other address, so a session kept under it is found
-                const alt = msg.key.remoteJidAlt;
+                const statusSessionMode = config.getStatusSessionMode?.() ?? 1;
+                const { fullMessage: msg, decrypt } = decryptMessageNode(node, authState.creds.me.id, authState.creds.me.lid || '', signalRepository, logger, statusSessionMode);
+                // As handleMessage does: learn the poster's other address under the same per-address lock, and store
+                // and migrate only when the stored pairing differs. Unlike handleMessage it reads the store alone: a
+                // status is never retried, so it must not wait on, or fail with, a lookup of an unknown number.
+                const alt = msg.key.participantAlt || msg.key.remoteJidAlt;
                 if (alt) {
-                    if (jidDecode(alt)?.server === 'lid') {
-                        if (!(await signalRepository.lidMapping.getPNForLID(alt))) {
-                            await signalRepository.lidMapping.storeLIDPNMappings([{ lid: alt, pn: msg.key.participant }]);
-                            await signalRepository.migrateSession(msg.key.participant, alt);
+                    await lidMigrationLocks.withLock({ namespace: 'lid-migration', id: alt }, async () => {
+                        const [lid, pn] = jidDecode(alt)?.server === 'lid' ? [alt, msg.key.participant] : [msg.key.participant, alt];
+                        if (!areJidsSameUser(await signalRepository.lidMapping.getPNForLID(lid), pn)) {
+                            await signalRepository.lidMapping.storeLIDPNMappings([{ lid, pn }]);
+                            await signalRepository.migrateSession(pn, lid);
                         }
-                    }
-                    else {
-                        await signalRepository.lidMapping.storeLIDPNMappings([{ lid: msg.key.participant, pn: alt }]);
-                        await signalRepository.migrateSession(alt, msg.key.participant);
-                    }
+                    });
                 }
                 await messageMutex.mutex(msg.key.remoteJid ?? '__no-chat__', async () => {
                     await decrypt();
@@ -112,9 +133,9 @@ const MAP_REPLACE = `    // ${MARKER}.
     };
 ${MAP_WITH_STATUS}`;
 
-/** The library's own registration, which hands the node to handleMessage. */
+/** The library's own registration, which delegates to the stock handleStatus. */
 const HANDLER_FIND = `    ws.on('CB:status', async (node) => {
-        await processNode('message', node, 'processing status', handleMessage);
+        await processNode('status', node, 'processing status', handleStatus);
     });`;
 
 const HANDLER_REPLACE = `    ws.on('CB:status', async (node) => {

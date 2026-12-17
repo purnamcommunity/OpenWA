@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { ArrowLeft, Check, Loader2, Phone, Search, Users, X } from 'lucide-react';
 import { contactApi, sessionApi, type Chat, type Contact } from '../../services/api';
 import { formatPhoneForDisplay, isolateNumber } from '../../utils/formatPhone';
+import { useDeniedPermissions } from '../../hooks/useRole';
 import { useToast } from '../../hooks/useToast';
 import ChatAvatar from './ChatAvatar';
 import { normalizePhoneDigits, normalizePhoneText, phoneQueryDigits } from '../../utils/phone';
@@ -74,6 +75,7 @@ const draftChat = (id: string, name: string, kind: Chat['kind'], timestamp = 0):
 function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewChatPanelProps) {
   const { t } = useTranslation();
   const { error: showErrorToast, success: showSuccessToast } = useToast();
+  const canReadContacts = !useDeniedPermissions().includes('contacts:read');
 
   const [mode, setMode] = useState<Mode>('chat');
   const [query, setQuery] = useState('');
@@ -81,6 +83,7 @@ function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewCha
   const [groupName, setGroupName] = useState('');
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [creating, setCreating] = useState(false);
+  const creatingRef = useRef(false);
   // A lookup or a group creation can answer after the panel was closed (Back, or a session switch, which
   // unmounts it). Its result then belongs to nothing on screen and is dropped. Setup sets the flag again:
   // StrictMode replays setup after a cleanup on a panel that stays mounted.
@@ -96,7 +99,7 @@ function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewCha
   const contactsQuery = useQuery({
     queryKey: ['contacts', sessionId],
     queryFn: () => contactApi.list(sessionId),
-    enabled: Boolean(sessionId),
+    enabled: Boolean(sessionId) && canReadContacts,
     staleTime: 5 * 60 * 1000,
     // contactApi.list already retried a throttled page; another attempt would walk every page again.
     retry: false,
@@ -142,16 +145,20 @@ function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewCha
   ): Promise<string | null> => {
     setChecking(true);
     try {
-      const res = await contactApi.checkNumber(sessionId, digits);
-      if (!openRef.current) return null;
-      if (!res.exists || !res.whatsappId) {
-        showErrorToast(t('chats.newChat.notOnWhatsApp', { number: label }));
-        return null;
+      let whatsappId = `${digits}@c.us`;
+      if (canReadContacts) {
+        const res = await contactApi.checkNumber(sessionId, digits);
+        if (!openRef.current) return null;
+        if (!res.exists || !res.whatsappId) {
+          showErrorToast(t('chats.newChat.notOnWhatsApp', { number: label }));
+          return null;
+        }
+        whatsappId = res.whatsappId;
       }
       // A conversation the list keeps under another id of the same contact is the one to open. Failing to
       // find it is no reason to fail the number, which opens a new chat as it would for any other.
-      const listed = listedAs ? await listedAs(res.whatsappId, () => openRef.current).catch(() => null) : null;
-      return listed ?? res.whatsappId;
+      const listed = listedAs ? await listedAs(whatsappId, () => openRef.current).catch(() => null) : null;
+      return listed ?? whatsappId;
     } catch (err) {
       if (openRef.current) {
         showErrorToast(t('chats.newChat.checkFailed'), err instanceof Error ? err.message : undefined);
@@ -199,7 +206,8 @@ function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewCha
   // meanwhile; only opening it is skipped then, as the session on screen may be another one.
   const handleCreateGroup = async () => {
     const name = groupName.trim();
-    if (!name || participants.length === 0 || creating) return;
+    if (!name || participants.length === 0 || creating || creatingRef.current) return;
+    creatingRef.current = true;
     setCreating(true);
     try {
       const group = await sessionApi.createGroup(
@@ -214,6 +222,7 @@ function NewChatPanel({ sessionId, onOpenChat, findListedChat, onClose }: NewCha
     } catch (err) {
       showErrorToast(t('chats.newGroup.createFailed'), err instanceof Error ? err.message : undefined);
     } finally {
+      creatingRef.current = false;
       if (openRef.current) setCreating(false);
     }
   };

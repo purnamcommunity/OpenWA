@@ -16,6 +16,7 @@ import { parseWaId, toParticipantWid, userPart } from '../identity/wa-id';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { EnginePageReloadingError } from '../../common/errors/engine-page-reloading.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
+import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { EngineNotSentError } from '../../common/errors/engine-not-sent.error';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
@@ -715,15 +716,27 @@ export class WwebjsGroups {
       if (lidUser) selfIds.add(`${lidUser}@lid`);
     };
 
-    const info = client.info as { wid?: SerializedWid & { user?: string }; lid?: SerializedWid | string } | undefined;
+    const info = client.info as
+      { wid?: SerializedWid & { user?: string; server?: string }; lid?: SerializedWid | string } | undefined;
     const selfWid = readWid(info?.wid);
-    if (selfWid) {
-      selfIds.add(selfWid);
-    }
     const parsedWid = selfWid ? parseWaId(selfWid) : undefined;
-    const phone =
-      (parsedWid?.kind === 'user' ? parsedWid.userPart : undefined) ??
-      (typeof info?.wid?.user === 'string' && info.wid.user ? info.wid.user : undefined);
+    const widServer = info?.wid?.server?.toLowerCase();
+    const isLidServer = widServer === 'lid' || widServer === 'hosted.lid';
+    let phone: string | undefined;
+    if (parsedWid?.kind === 'lid') {
+      addLid(selfWid);
+    } else {
+      if (selfWid) {
+        selfIds.add(selfWid);
+      }
+      if (parsedWid?.kind === 'user') {
+        phone = parsedWid.userPart;
+      } else if (!parsedWid && !isLidServer && typeof info?.wid?.user === 'string' && info.wid.user) {
+        phone = info.wid.user;
+      } else if (!parsedWid && isLidServer && typeof info?.wid?.user === 'string' && info.wid.user) {
+        addLid(`${info.wid.user}@lid`);
+      }
+    }
     if (phone) {
       selfIds.add(`${phone}@c.us`);
       selfIds.add(`${phone}@s.whatsapp.net`);
@@ -827,23 +840,55 @@ export class WwebjsGroups {
     const results: Group[] = [];
     for (const g of groups) {
       const groupChat = g as unknown as GroupChat;
-      const participantIds = (groupChat.participants ?? [])
-        .map(p => readWid(p.id))
-        .filter((id): id is string => id !== undefined);
-      const selfIds = await this.resolveSelfIds(
-        client,
-        participantIds,
-        'getGroups',
-        findPersistedLids,
-        pageLookupState,
-      );
+      const participants = groupChat.groupMetadata != null ? groupChat.participants : undefined;
+      let isAdmin: boolean | undefined;
+      if (Array.isArray(participants)) {
+        if (participants.length === 0) {
+          continue;
+        }
+        const participantIds = participants.map(p => readWid(p.id)).filter((id): id is string => id !== undefined);
+        if (participantIds.length > 0) {
+          const selfIds = await this.resolveSelfIds(
+            client,
+            participantIds,
+            'getGroups',
+            findPersistedLids,
+            pageLookupState,
+          );
+          const isMember = participantIds.some(id => matchesSelfId(id, selfIds));
+          if (!isMember) {
+            let hasLidParticipant = false;
+            let hasUserParticipant = false;
+            for (const id of participantIds) {
+              const kind = parseWaId(id).kind;
+              if (kind === 'lid') hasLidParticipant = true;
+              else if (kind === 'user') hasUserParticipant = true;
+            }
+            let hasSelfLid = false;
+            let hasSelfPhone = false;
+            for (const id of selfIds) {
+              const kind = parseWaId(id).kind;
+              if (kind === 'lid') hasSelfLid = true;
+              else if (kind === 'user') hasSelfPhone = true;
+            }
+            const canProveAbsence =
+              participantIds.length === participants.length &&
+              selfIds.size > 0 &&
+              (!hasLidParticipant || hasSelfLid) &&
+              (!hasUserParticipant || hasSelfPhone);
+            if (canProveAbsence) {
+              continue;
+            }
+          } else {
+            isAdmin = participants.some(p => (p.isAdmin || p.isSuperAdmin) && matchesSelfId(readWid(p.id), selfIds));
+          }
+        }
+      }
       results.push({
         id: g.id._serialized,
         name: g.name,
-        participantsCount: groupChat.participants?.length,
-        isAdmin: groupChat.participants?.some(
-          p => (p.isAdmin || p.isSuperAdmin) && matchesSelfId(readWid(p.id), selfIds),
-        ),
+        participantsCount: Array.isArray(participants) ? participants.length : undefined,
+        isAdmin,
         linkedParentJID: extractLinkedParentJID(groupChat.groupMetadata),
       });
     }
@@ -972,7 +1017,7 @@ export class WwebjsGroups {
    */
   private async ensureGroupCreateJob(): Promise<void> {
     const since = navigationsSeen(this.host);
-    const outcome = await withPageWrite(this.host, 'createGroup', async () => {
+    const outcome = await this.readBeforeWrite('createGroup', async () => {
       const page = this.page();
       if (await page.evaluate(hasGroupCreateJobInPage)) return 'ready';
       const load = await page.evaluate(loadBundleInPage, NEW_GROUP_BUNDLE, BUNDLE_LOAD_MS);
@@ -990,9 +1035,9 @@ export class WwebjsGroups {
     const participantIds = participants.map(toParticipantWid);
     // Where the library's invitation sender is gone, its call would end the whole batch: add without the invitation,
     // which leaves the participant that needs one a 403 of its own. The question is a read made before anything is
-    // sent, so it answers as the group lookup above does (a dead page or a timeout is a 503, a reload a 409); only the
-    // add keeps the raw error of a write that does not converge.
-    const invitesWork = await withPageWrite(this.host, 'addParticipants', () =>
+    // sent, so it answers as the group lookup above does (a dead page or a timeout is a 503 marked not sent, a reload
+    // a 409); only the add keeps the raw error of a write that does not converge.
+    const invitesWork = await this.readBeforeWrite('addParticipants', () =>
       this.page().evaluate(readInviteSenderInPage),
     );
     const raw = await reportPageDeath(this.host, 'addParticipants', () =>
@@ -1515,6 +1560,33 @@ export class WwebjsGroups {
   }
 
   /**
+   * {@link withPageWrite} for a read that runs before any write is sent: a dead page or a protocol
+   * timeout still answers 503, as {@link EngineNotSentError}, proving nothing reached WhatsApp so
+   * paced callers can refund their reachout budget.
+   */
+  private async readBeforeWrite<T>(context: string, op: () => Promise<T>): Promise<T> {
+    try {
+      return await withPageWrite(this.host, context, op);
+    } catch (error) {
+      if (
+        error instanceof EngineTransportError &&
+        !(error instanceof EngineThrottledError) &&
+        !(error instanceof EngineNotSentError)
+      ) {
+        const wrapped = new EngineNotSentError(error.message);
+        Object.defineProperty(wrapped, 'cause', {
+          value: error,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+        throw wrapped;
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Resolve a group chat or throw: the shared preamble of the group settings writes. The lookup is a
    * read that runs before any write, so a dead page answers 503 with the death signal, and a lookup that
    * outran the protocol budget answers 503 without one, even for the non-idempotent callers: nothing has
@@ -1523,7 +1595,7 @@ export class WwebjsGroups {
    */
   private async requireGroupChat(groupId: string, context: string): Promise<GroupChat> {
     this.host.ensureReady();
-    const chat = await withPageWrite(this.host, context, () =>
+    const chat = await this.readBeforeWrite(context, () =>
       this.client()
         .getChatById(groupId)
         .catch(error => recoverGroupChatById(this.host, context, groupId, error)),

@@ -12,7 +12,12 @@ import {
 } from './webhook-delivery.service';
 import { isDeliverableWebhook } from './utils/deliver-once';
 import { createLogger } from '../../common/services/logger.service';
-import { MAX_TIMER_MS, resolveNonNegativeIntEnv } from '../../config/configuration';
+import {
+  MAX_RETENTION_MS,
+  MAX_TIMER_MS,
+  resolveNonNegativeIntEnv,
+  resolvePositiveIntEnv,
+} from '../../config/configuration';
 
 export interface WebhookReconcilerOptions {
   /** 0 disables the sweep entirely. */
@@ -28,13 +33,11 @@ export interface WebhookReconcilerOptions {
 }
 
 export function resolveWebhookReconcilerOptions(env: NodeJS.ProcessEnv = process.env): WebhookReconcilerOptions {
-  const batch = Number(env.WEBHOOK_RECONCILE_BATCH_SIZE);
-  const maxAttempts = Number(env.WEBHOOK_RECONCILE_MAX_ATTEMPTS);
   return {
-    intervalMs: resolveNonNegativeIntEnv(env.WEBHOOK_RECONCILE_INTERVAL_MS, 60_000),
-    graceMs: resolveNonNegativeIntEnv(env.WEBHOOK_RECONCILE_GRACE_MS, 60_000),
-    batchSize: Number.isInteger(batch) && batch >= 1 ? batch : 50,
-    maxAttempts: Number.isInteger(maxAttempts) && maxAttempts >= 1 ? maxAttempts : 5,
+    intervalMs: resolveNonNegativeIntEnv(env.WEBHOOK_RECONCILE_INTERVAL_MS, 60_000, MAX_TIMER_MS),
+    graceMs: Math.min(resolveNonNegativeIntEnv(env.WEBHOOK_RECONCILE_GRACE_MS, 60_000), MAX_RETENTION_MS),
+    batchSize: resolvePositiveIntEnv(env.WEBHOOK_RECONCILE_BATCH_SIZE, 50),
+    maxAttempts: resolvePositiveIntEnv(env.WEBHOOK_RECONCILE_MAX_ATTEMPTS, 5),
   };
 }
 
@@ -183,7 +186,7 @@ export class WebhookReconcilerService implements OnModuleInit, OnModuleDestroy {
       const failedWebhooks = new Set<string>();
       for (const row of rows) {
         if (this.stop.signal.aborted) break;
-        if (this.delivery.isLocallyPending(row.idempotencyKey)) {
+        if (this.delivery.isLocallyPending(row.idempotencyKey, row.event)) {
           // Still owned by a dispatch on this node (parked in the limiter or mid retry loop), so it
           // is slow rather than stranded. Replaying it would POST alongside the original and outside
           // the dispatch concurrency bound, and would spend its budget while it is still running.
@@ -226,7 +229,12 @@ export class WebhookReconcilerService implements OnModuleInit, OnModuleDestroy {
         if (row.state === 'queued' && this.deliveryFailures) {
           const terminalFailure = await this.deliveryFailures.findOne({
             select: { id: true },
-            where: { webhookId: row.webhookId, idempotencyKey: row.idempotencyKey, attempts: MoreThan(0) },
+            where: {
+              webhookId: row.webhookId,
+              idempotencyKey: row.idempotencyKey,
+              event: row.event,
+              attempts: MoreThan(0),
+            },
           });
           if (terminalFailure) {
             await this.outbox.close(row.webhookId, row.idempotencyKey, 'failed', row.event);

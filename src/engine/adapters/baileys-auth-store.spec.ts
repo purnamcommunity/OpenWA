@@ -2,7 +2,12 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { BufferJSON } from '@whiskeysockets/baileys';
-import { type BaileysAuthLib, useAtomicMultiFileAuthState } from './baileys-auth-store';
+import {
+  type BaileysAuthLib,
+  type MessageSecretStoreOptions,
+  drainAuthFolder,
+  useAtomicMultiFileAuthState,
+} from './baileys-auth-store';
 
 describe('useAtomicMultiFileAuthState', () => {
   let dir: string;
@@ -11,7 +16,7 @@ describe('useAtomicMultiFileAuthState', () => {
   let fromObject: jest.Mock;
   let logger: { warn: jest.Mock; error: jest.Mock };
 
-  const load = () => useAtomicMultiFileAuthState(dir, lib, logger);
+  const load = (options?: MessageSecretStoreOptions) => useAtomicMultiFileAuthState(dir, lib, logger, options);
   const write = (file: string, data: unknown) =>
     fs.writeFileSync(path.join(dir, file), JSON.stringify(data, BufferJSON.replacer));
   const leftovers = () => fs.readdirSync(dir).filter(f => f.endsWith('.tmp'));
@@ -55,7 +60,7 @@ describe('useAtomicMultiFileAuthState', () => {
     expect(second.state.creds).toEqual({ fresh: true, noiseKey: { private: Buffer.from([1, 2, 3]) } });
   });
 
-  it.each(['{"noiseKey":', '', 'null'])(
+  it.each(['{"noiseKey":', '', 'null', '[]'])(
     'moves an unusable creds.json (%j) aside with its key files and starts a new link',
     async raw => {
       fs.mkdirSync(path.join(dir, 'corrupt-1'), { recursive: true });
@@ -185,6 +190,715 @@ describe('useAtomicMultiFileAuthState', () => {
 
     expect(await state.keys.get('pre-key', ['1'])).toEqual({ '1': null });
     expect(logger.warn).toHaveBeenCalled();
+  });
+
+  it('close() drains in-flight writes and fences queued and subsequent writes so dead creds cannot resurrect after restart', async () => {
+    const first = await load();
+    Object.assign(first.state.creds, { stale: 1 });
+
+    // Hold the first atomic rename so a second saveCreds queues behind it.
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let releaseFirstRename!: () => void;
+    let firstRenameReached!: () => void;
+    const reached = new Promise<void>(resolve => {
+      firstRenameReached = resolve;
+    });
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (from, to) => {
+      firstRenameReached();
+      await new Promise<void>(resolve => {
+        releaseFirstRename = resolve;
+      });
+      return realRename(from, to);
+    });
+
+    const write1 = first.saveCreds();
+    await reached;
+
+    // Queue a second creds write behind write1, then call close() before write1 finishes.
+    Object.assign(first.state.creds, { stale: 2 });
+    const write2 = first.saveCreds();
+    let closeSettled = false;
+    const closing = first.close().then(() => {
+      closeSettled = true;
+    });
+
+    // close() must wait for the already-in-flight write1 before resolving.
+    await new Promise(resolve => setImmediate(resolve));
+    expect(closeSettled).toBe(false);
+
+    releaseFirstRename();
+    await Promise.all([write1, write2, closing]);
+    expect(closeSettled).toBe(true);
+    // write2 was fenced and never invoked rename or created a second file.
+    expect(renameSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'creds.json'), 'utf-8'))).toEqual({ fresh: true, stale: 1 });
+    expect(leftovers()).toEqual([]);
+
+    // Wipe the auth folder and immediately restart a fresh session in the same folder.
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    const restarted = await load();
+    expect(restarted.state.creds).toEqual({ fresh: true });
+    expect(initAuthCreds).toHaveBeenCalledTimes(2);
+    expect(fs.existsSync(path.join(dir, 'creds.json'))).toBe(false);
+
+    // Late writes or key mutations from the closed instance must be no-ops and never touch the fresh folder.
+    await first.saveCreds();
+    await first.state.keys.set({ session: { '123@s.whatsapp.net': Buffer.from('stale') } });
+    await first.state.keys.set({ session: { '123@s.whatsapp.net': null } });
+    expect(fs.existsSync(path.join(dir, 'creds.json'))).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual([]);
+  });
+
+  it('drainAuthFolder waits only for in-flight operations under the target folder and not sibling prefixes', async () => {
+    const siblingDir = `${dir}2`;
+    try {
+      const targetAuth = await load();
+      const siblingAuth = await useAtomicMultiFileAuthState(siblingDir, lib, logger);
+
+      const realRename = fs.promises.rename.bind(fs.promises);
+      let releaseTarget!: () => void;
+      let releaseSibling!: () => void;
+      let targetReached!: () => void;
+      let siblingReached!: () => void;
+      const targetAtRename = new Promise<void>(resolve => {
+        targetReached = resolve;
+      });
+      const siblingAtRename = new Promise<void>(resolve => {
+        siblingReached = resolve;
+      });
+
+      jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+        const dest = String(to);
+        if (dest.startsWith(siblingDir)) {
+          siblingReached();
+          await new Promise<void>(resolve => {
+            releaseSibling = resolve;
+          });
+        } else if (dest.startsWith(dir)) {
+          targetReached();
+          await new Promise<void>(resolve => {
+            releaseTarget = resolve;
+          });
+        }
+        return realRename(from, to);
+      });
+
+      const targetSave = targetAuth.saveCreds();
+      const siblingSave = siblingAuth.saveCreds();
+      await Promise.all([targetAtRename, siblingAtRename]);
+
+      let drained = false;
+      const draining = drainAuthFolder(dir).then(() => {
+        drained = true;
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      expect(drained).toBe(false);
+
+      // Releasing only the target folder lets drainAuthFolder(dir) finish even while siblingDir is still busy.
+      releaseTarget();
+      await Promise.all([targetSave, draining]);
+      expect(drained).toBe(true);
+
+      releaseSibling();
+      await siblingSave;
+    } finally {
+      fs.rmSync(siblingDir, { recursive: true, force: true });
+    }
+  });
+
+  it('stores, reads, lists, and deletes message-secret keys and handles prefix collisions in listIds', async () => {
+    const { state, close } = await load();
+    const secretA = { secret: Buffer.from([1, 2, 3, 4]), ts: 1_700_000_000 };
+    const secretB = { secret: Buffer.from([5, 6, 7, 8]), ts: 1_700_000_100 };
+
+    await state.keys.set({
+      'message-secret': { chatA_senderA_msg1: secretA, chatB_senderB_msg2: secretB },
+      'sender-key': { '120363000-123@g.us::5511999.0': new Uint8Array([9]) },
+      'sender-key-memory': { '120363000-123@g.us': { '5511999.0': true } },
+      'app-state-sync-key': { 'ab/cd': { keyData: Buffer.from([7]) } },
+      tctoken: { __index: { token: Buffer.from([1]) } },
+    });
+    // Leftover temp files must not be yielded by listIds.
+    fs.writeFileSync(path.join(dir, 'message-secret-stale.json.tmp'), '{}');
+
+    const collect = async <T>(gen: AsyncIterable<T>): Promise<T[]> => {
+      const out: T[] = [];
+      for await (const item of gen) out.push(item);
+      return out;
+    };
+
+    expect((await collect(state.keys.listIds!('message-secret'))).sort()).toEqual([
+      'chatA_senderA_msg1',
+      'chatB_senderB_msg2',
+    ]);
+    expect(await collect(state.keys.listIds!('sender-key'))).toEqual(['120363000-123@g.us::5511999.0']);
+    expect(await collect(state.keys.listIds!('sender-key-memory'))).toEqual(['120363000-123@g.us']);
+    expect(await collect(state.keys.listIds!('app-state-sync-key'))).toEqual(['ab/cd']);
+    expect(await collect(state.keys.listIds!('tctoken'))).toEqual(['__index']);
+
+    const secrets = await state.keys.get('message-secret', ['chatA_senderA_msg1']);
+    expect(secrets['chatA_senderA_msg1']).toEqual(secretA);
+
+    const listedSyncKeys = await collect(state.keys.list!('app-state-sync-key'));
+    expect(listedSyncKeys).toEqual([['ab/cd', { revived: { keyData: Buffer.from([7]) } }]]);
+
+    await state.keys.set({ 'message-secret': { chatA_senderA_msg1: null } });
+    expect(await collect(state.keys.listIds!('message-secret'))).toEqual(['chatB_senderB_msg2']);
+
+    await close();
+    expect(await collect(state.keys.listIds!('message-secret'))).toEqual([]);
+  });
+
+  it('stores message-secret entries in a single bounded file with LRU eviction and persists Buffers across reload', async () => {
+    const first = await load({ maxEntries: 3, flushDebounceMs: 50 });
+    const secret = (n: number) => ({ secret: Buffer.alloc(32, n), timestampS: 1_700_000_000 + n });
+
+    await first.state.keys.set({ 'message-secret': { id1: secret(1), id2: secret(2), id3: secret(3) } });
+    // Reading id1 refreshes its recency so id2 becomes the oldest entry.
+    expect(await first.state.keys.get('message-secret', ['id1'])).toEqual({ id1: secret(1) });
+    await first.state.keys.set({ 'message-secret': { id4: secret(4), id5: secret(5) } });
+    await first.close();
+
+    const files = fs.readdirSync(dir);
+    expect(files.filter(f => f.startsWith('message-secret-'))).toEqual([]);
+    expect(files).toContain('message-secrets.json');
+    expect(leftovers()).toEqual([]);
+
+    const second = await load({ maxEntries: 3 });
+    expect(await second.state.keys.get('message-secret', ['id1', 'id2', 'id3', 'id4', 'id5'])).toEqual({
+      id1: secret(1),
+      id2: null,
+      id3: null,
+      id4: secret(4),
+      id5: secret(5),
+    });
+    const listed: Array<readonly [string, unknown]> = [];
+    for await (const entry of second.state.keys.list!('message-secret')) listed.push(entry);
+    expect(listed.map(([id]) => id).sort()).toEqual(['id1', 'id4', 'id5']);
+    await second.close();
+  });
+
+  it('drops expired message-secret entries by maxAgeMs and record expiresAtS', async () => {
+    let now = 1_700_000_000_000;
+    jest.spyOn(Date, 'now').mockImplementation(() => now);
+    const { state, close } = await load({ maxAgeMs: 10_000, flushDebounceMs: 20 });
+
+    const shortLived = { secret: Buffer.alloc(32, 1), expiresAtS: Math.floor(now / 1000) + 2 };
+    const normal = { secret: Buffer.alloc(32, 2), timestampS: Math.floor(now / 1000) };
+    await state.keys.set({ 'message-secret': { short: shortLived, normal } });
+
+    now += 3_000;
+    expect(await state.keys.get('message-secret', ['short', 'normal'])).toEqual({
+      short: null,
+      normal,
+    });
+
+    now += 8_000;
+    const ids: string[] = [];
+    for await (const id of state.keys.listIds!('message-secret')) ids.push(id);
+    expect(ids).toEqual([]);
+    expect(await state.keys.get('message-secret', ['normal'])).toEqual({ normal: null });
+    await close();
+  });
+
+  it('migrates legacy message-secret-*.json files into the single store keeping newest up to cap and removes them', async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const makeLegacy = (id: string, byte: number, ageMs: number) => {
+      const file = path.join(dir, `message-secret-${id}.json`);
+      fs.writeFileSync(file, JSON.stringify({ secret: Buffer.alloc(32, byte) }, BufferJSON.replacer));
+      const mtime = new Date(now - ageMs);
+      fs.utimesSync(file, mtime, mtime);
+    };
+    makeLegacy('expired', 1, 40 * 24 * 60 * 60 * 1000);
+    makeLegacy('old', 2, 5_000);
+    makeLegacy('mid', 3, 3_000);
+    makeLegacy('new', 4, 1_000);
+    fs.writeFileSync(path.join(dir, 'message-secret-corrupt.json'), '{not-json');
+
+    const { state, close } = await load({ maxEntries: 2, maxAgeMs: 30 * 24 * 60 * 60 * 1000 });
+
+    const files = fs.readdirSync(dir);
+    expect(files.filter(f => f.startsWith('message-secret-'))).toEqual([]);
+    expect(files).toContain('message-secrets.json');
+    expect(await state.keys.get('message-secret', ['expired', 'old', 'mid', 'new', 'corrupt'])).toEqual({
+      expired: null,
+      old: null,
+      mid: { secret: Buffer.alloc(32, 3) },
+      new: { secret: Buffer.alloc(32, 4) },
+      corrupt: null,
+    });
+    expect(logger.warn).toHaveBeenCalled();
+    await close();
+  });
+
+  it('coalesces rapid message-secret writes, flushes on drainAuthFolder/close, and blocks late writes after close', async () => {
+    const renameSpy = jest.spyOn(fs.promises, 'rename');
+    const first = await load({ flushDebounceMs: 200 });
+
+    await first.state.keys.set({ 'message-secret': { a: { secret: Buffer.alloc(32, 1) } } });
+    await first.state.keys.set({ 'message-secret': { b: { secret: Buffer.alloc(32, 2) } } });
+    await first.state.keys.set({ 'message-secret': { c: { secret: Buffer.alloc(32, 3) } } });
+    // Debounced writes have not flushed synchronously yet.
+    expect(renameSpy).not.toHaveBeenCalled();
+
+    // drainAuthFolder flushes pending debounced secrets in one atomic write.
+    await drainAuthFolder(dir);
+    expect(renameSpy).toHaveBeenCalledTimes(1);
+
+    // Another buffered write before close() is flushed by close().
+    await first.state.keys.set({ 'message-secret': { d: { secret: Buffer.alloc(32, 4) } } });
+    await first.close();
+    expect(renameSpy).toHaveBeenCalledTimes(2);
+
+    // Wipe and restart: late writes on the closed instance must be blocked and never resurrect the file.
+    await fs.promises.rm(dir, { recursive: true, force: true });
+    const restarted = await load({ flushDebounceMs: 10 });
+    await first.state.keys.set({ 'message-secret': { late: { secret: Buffer.alloc(32, 9) } } });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+    expect(await restarted.state.keys.get('message-secret', ['late'])).toEqual({ late: null });
+    await restarted.close();
+  });
+
+  it('quarantines message-secrets.json alongside corrupt creds.json', async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'creds.json'), '{bad');
+    const body = JSON.stringify(
+      { version: 1, entries: [['k1', { secret: Buffer.alloc(32, 7) }, Date.now()]] },
+      BufferJSON.replacer,
+    );
+    fs.writeFileSync(path.join(dir, 'message-secrets.json'), body);
+
+    const { state, close } = await load();
+
+    const entries = fs.readdirSync(dir);
+    const quarantined = entries.filter(f => f.startsWith('corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(entries).toEqual(quarantined);
+    expect(fs.readFileSync(path.join(dir, quarantined[0], 'message-secrets.json'), 'utf-8')).toBe(body);
+    expect(await state.keys.get('message-secret', ['k1'])).toEqual({ k1: null });
+    await close();
+  });
+
+  it('preserves newer entries in message-secrets.json over stale legacy files and removes message-secrets.json when emptied', async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    const now = Date.now();
+    const newer = { secret: Buffer.alloc(32, 9) };
+    const stale = { secret: Buffer.alloc(32, 1) };
+    fs.writeFileSync(
+      path.join(dir, 'message-secrets.json'),
+      JSON.stringify({ version: 1, entries: [['same', newer, now]] }, BufferJSON.replacer),
+    );
+    const legacyFile = path.join(dir, 'message-secret-same.json');
+    fs.writeFileSync(legacyFile, JSON.stringify(stale, BufferJSON.replacer));
+    const olderTime = new Date(now - 60_000);
+    fs.utimesSync(legacyFile, olderTime, olderTime);
+
+    const { state, close } = await load({ flushDebounceMs: 10 });
+    expect(fs.existsSync(legacyFile)).toBe(false);
+    expect(await state.keys.get('message-secret', ['same'])).toEqual({ same: newer });
+
+    await state.keys.set({ 'message-secret': { same: null } });
+    await close();
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+  });
+
+  it('completes an already-queued message-secret flush if close() runs before its serialized callback starts', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    const secretA = { secret: Buffer.alloc(32, 1) };
+    const secretB = { secret: Buffer.alloc(32, 2) };
+
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let releaseFirstRename!: () => void;
+    let firstRenameReached!: () => void;
+    const reached = new Promise<void>(resolve => {
+      firstRenameReached = resolve;
+    });
+    jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (from, to) => {
+      firstRenameReached();
+      await new Promise<void>(resolve => {
+        releaseFirstRename = resolve;
+      });
+      return realRename(from, to);
+    });
+
+    // Trigger flush 1 via drainAuthFolder and pause while its rename is in flight.
+    await first.state.keys.set({ 'message-secret': { a: secretA } });
+    const flush1 = drainAuthFolder(dir);
+    await reached;
+
+    // Queue a second batch and commit its flush (via drainAuthFolder) while flush 1 still holds the file chain,
+    // then call close() before flush 2's serialized callback begins executing.
+    await first.state.keys.set({ 'message-secret': { b: secretB } });
+    const flush2 = drainAuthFolder(dir);
+    const closing = first.close();
+
+    releaseFirstRename();
+    await Promise.all([flush1, flush2, closing]);
+
+    const reloaded = await load();
+    expect(await reloaded.state.keys.get('message-secret', ['a', 'b'])).toEqual({ a: secretA, b: secretB });
+    await reloaded.close();
+  });
+
+  it('flushes an overlapping prior instance debounced message-secret write before loading a new auth state', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    const secretA = { secret: Buffer.alloc(32, 3) };
+    const secretB = { secret: Buffer.alloc(32, 4) };
+
+    // First instance queues a debounced write (still pending, not yet written to disk).
+    await first.state.keys.set({ 'message-secret': { a: secretA } });
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+
+    // Reconnect opens the new auth state BEFORE closing the previous one.
+    const second = await load({ flushDebounceMs: 500 });
+    expect(await second.state.keys.get('message-secret', ['a'])).toEqual({ a: secretA });
+
+    await first.close();
+    await second.state.keys.set({ 'message-secret': { b: secretB } });
+    await second.close();
+
+    const third = await load();
+    expect(await third.state.keys.get('message-secret', ['a', 'b'])).toEqual({ a: secretA, b: secretB });
+    await third.close();
+  });
+
+  it('keeps draining in drainAuthFolder if a new debounced message-secret write arrives during a flush', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    const secretA = { secret: Buffer.alloc(32, 5) };
+    const secretB = { secret: Buffer.alloc(32, 6) };
+
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let injected = false;
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      const res = await realRename(from, to);
+      if (!injected && String(to).endsWith('message-secrets.json')) {
+        injected = true;
+        // A new debounced write arrives right as the first flush finishes its rename.
+        await first.state.keys.set({ 'message-secret': { b: secretB } });
+      }
+      return res;
+    });
+
+    await first.state.keys.set({ 'message-secret': { a: secretA } });
+    await drainAuthFolder(dir);
+
+    const parsed = JSON.parse(fs.readFileSync(path.join(dir, 'message-secrets.json'), 'utf-8'), BufferJSON.reviver) as {
+      entries: Array<[string, unknown, number]>;
+    };
+    expect(parsed.entries.map(([id]) => id).sort()).toEqual(['a', 'b']);
+    await first.close();
+  });
+
+  it('discards prior open stores on corrupt-creds quarantine so neither their timer nor close recreates message-secrets.json', async () => {
+    const first = await load({ flushDebounceMs: 30 });
+    await first.state.keys.set({ 'message-secret': { stale: { secret: Buffer.alloc(32, 8) } } });
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+
+    // Corrupt creds.json while the prior store still has a pending debounced secret write.
+    fs.writeFileSync(path.join(dir, 'creds.json'), '{corrupt');
+
+    const fresh = await load({ flushDebounceMs: 30 });
+
+    // Waiting past the prior store's debounce window and closing it must not recreate message-secrets.json.
+    await new Promise(resolve => setTimeout(resolve, 60));
+    await first.close();
+
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+    expect(await fresh.state.keys.get('message-secret', ['stale'])).toEqual({ stale: null });
+    await fresh.close();
+  });
+
+  it('preserves dirty secrets after a transient flush failure so the next store flushes and loads them', async () => {
+    const first = await load({ flushDebounceMs: 15 });
+    const secretA = { secret: Buffer.alloc(32, 11) };
+
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let failedOnce = false;
+    let resolveFailed!: () => void;
+    const firstFailure = new Promise<void>(resolve => {
+      resolveFailed = resolve;
+    });
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (!failedOnce && String(to).endsWith('message-secrets.json')) {
+        failedOnce = true;
+        resolveFailed();
+        throw new Error('ENOSPC');
+      }
+      return realRename(from, to);
+    });
+
+    await first.state.keys.set({ 'message-secret': { a: secretA } });
+    // Wait for the debounced flush attempt to run and fail once.
+    await firstFailure;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(failedOnce).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(false);
+
+    // Reconnect opens the next store; it must retry the prior store's dirty flusher and load secretA.
+    const second = await load({ flushDebounceMs: 500 });
+    expect(await second.state.keys.get('message-secret', ['a'])).toEqual({ a: secretA });
+
+    await first.close();
+    await second.close();
+  });
+
+  it('terminates drainAuthFolder cleanly on a persistent write failure without looping infinitely', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    await first.state.keys.set({ 'message-secret': { a: { secret: Buffer.alloc(32, 12) } } });
+
+    const renameSpy = jest.spyOn(fs.promises, 'rename').mockRejectedValue(new Error('EROFS'));
+
+    await drainAuthFolder(dir);
+
+    expect(renameSpy).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      'Failed to persist Baileys message secrets',
+      expect.objectContaining({ error: 'EROFS' }),
+    );
+    await first.close();
+  });
+
+  it('preserves the original write failure error when temp-file cleanup also fails', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    jest.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('ENOSPC original'));
+    jest.spyOn(fs.promises, 'rm').mockRejectedValueOnce(new Error('EACCES cleanup'));
+
+    await expect(first.state.keys.set({ session: { '1': Buffer.from('x') } })).rejects.toThrow('ENOSPC original');
+    await first.close();
+  });
+
+  it('drains and quarantines an in-flight Signal key write from a prior store before returning a fresh store', async () => {
+    const first = await load();
+    const sessionTarget = path.join(dir, 'session-1.json');
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let releaseSessionRename!: () => void;
+    let sessionRenameReached!: () => void;
+    const reached = new Promise<void>(resolve => {
+      sessionRenameReached = resolve;
+    });
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === sessionTarget) {
+        sessionRenameReached();
+        await new Promise<void>(resolve => {
+          releaseSessionRename = resolve;
+        });
+      }
+      return realRename(from, to);
+    });
+
+    const inFlightKey = first.state.keys.set({ session: { '1': Buffer.from('old-session') } });
+    await reached;
+    // Queue another key write behind the in-flight write on the same file.
+    const queuedKey = first.state.keys.set({ session: { '1': Buffer.from('queued-session') } });
+
+    const credsTarget = path.join(dir, 'creds.json');
+    fs.writeFileSync(credsTarget, '{corrupt');
+
+    const realReadFile = fs.promises.readFile.bind(fs.promises);
+    let credsReadDone!: () => void;
+    const credsRead = new Promise<void>(resolve => {
+      credsReadDone = resolve;
+    });
+    jest.spyOn(fs.promises, 'readFile').mockImplementation(async (file, options) => {
+      const res = await realReadFile(file, options as never);
+      if (file === credsTarget) credsReadDone();
+      return res;
+    });
+
+    let freshSettled = false;
+    const freshPromise = load().then(res => {
+      freshSettled = true;
+      return res;
+    });
+
+    // Wait until quarantine has read corrupt creds.json and entered the file-chain drain.
+    await credsRead;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(freshSettled).toBe(false);
+
+    releaseSessionRename();
+    const [, , fresh] = await Promise.all([inFlightKey, queuedKey, freshPromise]);
+    expect(freshSettled).toBe(true);
+
+    const entries = fs.readdirSync(dir);
+    const quarantined = entries.filter(f => f.startsWith('corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(entries).toEqual(quarantined);
+    expect(
+      JSON.parse(fs.readFileSync(path.join(dir, quarantined[0], 'session-1.json'), 'utf-8'), BufferJSON.reviver),
+    ).toEqual(Buffer.from('old-session'));
+    expect(fs.existsSync(path.join(dir, quarantined[0], 'creds.json'))).toBe(true);
+    expect(await fresh.state.keys.get('session', ['1'])).toEqual({ '1': null });
+    await first.close();
+    await fresh.close();
+  });
+
+  it('cancels a closing prior store queued message-secret flush when corrupt-creds quarantine runs', async () => {
+    const first = await load({ flushDebounceMs: 500 });
+    const secretA = { secret: Buffer.alloc(32, 1) };
+    const secretB = { secret: Buffer.alloc(32, 2) };
+    const secretsTarget = path.join(dir, 'message-secrets.json');
+
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let releaseFirstSecretRename!: () => void;
+    let firstSecretRenameReached!: () => void;
+    const reached = new Promise<void>(resolve => {
+      firstSecretRenameReached = resolve;
+    });
+    let secretWriteCount = 0;
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(to) === secretsTarget) {
+        secretWriteCount++;
+        if (secretWriteCount === 1) {
+          firstSecretRenameReached();
+          await new Promise<void>(resolve => {
+            releaseFirstSecretRename = resolve;
+          });
+        }
+      }
+      return realRename(from, to);
+    });
+
+    await first.state.keys.set({ 'message-secret': { a: secretA } });
+    const draining = drainAuthFolder(dir);
+    await reached;
+
+    // Queue a second dirty secret and begin closing first (which queues flushSecrets(true) behind the held rename).
+    await first.state.keys.set({ 'message-secret': { b: secretB } });
+    const closing = first.close();
+
+    // Corrupt creds.json and open a fresh store while first is closing.
+    const credsTarget = path.join(dir, 'creds.json');
+    fs.writeFileSync(credsTarget, '[]');
+    const realReadFile = fs.promises.readFile.bind(fs.promises);
+    let credsReadDone!: () => void;
+    const credsRead = new Promise<void>(resolve => {
+      credsReadDone = resolve;
+    });
+    jest.spyOn(fs.promises, 'readFile').mockImplementation(async (file, options) => {
+      const res = await realReadFile(file, options as never);
+      if (file === credsTarget) credsReadDone();
+      return res;
+    });
+
+    const freshPromise = load({ flushDebounceMs: 500 });
+    await credsRead;
+    await new Promise(resolve => setImmediate(resolve));
+
+    releaseFirstSecretRename();
+    const [, , fresh] = await Promise.all([draining, closing, freshPromise]);
+
+    // The queued flushSecrets(true) was cancelled by discard(), and only the first file was written and quarantined.
+    expect(secretWriteCount).toBe(1);
+    const entries = fs.readdirSync(dir);
+    const quarantined = entries.filter(f => f.startsWith('corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(entries).toEqual(quarantined);
+    const archivedSecrets = JSON.parse(
+      fs.readFileSync(path.join(dir, quarantined[0], 'message-secrets.json'), 'utf-8'),
+      BufferJSON.reviver,
+    ) as { entries: Array<[string, unknown, number]> };
+    expect(archivedSecrets.entries.map(([id]) => id)).toEqual(['a']);
+    expect(await fresh.state.keys.get('message-secret', ['a', 'b'])).toEqual({ a: null, b: null });
+    await fresh.close();
+  });
+
+  it('ignores a disappearing temp file during corrupt-creds quarantine without aborting', async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'creds.json'), '{corrupt');
+    fs.writeFileSync(path.join(dir, 'session-1.json'), '{"s":1}');
+    const tmpFile = path.join(dir, 'session-1.json.123.abcd.tmp');
+    fs.writeFileSync(tmpFile, '{}');
+
+    const realRename = fs.promises.rename.bind(fs.promises);
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(from).endsWith('.tmp')) {
+        fs.rmSync(String(from), { force: true });
+      }
+      return realRename(from, to);
+    });
+
+    const fresh = await load();
+    expect(fresh.state.creds).toEqual({ fresh: true });
+    const entries = fs.readdirSync(dir);
+    const quarantined = entries.filter(f => f.startsWith('corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(entries).toEqual(quarantined);
+    expect(fs.readFileSync(path.join(dir, quarantined[0], 'session-1.json'), 'utf-8')).toBe('{"s":1}');
+    expect(fs.readFileSync(path.join(dir, quarantined[0], 'creds.json'), 'utf-8')).toBe('{corrupt');
+    await fresh.close();
+  });
+
+  it('does not discard or move files of a store opened right behind corrupt-creds quarantine', async () => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'creds.json'), '{corrupt');
+    fs.writeFileSync(path.join(dir, 'session-stale.json'), '{"old":true}');
+
+    const credsTarget = path.join(dir, 'creds.json');
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let quarantineEntered!: () => void;
+    const entered = new Promise<void>(resolve => {
+      quarantineEntered = resolve;
+    });
+    let releaseCredsRename!: () => void;
+    const credsRenameReleased = new Promise<void>(resolve => {
+      releaseCredsRename = resolve;
+    });
+
+    jest.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (String(from) === credsTarget) {
+        quarantineEntered();
+        await credsRenameReleased;
+      }
+      return realRename(from, to);
+    });
+
+    const callerAPromise = load({ flushDebounceMs: 10 });
+    await entered;
+
+    // Caller B opens right behind Caller A while Caller A still holds the creds lock.
+    const callerBPromise = load({ flushDebounceMs: 10 });
+    const callerBWork = callerBPromise.then(async callerB => {
+      (callerB.state.creds as unknown as Record<string, unknown>).me = { id: '628111@s.whatsapp.net' };
+      await callerB.saveCreds();
+      await callerB.state.keys.set({
+        session: { fresh: { ok: 1 } as never },
+        'message-secret': { 'fresh-secret': new Uint8Array([9, 8, 7]) as never },
+      });
+      return callerB;
+    });
+
+    releaseCredsRename();
+    const [callerA, callerB] = await Promise.all([callerAPromise, callerBWork]);
+
+    // Caller B's freshly written creds and key files remain in place, not moved into corrupt-*.
+    const entries = fs.readdirSync(dir);
+    const quarantined = entries.filter(f => f.startsWith('corrupt-'));
+    expect(quarantined).toHaveLength(1);
+    expect(entries).toEqual(expect.arrayContaining(['creds.json', 'session-fresh.json', quarantined[0]]));
+    expect(JSON.parse(fs.readFileSync(credsTarget, 'utf-8'))).toMatchObject({
+      me: { id: '628111@s.whatsapp.net' },
+    });
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'session-fresh.json'), 'utf-8'))).toEqual({ ok: 1 });
+
+    // Only the pre-quarantine corrupt files were archived.
+    expect(fs.readdirSync(path.join(dir, quarantined[0])).sort()).toEqual(['creds.json', 'session-stale.json']);
+
+    // Caller B was not discarded: subsequent writes and queued secrets still persist and read back.
+    await callerB.state.keys.set({ session: { after: { ok: 2 } as never } });
+    expect(await callerB.state.keys.get('session', ['fresh', 'after'])).toEqual({
+      fresh: { ok: 1 },
+      after: { ok: 2 },
+    });
+    expect(await callerB.state.keys.get('message-secret', ['fresh-secret'])).toEqual({
+      'fresh-secret': new Uint8Array([9, 8, 7]),
+    });
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'session-after.json'), 'utf-8'))).toEqual({ ok: 2 });
+
+    await Promise.all([callerA.close(), callerB.close()]);
+    expect(fs.existsSync(path.join(dir, 'message-secrets.json'))).toBe(true);
   });
 });
 

@@ -15,10 +15,10 @@ import {
   CreateBucketCommand,
 } from '@aws-sdk/client-s3';
 import { createLogger } from '../services/logger.service';
-import { STORAGE_FALLBACK_SHUTDOWN_WAIT_MS } from '../services/shutdown-budget';
+import { MAX_TIMER_MS, STORAGE_FALLBACK_SHUTDOWN_WAIT_MS } from '../services/shutdown-budget';
 import { positiveIntFromEnv } from '../utils/env-int';
 import { ensurePrivateDir } from '../utils/private-dir.util';
-import { isSafeStorageKey } from '../utils/path-safety';
+import { isSafeObjectStorageKey } from '../utils/path-safety';
 import { DEFAULT_S3_KEY_PREFIX, normalizeS3KeyPrefix } from './s3-key-prefix';
 import {
   createExportStream,
@@ -28,12 +28,17 @@ import {
   isMissingObjectError,
 } from './storage-transfer';
 import {
+  DEFAULT_LOCAL_TEMP_SWEEP_MAX_AGE_MS,
+  FALLBACK_SYNC_MARKER,
+  isReservedFallbackMarkerKey,
+  isReservedTempFileKey,
   iterateLocalFiles,
   getLocalFile,
   openLocalFile,
   putLocalFile,
   putLocalStream,
   deleteLocalFile,
+  sweepStaleLocalTempFiles,
 } from './storage-local-files';
 
 // Re-exported so feature modules keep importing it next to StorageService.
@@ -138,6 +143,8 @@ function withIdleBound(body: Readable, idleMs: number, readerIdleMs: number): Re
   return guard;
 }
 
+const nonBlank = (value?: string): string | undefined => (value?.trim() ? value : undefined);
+
 @Injectable()
 export class StorageService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = createLogger('StorageService');
@@ -157,7 +164,11 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   private s3Available = false;
   private s3InitPromise: Promise<void> | null = null;
   private s3ReprobeTimer: NodeJS.Timeout | null = null;
-  private readonly s3ReprobeIntervalMs = positiveIntFromEnv('S3_REPROBE_INTERVAL_MS', DEFAULT_S3_REPROBE_INTERVAL_MS);
+  private readonly s3ReprobeIntervalMs = positiveIntFromEnv(
+    'S3_REPROBE_INTERVAL_MS',
+    DEFAULT_S3_REPROBE_INTERVAL_MS,
+    MAX_TIMER_MS,
+  );
 
   constructor(private readonly configService: ConfigService) {
     this.storageType = this.configService.get<string>('storage.type') || 'local';
@@ -166,13 +177,17 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     // Initialize S3 client if storage type is s3
     if (this.storageType === 's3') {
       const s3Config = this.configService.get<S3Config>('storage.s3') || {};
-      const endpoint = process.env.S3_ENDPOINT || s3Config.endpoint;
+      const endpoint = process.env.S3_ENDPOINT?.trim() || s3Config.endpoint?.trim() || undefined;
       // Canonical names are S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY (what configuration.ts
       // and the dashboard write). The legacy S3_ACCESS_KEY / S3_SECRET_KEY are still read as
       // a fallback so existing .env files keep working.
-      const accessKeyId = process.env.S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY || s3Config.accessKeyId;
-      const secretAccessKey = process.env.S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_KEY || s3Config.secretAccessKey;
-      const region = process.env.S3_REGION || s3Config.region || 'us-east-1';
+      const accessKeyId =
+        nonBlank(process.env.S3_ACCESS_KEY_ID) || nonBlank(process.env.S3_ACCESS_KEY) || nonBlank(s3Config.accessKeyId);
+      const secretAccessKey =
+        nonBlank(process.env.S3_SECRET_ACCESS_KEY) ||
+        nonBlank(process.env.S3_SECRET_KEY) ||
+        nonBlank(s3Config.secretAccessKey);
+      const region = process.env.S3_REGION?.trim() || s3Config.region?.trim() || 'us-east-1';
 
       // Standard AWS S3 needs only credentials + region — the SDK derives the regional endpoint, and
       // an `endpoint` is only required for S3-compatible stores (MinIO, R2, …). Requiring it dropped
@@ -192,8 +207,8 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         // Each client builds its own HTTP handler, and with it its own socket pool.
         this.s3Client = new S3Client(clientConfig);
         this.s3StreamClient = new S3Client(clientConfig);
-        this.s3Bucket = process.env.S3_BUCKET || s3Config.bucket || 'openwa';
-        const keyRoot = normalizeS3KeyPrefix(process.env.S3_KEY_PREFIX || s3Config.keyPrefix);
+        this.s3Bucket = process.env.S3_BUCKET?.trim() || s3Config.bucket?.trim() || 'openwa';
+        const keyRoot = normalizeS3KeyPrefix(process.env.S3_KEY_PREFIX?.trim() || s3Config.keyPrefix);
         if (!keyRoot) throw new Error('S3_KEY_PREFIX is not a safe relative key prefix');
         this.s3KeyRoot = keyRoot;
         this.s3InitPromise = this.initializeS3Bucket();
@@ -256,6 +271,12 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
 
   async onModuleInit(): Promise<void> {
     await this.s3InitPromise;
+    if (this.stopped) return;
+    await sweepStaleLocalTempFiles(this.localPath, DEFAULT_LOCAL_TEMP_SWEEP_MAX_AGE_MS, this.logger, {
+      shouldStop: () => this.stopped,
+    }).catch((error: unknown) => {
+      this.logger.warn('Failed to sweep stale local storage temp files', { error: String(error) });
+    });
   }
 
   private stopped = false;
@@ -294,6 +315,13 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       await this.ensureS3Bucket();
       this.s3Available = true;
       this.logger.log(`S3 bucket '${this.s3Bucket}' is available`);
+      if (this.hasLocalFallbackMarker()) {
+        this.mayHaveLocalFallback = true;
+        this.logger.warn(
+          `Found pending local fallback files in '${this.localPath}' from a previous S3 outage; syncing to S3.`,
+        );
+        this.scheduleLocalFallbackSync();
+      }
     } catch (error: unknown) {
       this.mayHaveLocalFallback = true;
       this.logger.error('S3 bucket check failed', String(error));
@@ -450,11 +478,17 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     yield* this.iterateLocalFiles(prefix, options.skipUnreadable);
   }
 
+  private isAllowedKey(filePath: string): boolean {
+    return (
+      isSafeObjectStorageKey(filePath) && !isReservedFallbackMarkerKey(filePath) && !isReservedTempFileKey(filePath)
+    );
+  }
+
   async getFile(filePath: string): Promise<Buffer> {
     if (this.s3InitPromise) await this.s3InitPromise;
     // Mirror putFile: getLocalFile has its own isPathWithin guard, but getS3File builds
     // `${s3KeyRoot}${filePath}` with none, so contain both read backends at this boundary.
-    if (!isSafeStorageKey(filePath)) {
+    if (!this.isAllowedKey(filePath)) {
       throw new Error(`Refusing to read an unsafe storage key: ${filePath}`);
     }
     if (this.storageType === 's3' && this.s3Client && this.s3Available) {
@@ -474,7 +508,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async openStoredFile(filePath: string, client: S3Client | null): Promise<ExportFileSource> {
-    if (!isSafeStorageKey(filePath)) {
+    if (!this.isAllowedKey(filePath)) {
       throw new Error(`Refusing to read an unsafe storage key: ${filePath}`);
     }
     if (this.storageType === 's3' && this.s3Client && this.s3Available) {
@@ -487,7 +521,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     if (this.s3InitPromise) await this.s3InitPromise;
     // Centralized containment so BOTH backends inherit it: putLocalFile has its own isPathWithin
     // guard, but putS3File builds `${s3KeyRoot}${filePath}` with none, so reject a traversing key here.
-    if (!isSafeStorageKey(filePath)) {
+    if (!this.isAllowedKey(filePath)) {
       throw new Error(`Refusing to store an unsafe storage key: ${filePath}`);
     }
     if (this.storageType === 's3' && this.s3Client) {
@@ -508,7 +542,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
   async putStream(filePath: string, stream: Readable, sizeBytes: number): Promise<void> {
     try {
       if (this.s3InitPromise) await this.s3InitPromise;
-      if (!isSafeStorageKey(filePath)) {
+      if (!this.isAllowedKey(filePath)) {
         throw new Error(`Refusing to store an unsafe storage key: ${filePath}`);
       }
       if (this.storageType === 's3' && this.s3Client) {
@@ -541,7 +575,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
    */
   async deleteFile(filePath: string): Promise<void> {
     if (this.s3InitPromise) await this.s3InitPromise;
-    if (!isSafeStorageKey(filePath)) {
+    if (!this.isAllowedKey(filePath)) {
       throw new Error(`Refusing to delete an unsafe storage key: ${filePath}`);
     }
     if (this.storageType === 's3' && this.s3Client) {
@@ -660,7 +694,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     // A key ending in "/" is a folder placeholder an S3 console leaves behind: it holds no file, and written to
     // the archive as one it would fail the import that restores it onto a local store.
     if (file.endsWith('/')) return false;
-    if (isSafeStorageKey(file)) return true;
+    if (this.isAllowedKey(file)) return true;
     this.logger.warn(`Leaving an unsafe storage key out of the export and the file count: ${JSON.stringify(file)}`);
     return false;
   }
@@ -728,11 +762,68 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private fallbackMarkerPath(): string {
+    return path.join(this.localPath, FALLBACK_SYNC_MARKER);
+  }
+
+  private async markLocalFallbackPending(): Promise<void> {
+    await this.runWithFallbackKeyLock(FALLBACK_SYNC_MARKER, async () => {
+      try {
+        await fs.promises.writeFile(this.fallbackMarkerPath(), '', { mode: 0o600 });
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          try {
+            await fs.promises.mkdir(this.localPath, { recursive: true, mode: 0o700 });
+            await fs.promises.writeFile(this.fallbackMarkerPath(), '', { mode: 0o600 });
+            return;
+          } catch (retryError: unknown) {
+            this.logger.warn('Failed to write local fallback sync marker', { error: String(retryError) });
+            return;
+          }
+        }
+        this.logger.warn('Failed to write local fallback sync marker', { error: String(error) });
+      }
+    });
+  }
+
+  private hasLocalFallbackMarker(): boolean {
+    try {
+      return fs.existsSync(this.fallbackMarkerPath());
+    } catch {
+      return false;
+    }
+  }
+
+  private async clearLocalFallbackMarkerIfUnchanged(startEpoch: number): Promise<boolean> {
+    return this.runWithFallbackKeyLock(FALLBACK_SYNC_MARKER, async () => {
+      if (
+        this.inFlightLocalFallbackWrites !== 0 ||
+        this.localFallbackSyncPending ||
+        this.localFallbackWriteEpoch !== startEpoch
+      ) {
+        return false;
+      }
+      try {
+        await fs.promises.unlink(this.fallbackMarkerPath());
+      } catch (error: unknown) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+          this.logger.warn('Failed to remove local fallback sync marker', { error: String(error) });
+        }
+      }
+      return (
+        this.inFlightLocalFallbackWrites === 0 &&
+        !this.localFallbackSyncPending &&
+        this.localFallbackWriteEpoch === startEpoch
+      );
+    });
+  }
+
   private async writeLocalFallback(write: () => Promise<void>): Promise<void> {
     this.mayHaveLocalFallback = true;
     this.localFallbackWriteEpoch++;
     this.inFlightLocalFallbackWrites++;
     try {
+      await this.markLocalFallbackPending();
       await write();
     } finally {
       this.inFlightLocalFallbackWrites--;
@@ -789,7 +880,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
           stoppedEarly = true;
           break;
         }
-        if (!isSafeStorageKey(file)) continue;
+        if (!this.isAllowedKey(file)) continue;
         try {
           await this.runWithFallbackKeyLock(file, async () => {
             if (this.stopped || !this.s3Available) {
@@ -834,7 +925,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       let anyRemaining = false;
       try {
         for await (const file of this.iterateLocalFiles('', true)) {
-          if (isSafeStorageKey(file)) {
+          if (this.isAllowedKey(file)) {
             anyRemaining = true;
             break;
           }
@@ -848,8 +939,13 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         !this.localFallbackSyncPending &&
         this.localFallbackWriteEpoch === startEpoch
       ) {
-        this.mayHaveLocalFallback = false;
-        return;
+        const cleared = await this.clearLocalFallbackMarkerIfUnchanged(startEpoch);
+        if (cleared) {
+          this.mayHaveLocalFallback = false;
+          return;
+        }
+        // A concurrent fallback write raced with marker removal; re-assert the marker and retry sync.
+        await this.markLocalFallbackPending();
       }
     }
     this.scheduleFallbackSyncRetry();

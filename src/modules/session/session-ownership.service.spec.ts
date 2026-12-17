@@ -1,6 +1,6 @@
 import { hostname } from 'node:os';
 import { DataSource, Repository } from 'typeorm';
-import { SessionOwnershipService } from './session-ownership.service';
+import { MAX_LEASE_LOST_TRACKED, SessionOwnershipService } from './session-ownership.service';
 import { Session } from './entities/session.entity';
 import { SessionStatus } from './entities/session.entity';
 
@@ -1196,6 +1196,31 @@ describe('SessionOwnershipService', () => {
       expect(cutoffOp.objectLiteralParameters?.graceMs).toBe(120_000);
     });
 
+    it('renewOwnClaimIfUncontested conditionally renews on PG DB clock only while owned and desiredState IS NULL', async () => {
+      const { svc, queries } = pgHarness({
+        onExecute: qb => {
+          if (allWhereSql(qb).includes('"desiredState" IS NULL')) {
+            return { affected: 1, raw: [{ id: 's1', leaseExpiresAt: '2030-01-01 00:01:00.000' }] };
+          }
+          return { affected: 1, raw: [{ id: 's1', leaseExpiresAt: '2030-01-01 00:00:00.000' }] };
+        },
+      });
+      await expect(svc.claim('s1')).resolves.toBe(true);
+      queries.length = 0;
+
+      await expect(svc.renewOwnClaimIfUncontested('s1')).resolves.toBe(true);
+      expect(queries).toHaveLength(1);
+      expect(allWhereSql(queries[0])).toContain('"nodeId" = :me');
+      expect(allWhereSql(queries[0])).toContain('"desiredState" IS NULL');
+      expect(allWhereSql(queries[0])).toContain('"leaseExpiresAt" IS NOT NULL');
+      expect(hasDateParam(queries[0])).toBe(false);
+
+      // Returns false without querying when this process does not own the session in memory.
+      queries.length = 0;
+      await expect(svc.renewOwnClaimIfUncontested('not-owned')).resolves.toBe(false);
+      expect(queries).toHaveLength(0);
+    });
+
     it('keeps noteForeignRenewals quiet on PostgreSQL when node clock is skewed +120s ahead or -120s behind DB time', async () => {
       // Simulate DB clock lagging 120s behind app clock: on each update DB writes dbNow + 60s.
       let dbNow = Date.now() - 120_000;
@@ -1505,6 +1530,174 @@ describe('SessionOwnershipService', () => {
       await jest.advanceTimersByTimeAsync(2_000);
       expect(tries).toEqual([500, 1000, 1500, 2000]);
       expect(await sessions.findOneByOrFail({ id: session.id })).toMatchObject({ nodeId: 'node-a' });
+    });
+  });
+
+  describe('renewOwnClaimIfUncontested generation fence and findPairedNode phone guard', () => {
+    it('returns false and does not update lastSeenLease when release() runs after the renewal UPDATE matches 1 row', async () => {
+      const session = await seed({ phone: '628111' });
+      const owner = service('node-a');
+      await expect(owner.claim(session.id)).resolves.toBe(true);
+      const lastSeenLease = (owner as unknown as { lastSeenLease: Map<string, number> }).lastSeenLease;
+      lastSeenLease.set(session.id, 1);
+
+      const origUpdate = sessions.update.bind(sessions);
+      let releaseUpdate!: () => void;
+      let updateEntered!: () => void;
+      const entered = new Promise<void>(resolve => (updateEntered = resolve));
+      const updateSpy = jest.spyOn(sessions, 'update').mockImplementationOnce(async (...args) => {
+        const result = await origUpdate(...args);
+        expect(result.affected).toBe(1);
+        updateEntered();
+        await new Promise<void>(resolve => (releaseUpdate = resolve));
+        return result;
+      });
+
+      const renewing = owner.renewOwnClaimIfUncontested(session.id);
+      await entered;
+
+      // Concurrent release ends this node's claim after the SQL UPDATE already matched 1 row.
+      await owner.release(session.id);
+      releaseUpdate();
+
+      await expect(renewing).resolves.toBe(false);
+      expect(owner.owns(session.id)).toBe(false);
+      expect(lastSeenLease.get(session.id)).toBe(1);
+      updateSpy.mockRestore();
+    });
+
+    it('returns false and keeps the newer lastSeenLease when release() and re-claim() advance claimGen before a matched renewal resumes', async () => {
+      const session = await seed({ phone: '628111' });
+      const owner = service('node-a');
+      await expect(owner.claim(session.id)).resolves.toBe(true);
+      const lastSeenLease = (owner as unknown as { lastSeenLease: Map<string, number> }).lastSeenLease;
+
+      const origUpdate = sessions.update.bind(sessions);
+      let releaseUpdate!: () => void;
+      let updateEntered!: () => void;
+      const entered = new Promise<void>(resolve => (updateEntered = resolve));
+      const updateSpy = jest.spyOn(sessions, 'update').mockImplementationOnce(async (...args) => {
+        const result = await origUpdate(...args);
+        expect(result.affected).toBe(1);
+        updateEntered();
+        await new Promise<void>(resolve => (releaseUpdate = resolve));
+        return result;
+      });
+
+      const renewing = owner.renewOwnClaimIfUncontested(session.id);
+      await entered;
+
+      // Release and re-claim so owns() is true again under a newer generation before the stale renewal resumes.
+      await owner.release(session.id);
+      await expect(owner.claim(session.id)).resolves.toBe(true);
+      const newerExpiry = Date.now() + 120_000;
+      lastSeenLease.set(session.id, newerExpiry);
+
+      releaseUpdate();
+
+      await expect(renewing).resolves.toBe(false);
+      expect(owner.owns(session.id)).toBe(true);
+      expect(lastSeenLease.get(session.id)).toBe(newerExpiry);
+      updateSpy.mockRestore();
+    });
+
+    it('findPairedNode ignores rows whose phone is NULL even if pairedNodeId is present', async () => {
+      const unlinked = await seed({
+        phone: null,
+        pairedNodeId: 'pod-a',
+        pairedNodeUrl: 'http://pod-a:2785',
+      });
+      const linked = await seed({
+        phone: '628111',
+        pairedNodeId: 'pod-a',
+        pairedNodeUrl: 'http://pod-a:2785',
+      });
+      const owner = service('pod-b');
+
+      await expect(owner.findPairedNode(unlinked.id)).resolves.toBeNull();
+      await expect(owner.findPairedNode(linked.id)).resolves.toMatchObject({
+        id: linked.id,
+        pairedNodeId: 'pod-a',
+        pairedNodeUrl: 'http://pod-a:2785',
+      });
+    });
+
+    it('bounds leaseLost to MAX_LEASE_LOST_TRACKED entries while retaining recently touched and latest IDs', async () => {
+      const qb = {
+        select: jest.fn().mockReturnThis(),
+        where: jest.fn().mockReturnThis(),
+        andWhere: jest.fn().mockReturnThis(),
+        update: jest.fn().mockReturnThis(),
+        set: jest.fn().mockReturnThis(),
+        getMany: jest.fn().mockResolvedValue([]),
+        execute: jest.fn().mockResolvedValue({ affected: 0 }),
+      };
+      const mockRepo = {
+        createQueryBuilder: jest.fn(() => qb),
+        find: jest.fn().mockResolvedValue([]),
+        manager: { connection: { options: { type: 'better-sqlite3' } } },
+      } as unknown as Repository<Session>;
+
+      const owner = new SessionOwnershipService(mockRepo, nodeConfig('node-bound'));
+      const internal = owner as unknown as {
+        owned: Set<string>;
+        claimGen: Map<string, number>;
+        leaseLost: Set<string>;
+      };
+
+      // First batch fills leaseLost to the cap.
+      for (let i = 0; i < MAX_LEASE_LOST_TRACKED; i++) {
+        const sid = `sess-${i}`;
+        internal.owned.add(sid);
+        internal.claimGen.set(sid, i + 1);
+      }
+      await owner.renew();
+      expect(internal.leaseLost.size).toBe(MAX_LEASE_LOST_TRACKED);
+
+      // Touching an early entry keeps it hot in LRU order when overflow arrives.
+      expect(owner.hasLostLease('sess-0')).toBe(true);
+
+      // Overflow by 25 new lease-lost sessions.
+      const overflow = 25;
+      for (let i = 0; i < overflow; i++) {
+        const sid = `sess-overflow-${i}`;
+        internal.owned.add(sid);
+        internal.claimGen.set(sid, MAX_LEASE_LOST_TRACKED + i + 1);
+      }
+      await owner.renew();
+
+      expect(internal.leaseLost.size).toBe(MAX_LEASE_LOST_TRACKED);
+      // sess-0 was touched before overflow so it survives; untouched sess-1..sess-25 were evicted.
+      expect(owner.hasLostLease('sess-0')).toBe(true);
+      expect(owner.hasLostLease('sess-1')).toBe(false);
+      expect(owner.hasLostLease(`sess-${overflow}`)).toBe(false);
+      expect(owner.hasLostLease(`sess-${overflow + 1}`)).toBe(true);
+      // Most recent lease-lost IDs stay tracked.
+      expect(owner.hasLostLease('sess-overflow-0')).toBe(true);
+      expect(owner.hasLostLease(`sess-overflow-${overflow - 1}`)).toBe(true);
+    });
+
+    it('trims padded NODE_ID/NODE_URL and ignores whitespace-only env fallbacks', () => {
+      const prevId = process.env.NODE_ID;
+      const prevUrl = process.env.NODE_URL;
+      try {
+        process.env.NODE_ID = '   ';
+        process.env.NODE_URL = ' \t ';
+        const owner = new SessionOwnershipService({} as never, { get: () => '' } as never);
+        expect(owner.nodeId.trim().length).toBeGreaterThan(0);
+        expect(owner.nodeId).not.toBe('   ');
+        expect(owner.nodeUrl).toBe('');
+
+        process.env.NODE_ID = '  node-2  ';
+        process.env.NODE_URL = '  http://10.0.0.2:2785  ';
+        expect(owner.nodeId).toBe('node-2');
+        expect(owner.nodeUrl).toBe('http://10.0.0.2:2785');
+      } finally {
+        if (prevId === undefined) delete process.env.NODE_ID;
+        else process.env.NODE_ID = prevId;
+        if (prevUrl === undefined) delete process.env.NODE_URL;
+        else process.env.NODE_URL = prevUrl;
+      }
     });
   });
 });

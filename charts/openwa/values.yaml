@@ -1,14 +1,18 @@
-# replicaCount MUST stay 1. A session lease now stops two pods from launching the same
-# session, so the shared-auth corruption this warning used to describe can no longer
-# happen. The reasons now: API keys and the audit log live in each pod's own main.sqlite,
-# so a key created, revoked or narrowed on one pod is unchanged on the others, and the WS
-# rate-limit buckets, the liveness watchdog and reconnect timers, and in-flight bulk
-# batches are process-local. See docs/13-horizontal-scaling.md.
-# Postgres boot migrations no longer add a cross-replica hazard: replicas serialize them
-# with a session-scoped advisory lock at startup, so simultaneous boots cannot race DDL
-# against the shared migrations ledger. That part is enforced in-process, not by keeping
-# replicaCount at 1 — the process-local state above is what still keeps it at 1.
+# Multi-replica HA (replicaCount > 1) requires shared PostgreSQL for BOTH data and main
+# stores (env.DATABASE_TYPE=postgres and env.MAIN_DATABASE_TYPE=postgres), Redis
+# (env.REDIS_ENABLED=true), and SESSION_PROXY_SECRET (via secretEnv.SESSION_PROXY_SECRET
+# or existingSecret). When replicaCount > 1 the chart automatically injects Downward-API
+# NODE_ID and headless-Service NODE_URL unless explicitly overridden in env.
+# Per-pod credential affinity: session auth files stay on each StatefulSet pod's own PVC
+# (/app/data/sessions and /app/data/baileys), so sessions remain pinned to the pod that paired them. Cross-pod
+# start/delete requests forward while the pairing pod is alive; when the pairing pod is down,
+# another pod refuses blind QR takeover unless the caller explicitly requests relink=true.
+# Third-party .zip plugin code bundles remain pod-local and must be deployed or mounted
+# identically across replicas. See docs/13-horizontal-scaling.md.
 replicaCount: 1
+
+# Kubernetes cluster DNS domain used in the auto-injected multi-replica headless NODE_URL.
+clusterDomain: cluster.local
 
 image:
   repository: ghcr.io/rmyndharis/openwa
@@ -29,6 +33,8 @@ imagePullSecrets: []
 # NODE_ENV=production makes the app send the CSP upgrade-insecure-requests directive;
 # behind an ingress without TLS set CSP_UPGRADE_INSECURE_REQUESTS: "false" here, or the
 # dashboard renders blank over http.
+# AUTO_START_SESSIONS defaults to "false": linked sessions remain disconnected after a pod
+# restart until started via API or opted in with AUTO_START_SESSIONS: "true".
 env:
   NODE_ENV: production
   LOG_LEVEL: info
@@ -68,6 +74,11 @@ persistence:
   storageClass: ""
   accessModes:
     - ReadWriteOnce
+
+# Size cap for the /tmp emptyDir volume used by Chromium caches, media conversion, and export/import
+# staging. Kubelet evicts the pod if /tmp exceeds this limit; raise it for large media or many
+# whatsapp-web.js sessions.
+tmpVolumeSizeLimit: 512Mi
 
 # Headless Chromium (whatsapp-web.js) is memory-heavy during QR/init; too-tight
 # limits show up as OOMKilled loops at session start.

@@ -20,6 +20,7 @@ import { Session, SessionStatus } from './entities/session.entity';
 import { Message } from '../message/entities/message.entity';
 import { BulkMessageService } from '../message/bulk-message.service';
 import { BatchStatus, MessageBatch } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { WebhookOutboxService } from '../webhook/webhook-outbox.service';
 import { Webhook } from '../webhook/entities/webhook.entity';
@@ -60,6 +61,7 @@ const entities = [
   Session,
   Message,
   MessageBatch,
+  MessageBatchResult,
   SendIdempotencyKey,
   Webhook,
   WebhookOutboxEvent,
@@ -165,6 +167,7 @@ describe('A session deleted on one node while a peer shares the database', () =>
               return engine;
             }),
             purgeSessionData: purge,
+            hasAuthCredentials: jest.fn().mockReturnValue(true),
           },
         },
         EngineRegistry,
@@ -4596,6 +4599,7 @@ describe('requests for one session that overlap on a single node', () => {
         return engine;
       }),
       purgeSessionData: jest.fn(() => (options.holdPurge ? purge.promise : Promise.resolve())),
+      hasAuthCredentials: jest.fn().mockReturnValue(true),
     };
     const config = {
       get: (key: string, fallback?: unknown) =>

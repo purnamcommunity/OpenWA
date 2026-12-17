@@ -105,6 +105,7 @@ describe('initial status replies after engine retirement', () => {
         return engine;
       }),
       purgeSessionData: jest.fn().mockResolvedValue(undefined),
+      hasAuthCredentials: jest.fn().mockReturnValue(true),
     };
     const registry = new EngineRegistry();
     const lifecycle = new SessionEngineLifecycle(
@@ -112,7 +113,7 @@ describe('initial status replies after engine retirement', () => {
       dataSource as never,
       factory as never,
       registry,
-      {} as never,
+      { clear: jest.fn() } as never,
       {} as never,
       state as never,
       state as never,

@@ -47,6 +47,7 @@ const build = (
   sentToday = 0,
   session: Session | null = sessionAged(0),
   chat: { hasHistory?: boolean; coldToday?: number } = {},
+  projector?: unknown,
 ): Harness => {
   const count = jest.fn().mockResolvedValue(sentToday);
   const findOne = jest.fn().mockResolvedValue(session);
@@ -55,7 +56,11 @@ const build = (
   const exists = jest.fn().mockResolvedValue(chat.hasHistory ?? true);
   const createQueryBuilder = jest.fn(() => {
     const qb: Record<string, unknown> = {};
-    for (const method of ['select', 'where', 'andWhere']) qb[method] = jest.fn(() => qb);
+    for (const method of ['select', 'addSelect', 'where', 'andWhere', 'groupBy', 'from', 'setParameters']) {
+      qb[method] = jest.fn(() => qb);
+    }
+    qb.getQuery = jest.fn(() => 'SELECT "chatId", MIN("createdAt") AS "firstOut" FROM "messages"');
+    qb.getParameters = jest.fn(() => ({}));
     // The chats the account started today, one row each: the day's count is how many there are.
     qb.getRawMany = jest
       .fn()
@@ -69,6 +74,7 @@ const build = (
   const audit = { logWarn: jest.fn().mockResolvedValue(null), logInfo: jest.fn().mockResolvedValue(null) };
   // No stored pairing of chat spellings.
   const manager = {
+    createQueryBuilder,
     getRepository: () => ({
       find: jest.fn().mockResolvedValue([]),
       existsBy: jest.fn().mockResolvedValue(false),
@@ -80,6 +86,8 @@ const build = (
     { findOne } as unknown as Repository<Session>,
     configService,
     audit as unknown as ConstructorParameters<typeof SendPacingService>[3],
+    undefined,
+    projector as ConstructorParameters<typeof SendPacingService>[5],
   );
   return { service, count, findOne, audit, exists };
 };
@@ -198,6 +206,36 @@ describe('SendPacingService', () => {
     });
   });
 
+  describe('a session whose row is gone', () => {
+    it('drops its breaker, admission hold and group tally when the projector forgets it, and no other, session', async () => {
+      let forget!: (sessionId: string) => void;
+      const projector = {
+        recoveryQueue: () => undefined,
+        onForgetSession: (listener: (sessionId: string) => void) => {
+          forget = listener;
+        },
+      };
+      const { service } = build({ breakerThreshold: 1, warmupSchedule: [1000] }, 0, sessionAged(0), {}, projector);
+      const kept = service as unknown as {
+        holds: Map<string, unknown>;
+        groupReachoutTally: Map<string, unknown>;
+      };
+      for (const id of ['s1', 's2']) {
+        service.recordSendFailure(id);
+        kept.holds.set(id, { dayStartMs: 0, admissions: [] });
+        kept.groupReachoutTally.set(id, { dayStartMs: 0, count: 1 });
+      }
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+
+      forget('s1');
+
+      expect([...kept.holds.keys()]).toEqual(['s2']);
+      expect([...kept.groupReachoutTally.keys()]).toEqual(['s2']);
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+      await expectPacingRefusal(service.assertSendAllowed('s2'));
+    });
+  });
+
   describe('the failure-streak breaker', () => {
     it('stays closed below the threshold', async () => {
       const { service } = build({ breakerThreshold: 3, warmupSchedule: [1000] });
@@ -301,10 +339,13 @@ describe('computeSendPacingConfig', () => {
   // A schedule with one bad entry falls back WHOLESALE rather than skipping the entry: a ramp with a
   // hole in it would apply a different policy than the operator wrote, and quietly sending more than
   // intended is the one outcome this feature exists to prevent.
-  it.each(['5,abc,20', '5,0,20', '', '   ', '5,-1'])('falls back to the default schedule for %p', raw => {
-    const parsed = computeSendPacingConfig({ SEND_PACING_WARMUP_SCHEDULE: raw }).warmupSchedule;
-    expect(parsed).toEqual(computeSendPacingConfig({}).warmupSchedule);
-  });
+  it.each(['5,abc,20', '5,0,20', '', '   ', '5,-1', '5,10.9,20', '1e2,20', '0x10,20'])(
+    'falls back to the default schedule for %p',
+    raw => {
+      const parsed = computeSendPacingConfig({ SEND_PACING_WARMUP_SCHEDULE: raw }).warmupSchedule;
+      expect(parsed).toEqual(computeSendPacingConfig({}).warmupSchedule);
+    },
+  );
 
   // A container env cannot carry the empty value: the blank-clearing at boot deletes it, and the
   // default schedule applies instead. `0` and `off` survive that, so they are the portable off switch.
@@ -320,12 +361,23 @@ describe('computeSendPacingConfig', () => {
   it.each([
     ['SEND_PACING_BREAKER_THRESHOLD', 'breakerThreshold'],
     ['SEND_PACING_BREAKER_COOLDOWN_MS', 'breakerCooldownMs'],
-  ])('falls back on a nonsensical %s', (envKey, field) => {
-    const withGarbage = computeSendPacingConfig({ [envKey]: 'nonsense' });
-    const withZero = computeSendPacingConfig({ [envKey]: '0' });
+  ])('falls back on a nonsensical, fractional, non-decimal, or unsafe %s', (envKey, field) => {
     const defaults = computeSendPacingConfig({});
-    expect(withGarbage[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
-    expect(withZero[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
+    for (const bad of ['nonsense', '0', '-5', '1.9', '1e4', '0x100', '1e30', '9007199254740992', '   ']) {
+      const cfg = computeSendPacingConfig({ [envKey]: bad });
+      expect(cfg[field as 'breakerThreshold']).toBe(defaults[field as 'breakerThreshold']);
+    }
+  });
+
+  it('enforces minimum and date-safe maximum bounds on SEND_PACING_BREAKER_COOLDOWN_MS', () => {
+    const defaults = computeSendPacingConfig({});
+    expect(computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: '999' }).breakerCooldownMs).toBe(
+      defaults.breakerCooldownMs,
+    );
+    expect(computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: '1000' }).breakerCooldownMs).toBe(1000);
+    expect(
+      computeSendPacingConfig({ SEND_PACING_BREAKER_COOLDOWN_MS: String(36500 * 86_400_000 + 1) }).breakerCooldownMs,
+    ).toBe(defaults.breakerCooldownMs);
   });
 });
 

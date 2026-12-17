@@ -48,7 +48,7 @@ export class OpenWAApiError extends OpenWAError {
 
   constructor(message: string, status: number, body: unknown, errorKind?: string, headers?: Headers) {
     super(message);
-    this.name = 'OpenWAApiError';
+    this.name = new.target.name;
     this.status = status;
     this.body = body;
     this.errorKind = errorKind;
@@ -85,7 +85,7 @@ export class OpenWAApiError extends OpenWAError {
       }
     }
     const env = isNestEnvelope(body) ? body : undefined;
-    const messageText = describeMessage(env?.message ?? body ?? res.statusText);
+    const messageText = describeMessage(env?.message ?? body ?? (res.statusText || 'no response body'));
     const message = `OpenWA API ${res.status} ${res.statusText} — ${context}: ${messageText}`;
     return new OpenWAApiError(message, res.status, body, env?.error, res.headers);
   }
@@ -122,7 +122,8 @@ export class OpenWANotImplementedError extends OpenWAApiError {}
  * or timed out (code 408) the request; a throttle or timeout names its code in the message.
  * **Retryable**, but back off and retry later instead of at once: repeating a throttled request
  * straight away prolongs the throttle. A catalog 503 can persist because WhatsApp may never answer
- * that query, so bound any retry.
+ * that query, and so can the 503 of deleting a channel post made before the gateway kept its server
+ * id, so bound any retry.
  *
  * On a send or a single write, a throttle turned the request away before it ran, so nothing was
  * sent or applied. A send also sent nothing when its recipient lookup failed, its connection closed
@@ -230,7 +231,15 @@ function isNestEnvelope(body: unknown): body is NestErrorEnvelope {
 }
 
 function describeMessage(message: string | string[] | unknown): string {
-  if (Array.isArray(message)) return message.join(', ');
+  if (Array.isArray(message)) {
+    return message
+      .map((item) => {
+        if (typeof item === 'string') return item;
+        if (typeof item === 'object' && item !== null) return JSON.stringify(item);
+        return String(item);
+      })
+      .join(', ');
+  }
   if (typeof message === 'string') return message;
   // A body without the envelope, such as the readiness 503's `{ status, details }`. It came from
   // JSON.parse, so it always stringifies.

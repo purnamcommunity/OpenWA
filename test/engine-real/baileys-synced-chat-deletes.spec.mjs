@@ -4,6 +4,7 @@
 //  - a deletion of the sync after a link is applied once that sync ends, which Baileys never emits as chats.delete;
 //  - every deletion is dated by the newest message it covered, so a message sent after that one re-creates the chat
 //    however late it is delivered, and a chat used since (a newer message, or a later change) is left listed;
+//  - a chat so re-created keeps the deletion's date as the floor of its messages;
 //  - a mute, archive or deletion made before this device was linked is the account's state, never a change, on the
 //    sync of a collection that ran after the link's own (its key arrived late, or the wait for it timed out), while a
 //    change the event buffer merged with it is still reported.
@@ -56,7 +57,7 @@ async function resync(sock, mutations, { initial = false } = {}) {
     try {
       for (const mutation of mutations) lib.processSyncAction(mutation, sock.ev, sock.user, settings, quiet);
     } finally {
-      sock.ev.emit('openwa.sync-actions.done', {});
+      sock.ev.emit('openwa.sync-actions.done', { initial });
     }
   })();
   await until(() => !sock.ev.isBuffering(), 'the event buffer to flush');
@@ -100,11 +101,30 @@ for (const [path, initial] of [
   test(`${path}: a chat that holds a message newer than the deletion covered stays listed`, async t => {
     const { adapter, sock } = await session(t);
     await deliver(sock, text('M2', COVERED + 60));
+    await until(() => adapter.sessionStore.lastInboundMessage(CHAT) !== null, 'M2 to be recorded');
 
     await resync(sock, [deletion()], { initial });
 
     assert.ok(await listed(adapter));
     assert.equal(adapter.sessionStore.chatDeletedAt(PEER), null);
+  });
+
+  test(`${path}: a message that re-creates a deleted chat leaves the deletion's date as the floor of its messages`, async t => {
+    const states = new FakeChatStateStore();
+    const { adapter, sock } = await session(t, { chatStateStore: states });
+    await deliver(sock, text('M1', COVERED));
+    await until(() => adapter.sessionStore.lastInboundMessage(CHAT) !== null, 'M1 to be recorded');
+    await resync(sock, [deletion()], { initial });
+    assert.equal(await listed(adapter), undefined);
+
+    await deliver(sock, text('M2', COVERED + 30));
+    await until(
+      () => [...states.rows.values()].some(row => row.deletionFloor === COVERED * 1000),
+      'the floor of the deleted chat to be kept',
+    );
+
+    assert.ok(await listed(adapter));
+    assert.equal(adapter.sessionStore.chatDeletedAt(PEER), COVERED * 1000);
   });
 
   test(`${path}: a deletion naming the lid of a chat whose messages are filed under its phone`, async t => {
@@ -131,6 +151,32 @@ for (const [path, initial] of [
     assert.ok(await listed(adapter));
   });
 }
+
+test('the sync after a link weighs its deletions at its own end, not at the end of a resync beside it', async t => {
+  const { adapter, sock } = await session(t);
+  await deliver(sock, text('M1', COVERED));
+  const settings = { accountSettings: sock.authState.creds.accountSettings };
+  let syncLowCollection;
+  const lowCollection = new Promise(resolve => (syncLowCollection = resolve));
+
+  // regular_high (the deletion) syncs, then a resync of another collection ends while the sync after the link still
+  // waits on regular_low, which holds an archive made after the deletion.
+  const syncAfterLink = sock.ev.createBufferedFunction(async () => {
+    try {
+      lib.processSyncAction(deletion(), sock.ev, sock.user, settings, quiet);
+      await lowCollection;
+      lib.processSyncAction(archive(true, DELETED_AT_MS + 1000), sock.ev, sock.user, settings, quiet);
+    } finally {
+      sock.ev.emit('openwa.sync-actions.done', { initial: true });
+    }
+  })();
+  sock.ev.emit('openwa.sync-actions.done', { initial: false });
+  syncLowCollection();
+  await syncAfterLink;
+  await until(() => !sock.ev.isBuffering(), 'the event buffer to flush');
+
+  assert.ok(await listed(adapter));
+});
 
 test('the sync after a link reports no mute or archive its deletions clear', async t => {
   const { adapter, sock, events } = await session(t);

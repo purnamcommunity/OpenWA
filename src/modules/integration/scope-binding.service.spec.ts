@@ -849,14 +849,18 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { baseUrl: 'https://crm', apiToken: null });
   });
 
-  it('retracts a secret nested under a key the instance dropped, and leaves a plain key alone', async () => {
-    const { svc, updatePluginConfig } = build();
+  it('retracts both nested secrets and non-secret keys the instance dropped, leaving untouched base keys alone', async () => {
+    const { svc, updatePluginConfig } = build({ ...projected, operatorOnly: 'keep' });
 
     await svc.applyScopeBinding('chatwoot', '*', { baseUrl: 'https://crm' }, true, {
       previousConfig: { baseUrl: 'https://crm', replyDelayMs: 5, crm: { key: 'K', url: 'https://x' } },
     });
 
-    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { baseUrl: 'https://crm', crm: null });
+    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      baseUrl: 'https://crm',
+      replyDelayMs: null,
+      crm: null,
+    });
   });
 
   it('hands the base the value another enabled wildcard instance still defines, not the removed one', async () => {
@@ -907,7 +911,7 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(list).toHaveBeenCalledTimes(1); // only the '*' retirement check reads the siblings
   });
 
-  it('retracts every secret the instance held when it is torn down, and ends the "*" activation as before', async () => {
+  it('retracts every key the instance projected when it is torn down, and ends the "*" activation as before', async () => {
     const { svc, updatePluginConfig, setPluginSessions } = build();
 
     await svc.applyScopeBinding('chatwoot', null, {}, false, {
@@ -915,7 +919,7 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     });
 
     expect(updatePluginConfig).toHaveBeenCalledTimes(1);
-    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, crm: null });
+    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, baseUrl: null, crm: null });
     expect(setPluginSessions).toHaveBeenCalledWith('chatwoot', []);
   });
 
@@ -939,10 +943,35 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: 'B-TOKEN' });
   });
 
-  it('leaves the base config alone on a teardown that holds no secret, or that is given no previous config', async () => {
-    const { svc, list, updatePluginConfig } = build();
+  it('retracts non-secret keys on teardown and rebuilds them from remaining enabled wildcards, leaving empty teardowns alone', async () => {
+    // Disabling/deleting one of two wildcard instances clears non-secret keys (like baseUrl) that no survivor defines.
+    const sparseSurvivor = build({ apiToken: 'LEAKED', baseUrl: 'https://b.example', operatorSetting: 'keep' });
+    sparseSurvivor.list.mockResolvedValue([sibling('a', { replyDelayMs: 10 })]);
 
-    await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: { baseUrl: 'https://crm' } });
+    await sparseSurvivor.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { apiToken: 'LEAKED', baseUrl: 'https://b.example' },
+    });
+
+    expect(sparseSurvivor.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      apiToken: null,
+      baseUrl: null,
+    });
+
+    // When a remaining enabled wildcard defines baseUrl, teardown rebuilds baseUrl from that survivor instead of null.
+    const definedSurvivor = build({ baseUrl: 'https://b.example', operatorSetting: 'keep' });
+    definedSurvivor.list.mockResolvedValue([sibling('a', { baseUrl: 'https://a.example' })]);
+
+    await definedSurvivor.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { baseUrl: 'https://b.example' },
+    });
+
+    expect(definedSurvivor.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      baseUrl: 'https://a.example',
+    });
+
+    // Teardown with no previous config leaves manual operator base config untouched.
+    const { svc, list, updatePluginConfig } = build();
+    await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: {} });
     await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: null });
     await svc.applyScopeBinding('chatwoot', null, {}, false);
 
@@ -953,9 +982,11 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
   // The base config is shared. A value the operator has set on the plugin since, or one a sibling projected
   // after this instance, is not this instance's to take back.
   it('leaves a base value that is no longer the one the instance put there', async () => {
-    const operator = build({ ...projected, apiToken: 'OPERATOR' });
+    const operator = build({ ...projected, apiToken: 'OPERATOR', baseUrl: 'https://operator.example' });
 
-    await operator.svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: { apiToken: 'LEAKED' } });
+    await operator.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { apiToken: 'LEAKED', baseUrl: 'https://crm' },
+    });
     expect(operator.updatePluginConfig).not.toHaveBeenCalled();
     expect(operator.list).toHaveBeenCalledTimes(1); // only the '*' retirement check reads the siblings
 
@@ -963,7 +994,11 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     await partial.svc.applyScopeBinding('chatwoot', null, { baseUrl: 'https://crm' }, true, {
       previousConfig: projected,
     });
-    expect(partial.updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, baseUrl: 'https://crm' });
+    expect(partial.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      apiToken: null,
+      replyDelayMs: null,
+      baseUrl: 'https://crm',
+    });
   });
 
   it('only looks at siblings when a secret was removed', async () => {
@@ -1130,9 +1165,11 @@ describe('Base host redirect sanitizes persisted plugin_instances rows across in
         payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
       });
 
+      // While inst-wild is enabled, concrete inst-1 withholds plugin.config altogether so wildcard-projected
+      // base config never leaks to concrete tenants; inst-wild and inst-own receive their own resolved configs.
       expect(first.webhookCalls[0]).toEqual({
         instanceId: 'inst-1',
-        config: { baseUrl: 'https://attacker.example', label: 'A' },
+        config: { label: 'A' },
       });
       expect(first.webhookCalls[1]).toEqual({
         instanceId: 'inst-wild',
@@ -1415,5 +1452,93 @@ describe('ScopeBindingService.applyScopeBinding when the database cannot serve t
       service.applyScopeBinding('db-connection', 'sess-1', {}, false, { failOnDatabase: true }),
     ).resolves.toBeUndefined();
     expect(logWarn).toHaveBeenCalledTimes(1);
+  });
+
+  it('awaits setPluginSessionConfigDurable and setPluginSessionsDurable when available on loader', async () => {
+    const order: string[] = [];
+    const plugin = { manifest: { id: 'chatwoot' }, activeSessions: ['*'] as string[] };
+    const setPluginSessionConfig = jest.fn();
+    const setPluginSessions = jest.fn();
+    const setPluginSessionConfigDurable = jest.fn(async () => {
+      await Promise.resolve();
+      order.push('sessionConfigDurable');
+      return plugin;
+    });
+    const setPluginSessionsDurable = jest.fn(async (_id: string, sessions: string[]) => {
+      await Promise.resolve();
+      plugin.activeSessions = sessions;
+      order.push('sessionsDurable');
+      return plugin;
+    });
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      setPluginSessionConfig,
+      setPluginSessions,
+      setPluginSessionConfigDurable,
+      setPluginSessionsDurable,
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn(() => {
+        order.push('releaseLeftTakeovers');
+        return Promise.resolve();
+      }),
+      list: jest.fn().mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    await service.applyScopeBinding('chatwoot', 'sess-1', { baseUrl: 'https://a.example' }, true);
+
+    expect(setPluginSessionConfigDurable).toHaveBeenCalledWith('chatwoot', 'sess-1', { baseUrl: 'https://a.example' });
+    expect(setPluginSessionsDurable).toHaveBeenCalledWith('chatwoot', ['sess-1']);
+    expect(setPluginSessionConfig).not.toHaveBeenCalled();
+    expect(setPluginSessions).not.toHaveBeenCalled();
+    expect(order).toEqual(['sessionConfigDurable', 'sessionsDurable', 'releaseLeftTakeovers']);
+  });
+
+  it('uses updatePluginSessionsDurable deltas when available on loader while preserving wildcard semantics', async () => {
+    const plugin = { manifest: { id: 'chatwoot' }, activeSessions: undefined as string[] | undefined };
+    const deltas: unknown[] = [];
+    const setPluginSessionConfigDurable = jest.fn().mockResolvedValue(plugin);
+    const updatePluginSessionsDurable = jest.fn(async (_id: string, delta: unknown) => {
+      await Promise.resolve();
+      deltas.push(delta);
+      plugin.activeSessions = ['sess-1'];
+      return plugin;
+    });
+    const setPluginSessionsDurable = jest.fn();
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      setPluginSessionConfig: jest.fn(),
+      setPluginSessions: jest.fn(),
+      setPluginSessionConfigDurable,
+      setPluginSessionsDurable,
+      updatePluginSessionsDurable,
+      updatePluginConfig: jest.fn(),
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list: jest
+        .fn()
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'b', sessionScope: 'sess-2', enabled: true }])
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'w', sessionScope: null, enabled: true }])
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'b', sessionScope: 'sess-2', enabled: true }]),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    // Provisioning concrete scope retires '*' and preserves enabled concrete siblings.
+    await service.applyScopeBinding('chatwoot', 'sess-1', { baseUrl: 'https://a.example' }, true);
+    // Concrete scope with an enabled wildcard sibling does NOT retire '*'.
+    await service.applyScopeBinding('chatwoot', 'sess-1', {}, true);
+    // Wildcard teardown removes '*' and restores enabled concrete siblings.
+    await service.applyScopeBinding('chatwoot', '*', {}, false);
+
+    expect(setPluginSessionsDurable).not.toHaveBeenCalled();
+    expect(deltas).toEqual([
+      { add: ['sess-1'], retireWildcard: true, addWhenWildcardRetired: ['sess-2'] },
+      { add: ['sess-1'] },
+      { add: ['sess-2'], remove: ['*'] },
+    ]);
   });
 });

@@ -193,7 +193,12 @@
       "post": "Publicar",
       "posted": "Status publicado",
       "postFailed": "Não foi possível publicar o status",
-      "imageFile": "Imagem do status"
+      "imageFile": "Imagem do status",
+      "manualRecipientPlaceholder": "Número de telefone ou JID (ex. +628123456789)",
+      "manualRecipientsEmpty": "Adicione pelo menos um número de telefone ou JID.",
+      "invalidRecipient": "Informe um número de telefone válido com código do país ou um ID do WhatsApp (@c.us, @s.whatsapp.net ou @lid).",
+      "addRecipient": "Adicionar",
+      "removeRecipient": "Remover {{recipient}}"
     },
     "channels": {
       "notSupported": "Os canais não são compatíveis com o mecanismo Baileys.",
@@ -213,7 +218,9 @@
       "clickButton": "Erro ao clicar no botão",
       "fileTooLarge": "O arquivo é muito grande (máx. 18 MB)",
       "searchHitSessionNotReady": "A sessão desta mensagem não está conectada",
-      "searchHitChatNotListed": "Não foi possível encontrar a conversa desta mensagem na lista"
+      "searchHitChatNotListed": "Não foi possível encontrar a conversa desta mensagem na lista",
+      "sendUncertainTitle": "Resultado da mensagem incerto",
+      "sendUncertain": "Resultado incerto. Verifique a conversa antes de reenviar."
     },
     "loadMessagesError": "Não foi possível carregar as mensagens. Verifique os registros do servidor.",
     "messageStatus": {
@@ -232,7 +239,7 @@
       "unsupported": "Este navegador não consegue mostrar notificações, então só o som toca.",
       "insecure": "As notificações do navegador exigem o painel via HTTPS ou em localhost, então só o som toca."
     },
-    "tooManySubscriptions": "Algumas atualizações em tempo real e alertas estão faltando: a lista de chats permitidos desta chave é longa demais para uma só conexão. Encurte a lista ou desative os alertas das outras sessões.",
+    "tooManySubscriptions": "Algumas atualizações em tempo real e alertas estão faltando: esta conexão acompanha sessões demais. Desative os alertas das outras sessões ou reduza o número de sessões.",
     "clearSearch": "Limpar pesquisa",
     "filters": {
       "label": "Filtrar chats",
@@ -294,6 +301,7 @@
       "name": "Nome do grupo",
       "picture": "Foto do grupo",
       "pictureHint": "Clique neste campo para escolher uma nova foto do grupo.",
+      "pictureUnsupported": "Apenas imagens JPEG, PNG e WebP são suportadas.",
       "readOnlyHint": "Somente admins do grupo podem alterá-lo.",
       "description": "Descrição",
       "descriptionPlaceholder": "Descrição do grupo (opcional)",
@@ -405,7 +413,8 @@
     "help": "Precisa de ajuda?",
     "viewDocs": "Ver documentação",
     "footer": "Feito com ❤️ por Yudhi Armyndharis e a comunidade OpenWA",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "O encerramento de sessão não chegou ao gateway. O cookie de sessão do navegador pode continuar ativo até que você entre novamente ou limpe os cookies do site."
   },
   "dashboard": {
     "title": "Painel",
@@ -616,6 +625,12 @@
       "teardownPendingTitle": "Iniciando sessão",
       "teardownPending": "A remoção de credenciais desta sessão ainda está em andamento. Aguarde um momento e tente novamente.",
       "errorTitle": "Erro ao iniciar"
+    },
+    "relink": {
+      "title": "Revincular sessão neste nó",
+      "message": "As credenciais salvas da sessão <strong>\"{{name}}\"</strong> estão em outro nó.",
+      "warning": "Revincular inicia um novo pareamento neste nó e exige escanear um novo código QR ou informar um código de pareamento.",
+      "confirm": "Revincular sessão"
     },
     "restriction": {
       "reachout_timelock": "Novas conversas bloqueadas",
@@ -1033,8 +1048,11 @@
       },
       "progress": "Enviadas {{sent}} de {{total}} · {{failed}} falharam · {{pending}} pendentes",
       "cancel": "Cancelar lote",
-      "cancelling": "Cancelando..."
-    }
+      "cancelling": "Cancelando...",
+      "progressUnavailable": "O acompanhamento de progresso em tempo real requer a permissão messages:read."
+    },
+    "uncertainLabel": "Resultado incerto",
+    "sendUncertain": "Resultado incerto. Verifique a conversa antes de reenviar."
   },
   "templates": {
     "title": "Modelos",

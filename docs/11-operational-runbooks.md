@@ -448,10 +448,11 @@ curl -H "X-API-Key: $ADMIN_API_KEY" \
 | `baileys_inbound_kept_behind`     | A later edit or reaction of that message is kept behind it, so the older one cannot undo it.                                                                                       | None; it lands after the kept one.                                                                                                         |
 | `message_inbound_lost`            | A kept edit, reaction, vote or RSVP of those was given up (`reason`); it is lost.                                                                                                  | Make the change again where it matters.                                                                                                    |
 | `message_copy_lost`               | A kept Baileys copy of a message was given up (`reason`); later changes of it cannot be read.                                                                                      | Its later edits, reactions, votes and RSVPs are dropped as unreadable.                                                                     |
-| `baileys_copy_change_kept`        | A delete or edit of a Baileys copy of a message is kept until the copy can be changed.                                                                                             | Restore the database; a delete is applied before anything reads the copy again.                                                            |
+| `baileys_copy_change_kept`        | A delete or edit of a Baileys copy of a message, or the server id of a channel post, is kept until the copy can be changed.                                                        | Restore the database; a delete is applied before anything reads the copy again.                                                            |
 | `message_copy_blank_lost`         | A kept delete of a Baileys copy was given up (`reason`): the deleted text may survive in the copy.                                                                                 | A quote, forward or decryption retry of the message may carry the deleted text.                                                            |
 | `message_copy_edit_lost`          | A kept edit of a Baileys copy was given up (`reason`): the copy keeps the text from before it.                                                                                     | A quote or forward of the message carries the old text.                                                                                    |
 | `message_copy_remove_lost`        | A kept removal of a copy a conflicting delivery left was given up (`reason`); the copy stays.                                                                                      | Changes of the real message are judged against that copy; a quote or forward carries it.                                                   |
+| `message_copy_server_id_lost`     | A kept server id of a channel post was given up (`reason`): the stored copy of the post names none.                                                                                | A delete of the post for everyone is refused once the session's engine is built again, as after a stop and start, or the gateway restarts. |
 | `baileys_clear_retry_failed`      | A clear of what an unlinked Baileys account left in its stores failed again; it stays kept.                                                                                        | Restore the database; until it lands, the old rows read as absent.                                                                         |
 | `message_store_wipe_lost`         | A kept clear of an unlinked account's stores was given up: its messages and chat states remain.                                                                                    | Delete and recreate the session, or clear the rows by hand.                                                                                |
 | `status_ingest_kept`              | A received status (story) is kept until the database can store it; it is announced then.                                                                                           | Restore the database.                                                                                                                      |
@@ -642,9 +643,9 @@ git pull
 docker compose build openwa-api
 
 # 7. Run database migrations (if any)
-# Use migration:run:prod in the production image — `migration:run` needs ts-node + the TS
-# source, and the image ships neither: it holds the compiled dist/ only.
-docker compose run --rm openwa-api npm run migration:run:prod
+# Use `node --run migration:run:prod` in the production image: `migration:run` needs ts-node and
+# the TS source, and the production image strips global npm and holds the compiled dist/ only.
+docker compose run --rm openwa-api node --run migration:run:prod
 
 # 8. Start services
 docker compose up -d
@@ -791,7 +792,7 @@ curl -H "X-API-Key: $API_KEY" http://localhost:2785/api/health
 ```
 
 > Restoring `sessions/` is required, not optional, when the rollback crosses a browser major upgrade (on
-> amd64, 0.23.5 moved Chrome for Testing from 146 to 153, 0.26.0 moves it to 156, 0.29.0 moves it to 157 and 0.31.0 moves it to 158; arm64
+> amd64, 0.23.5 moved Chrome for Testing from 146 to 153, 0.26.0 moves it to 156, 0.29.0 moves it to 157, 0.31.0 moves it to 158 and 0.37.0 moves it to 159; arm64
 > runs the chromium Debian shipped when each image was built; a source install without
 > `PUPPETEER_EXECUTABLE_PATH` runs the Chrome Puppeteer downloads, which moved from 156 to 157 with Puppeteer
 > 25.17.0 and from 157 to 158 with Puppeteer 25.19.0), and the backup must predate the first start
@@ -831,8 +832,8 @@ curl -H "X-API-Key: $API_KEY" http://localhost:2785/api/health
 **Impact:** The databases are snapshotted consistently online (`sqlite3 .backup`, `pg_dump`). With
 the default `SQLITE_JOURNAL_MODE=WAL`, `sqlite3 .backup` captures both the base `.sqlite` file and
 any uncheckpointed `-wal` transactions consistently without blocking concurrent writers; under
-`SQLITE_JOURNAL_MODE=DELETE` (rollback-journal mode), each SQLite file (`main.sqlite` on every
-deployment, plus the data database with `DATABASE_TYPE=sqlite`) is copied under a read lock, so an
+`SQLITE_JOURNAL_MODE=DELETE` (rollback-journal mode), each SQLite file (`main.sqlite` when
+`MAIN_DATABASE_TYPE=sqlite`, plus the data database when `DATABASE_TYPE=sqlite`) is copied under a read lock, so an
 app write waits up to the 30 s busy timeout (blocking the synchronous SQLite driver on the event
 loop). If the `sqlite3` CLI is unavailable on the backup host and a non-empty `-wal` sidecar exists,
 `scripts/backup.sh` refuses to run rather than silently dropping uncheckpointed WAL transactions:
@@ -859,7 +860,14 @@ User-managed files outside that list (for example the project-level `.env`) must
 
 ```bash
 # scripts/backup.sh captures:
-#   - main.sqlite   — auth (API keys) + audit log   (ALWAYS SQLite; MAIN_DATABASE_NAME, default ./data/main.sqlite)
+#   - main.sqlite   - auth (API keys), audit log, and plugin state
+#                     (when MAIN_DATABASE_TYPE=sqlite, default: MAIN_DATABASE_NAME / ./data/main.sqlite;
+#                     omitted when MAIN_DATABASE_TYPE=postgres, where it is captured by pg_dump when
+#                     sharing the same PostgreSQL host/port/database/schema as DATABASE_TYPE=postgres.
+#                     When MAIN_DATABASE_TYPE=postgres targets a separate host/port/database/schema or
+#                     DATABASE_TYPE is sqlite, scripts/backup.sh exits non-zero rather than silently
+#                     creating an archive without main state; dump the main PostgreSQL target separately,
+#                     or pass --allow-partial / OPENWA_BACKUP_ALLOW_PARTIAL=1 to opt into a partial archive)
 #   - openwa.sqlite — user data                      (DATABASE_NAME, default ./data/openwa.sqlite;
 #                                                     or a pg_dump when DATABASE_TYPE=postgres; a
 #                                                     POSTGRES_SCHEMA other than public is dumped
@@ -1026,8 +1034,10 @@ OPENWA_DATA_DIR=/srv/openwa/data \
 **Verification:**
 
 ```bash
-# The archive MUST contain main.sqlite, the configured data store, and the auth directory for the
-# selected engine (sessions/ for whatsapp-web.js or baileys/ for Baileys). Lists the newest archive.
+# The archive MUST contain main.sqlite (when MAIN_DATABASE_TYPE=sqlite; omitted when
+# MAIN_DATABASE_TYPE=postgres), the configured data store (openwa.sqlite or database.sql), and
+# the auth directory for the selected engine (sessions/ for whatsapp-web.js or baileys/ for Baileys).
+# Lists the newest archive.
 tar -tzf "$(ls -t ./backups/openwa-backup-*.tar.gz | head -n 1)"
 ```
 
@@ -1051,13 +1061,22 @@ tar -tzf "$(ls -t ./backups/openwa-backup-*.tar.gz | head -n 1)"
 
 **Steps:**
 
-Use the repo's `scripts/restore.sh`. It restores `main.sqlite` (auth/audit) and a SQLite data store;
-for PostgreSQL it stages `database.sql` for the explicit import below. An archive that holds the SQLite
-data store is refused, before anything is written, while `DATABASE_TYPE` is `postgres`: restore it into a
-SQLite install, then move that install as [14.3](./14-migration-guide.md#143-database-migration-sqlite--postgresql)
-shows. It also restores whatsapp-web.js/Baileys auth state, local media, plugins, and generated
-secret/config files, all as the archive holds them, so restore only archives you made. It snapshots the
-current data dir first so a bad restore can be undone. When it replaces the SQLite data store or stages
+Use the repo's `scripts/restore.sh`. It restores `main.sqlite` (auth/audit, when present in the archive
+under `MAIN_DATABASE_TYPE=sqlite`; omitted when `MAIN_DATABASE_TYPE=postgres`) and a SQLite data store;
+for PostgreSQL it stages `database.sql` for the explicit import below (covering both data and main
+tables when they share PostgreSQL, or only the data target when `MAIN_DATABASE_TYPE=postgres` points at
+a separate host, database, or non-public schema, which must be restored separately). An archive that
+holds `main.sqlite` is refused, before anything is written, while `MAIN_DATABASE_TYPE` is `postgres`
+(switch `MAIN_DATABASE_TYPE` back to `sqlite` first if you intend to restore `main.sqlite`). Likewise,
+an archive that holds the SQLite data store (`openwa.sqlite`) is refused, before anything is written,
+while `DATABASE_TYPE` is `postgres`: restore it into a SQLite install, then move that install as
+[14.3](./14-migration-guide.md#143-database-migration-sqlite--postgresql) shows. It also restores
+whatsapp-web.js/Baileys auth state, local media, plugins, and generated secret/config files, all as the
+archive holds them, so restore only archives you made. It snapshots the
+current data dir first so a bad restore can be undone. SQLite targets are staged to a sibling
+`.restore-tmp` file and atomically renamed into place so an interrupted copy cannot leave a partial
+database, and an `ERR` trap during apply reports the non-zero exit along with the pre-restore safety
+snapshot directory if an apply step fails part-way. When it replaces the SQLite data store or stages
 `database.sql`, it moves the recovery journal (`RECOVERY_JOURNAL_PATH`, default `./data/recovery-journal.jsonl`)
 aside to `recovery-journal.jsonl.pre-restore-<ts>` beside it and prints where: what the stopped app kept to
 retry or to hand to plugins belongs to the data store it replaced, and the restored app starts without it. Read
@@ -1180,6 +1199,7 @@ curl -s -X POST -H "X-API-Key: <an-existing-key>" http://localhost:2785/api/auth
 >     runAsUser: 997
 >     runAsGroup: 997
 >     fsGroup: 997
+>     fsGroupChangePolicy: OnRootMismatch
 >     seccompProfile: { type: RuntimeDefault }
 >   containers:
 >     - name: restore
@@ -1250,6 +1270,48 @@ curl -H "X-API-Key: $API_KEY" \
 curl -H "X-API-Key: $API_KEY" \
   "http://localhost:2785/api/sessions/{sessionId}/messages?limit=1"
 ```
+
+---
+
+### Runbook: Migrate Main Database (SQLite to PostgreSQL)
+
+**Trigger:** Moving an existing SQLite `main.sqlite` deployment onto `MAIN_DATABASE_TYPE=postgres` (for example before enabling multi-replica HA).
+
+**Impact:** Downtime during the cutover window; existing API keys, audit logs, plugin registry entries, and per-plugin KV data stay intact when `API_KEY_PEPPER` is preserved.
+
+**Prerequisites:**
+
+- Backup of `main.sqlite` and `<dataDir>/plugins/`
+- Reachable PostgreSQL database for `main` (`MAIN_DATABASE_TYPE=postgres` plus `MAIN_DATABASE_*` or inherited `DATABASE_*` connection variables)
+- The same `API_KEY_PEPPER` value configured for the PostgreSQL environment (changing or dropping the pepper invalidates every migrated API key hash)
+
+**Steps:**
+
+1. Stop the OpenWA instance so `main.sqlite` and local plugin files are quiescent.
+2. Run the idempotent migration helper (`ON CONFLICT DO NOTHING` on every table; safe to re-run):
+
+```bash
+# Source install (TypeScript CLI)
+MAIN_DATABASE_TYPE=postgres npm run migrate:main-to-postgres
+
+# Container image / production build (no ts-node or npm required)
+docker compose run --rm --no-deps -e MAIN_DATABASE_TYPE=postgres openwa-api \
+  node --run migrate:main-to-postgres:prod
+
+# Direct compiled invocation with explicit paths
+node dist/database/migrate-main-sqlite-to-postgres.js \
+  --sqlite /app/data/main.sqlite \
+  --data-dir /app/data
+```
+
+Flags and path overrides:
+
+- `--sqlite <path>` overrides the source SQLite path (defaults to `MAIN_SQLITE_PATH`, then `./data/main.sqlite`).
+- `--data-dir <path>` overrides the root holding `plugins/registry.json` and `plugins/<id>/key-*.json` (defaults to `PLUGIN_STATE_DIR`, then `./data`).
+- Re-running the helper skips already-present rows cleanly (`inserted=0, skipped=N`) and prints per-table counts for `api_keys`, `audit_logs`, `plugin_registry`, and `plugin_kv`.
+- Keep the exact same `API_KEY_PEPPER` value when switching to PostgreSQL so migrated key hashes continue authenticating.
+
+3. Start OpenWA with `MAIN_DATABASE_TYPE=postgres` (and matching `API_KEY_PEPPER`), then verify an existing API key with `POST /api/auth/validate`.
 
 ---
 

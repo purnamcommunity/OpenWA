@@ -96,6 +96,16 @@ export interface MessageBatchRow {
   completed_at: string | null;
 }
 
+export interface MessageBatchResultRow {
+  batchDbId: string;
+  itemIndex: number;
+  chatId: string;
+  status: string;
+  messageId: string | null;
+  error: string | null;
+  sentAt: string | null;
+}
+
 // templates + baileys_stored_messages both FK sessions ON DELETE CASCADE, so import's
 // `DELETE FROM sessions` wipes them; they must be exported and re-inserted or the documented
 // backup flow loses them permanently.
@@ -141,6 +151,9 @@ export interface ChatStateRow {
   observed?: string | null;
   // Epoch ms WhatsApp deleted the chat; absent from an archive taken before the column existed.
   deletedAt?: number | null;
+  // Epoch ms of a deletion a message has since re-created the chat of; absent from an archive taken before the
+  // column existed.
+  deletionFloor?: number | null;
   updatedAt: string;
 }
 
@@ -290,6 +303,7 @@ export interface MigrationTables {
   webhooks: WebhookRow[];
   messages: MessageRow[];
   messageBatches: MessageBatchRow[];
+  messageBatchResults: MessageBatchResultRow[];
   templates: TemplateRow[];
   baileysStoredMessages: BaileysStoredMessageRow[];
   lidMappings: LidMappingRow[];

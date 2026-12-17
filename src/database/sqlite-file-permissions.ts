@@ -60,12 +60,12 @@ export function tightenSqliteFilePermissions(paths: string[], warn: (message: st
 }
 
 /**
- * Applies the tightening to the two bundled SQLite databases once every DataSource has initialized.
- * The DataSources initialize eagerly inside their provider factories (before any lifecycle hook
- * runs), and Nest runs every onModuleInit before any onApplicationBootstrap, so both files exist by
- * the time this hook fires. The main connection is always SQLite; the data connection mirrors the
- * app.module factory's own branch (everything except postgres is the sqlite path; env.validation
- * confines DATABASE_TYPE to those two).
+ * Applies the tightening to whichever bundled SQLite databases are active once every DataSource
+ * has initialized. The DataSources initialize eagerly inside their provider factories (before any
+ * lifecycle hook runs), and Nest runs every onModuleInit before any onApplicationBootstrap, so any
+ * SQLite files exist by the time this hook fires. Both the main and data connections mirror their
+ * app.module factory branches (skipping PostgreSQL when MAIN_DATABASE_TYPE=postgres or
+ * DATABASE_TYPE=postgres; env.validation confines each to sqlite or postgres).
  */
 @Injectable()
 export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeApplicationShutdown {
@@ -83,7 +83,10 @@ export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeAppl
   }
 
   onApplicationBootstrap(): void {
-    const paths: string[] = [this.config.get<string>('database.database', './data/main.sqlite')];
+    const paths: string[] = [];
+    if (this.config.get<string>('database.type', 'sqlite') !== 'postgres') {
+      paths.push(this.config.get<string>('database.database', './data/main.sqlite'));
+    }
     if (this.config.get<string>('dataDatabase.type', 'sqlite') !== 'postgres') {
       paths.push(this.config.get<string>('dataDatabase.database', './data/openwa.sqlite'));
     }

@@ -301,7 +301,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 
 	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
 	if err != nil {
-		return nil, "", fmt.Errorf("openwa: building request: %w", err)
+		return nil, "", fmt.Errorf("openwa: building request: %w", sanitizeURLErrorWithRawURL(err, c.baseURL+path))
 	}
 	// Merged into the parsed URL: appended to the string, the values would land inside a fragment.
 	if len(query) > 0 {
@@ -309,6 +309,10 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 			req.URL.RawQuery += "&"
 		}
 		req.URL.RawQuery += query.Encode()
+	}
+	rawURL := ""
+	if req.URL != nil {
+		rawURL = req.URL.String()
 	}
 	// Read through the request: NewRequestWithContext has just refused a nil ctx, which ctx.Value would panic on.
 	if key, hasKey := req.Context().Value(idempotencyContextKey{}).(string); hasKey {
@@ -330,15 +334,17 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		err = sanitizeURLErrorWithRawURL(err, rawURL)
 		if isTimeout(err) {
 			return nil, "", c.timeoutErr(ctx, err)
 		}
-		return nil, "", fmt.Errorf("openwa: %s %s: %w", method, path, err)
+		return nil, "", fmt.Errorf("openwa: %s %s: %w", method, sanitizePath(path), err)
 	}
 	defer resp.Body.Close()
 
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
+		err = sanitizeURLErrorWithRawURL(err, rawURL)
 		if isTimeout(err) {
 			return nil, "", c.timeoutErr(ctx, err)
 		}
@@ -347,7 +353,7 @@ func (c *Client) doRaw(ctx context.Context, method, path string, query url.Value
 
 	// Any non-2xx (including an unfollowed 3xx or a final 1xx) is an error.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", parseAPIError(resp.StatusCode, data, method+" "+path, resp.Header)
+		return nil, "", parseAPIError(resp.StatusCode, data, method+" "+sanitizePath(path), resp.Header)
 	}
 	return data, resp.Header.Get("Content-Type"), nil
 }
@@ -363,14 +369,10 @@ func (c *Client) timeoutErr(ctx context.Context, err error) *TimeoutError {
 }
 
 func isTimeout(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errorMatchesTarget(err, context.DeadlineExceeded) {
 		return true
 	}
-	var timeouter interface{ Timeout() bool }
-	if errors.As(err, &timeouter) {
-		return timeouter.Timeout()
-	}
-	return false
+	return hasTimeoutError(err)
 }
 
 // pathEscape percent-encodes a single path segment so a value containing "/",
@@ -398,22 +400,23 @@ var slashFolder = strings.NewReplacer("%2f", "/", "%2F", "/", "%5c", "/", "%5C",
 // path segments.
 func checkPathSegments(path string, allowEmpty bool) error {
 	if !strings.HasPrefix(path, "/") {
-		return fmt.Errorf("openwa: path must begin with \"/\": %q", path)
+		safe := sanitizePath(path)
+		if strings.Contains(path, "://") {
+			safe = redactRawURL(path)
+		}
+		return fmt.Errorf("openwa: path must begin with \"/\": %q", safe)
 	}
-	p := path
-	if i := strings.IndexAny(p, "?#"); i >= 0 {
-		p = p[:i]
-	}
+	p := sanitizePath(path)
 	for _, seg := range strings.Split(p, "/")[1:] {
 		if seg == "" {
 			if !allowEmpty {
-				return fmt.Errorf("openwa: empty path segment in %q", path)
+				return fmt.Errorf("openwa: empty path segment in %q", p)
 			}
 			continue
 		}
 		for _, part := range strings.Split(slashFolder.Replace(seg), "/") {
 			if dots := dotFolder.Replace(part); dots == "." || dots == ".." {
-				return fmt.Errorf("openwa: dot path segment in %q", path)
+				return fmt.Errorf("openwa: dot path segment in %q", p)
 			}
 		}
 	}

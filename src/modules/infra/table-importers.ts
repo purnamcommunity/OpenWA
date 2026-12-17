@@ -3,6 +3,7 @@ import { NulFreeTransformer } from '../../common/transformers/nul-free.transform
 import { isSafeSessionName } from '../../common/utils/path-safety';
 import { SECRET_SENTINEL } from '../plugins/redact-config';
 import { MAX_SESSION_ID_LENGTH } from '../session/session-id.pipe';
+import { sanitizeSessionPushName } from '../session/push-name.util';
 import { collectFilterErrors } from '../webhook/filters/filter-validation';
 import type {
   MigrationTables,
@@ -10,6 +11,7 @@ import type {
   WebhookRow,
   MessageRow,
   MessageBatchRow,
+  MessageBatchResultRow,
   TemplateRow,
   BaileysStoredMessageRow,
   LidMappingRow,
@@ -114,7 +116,8 @@ export function isRedactedPluginSecret(secret: unknown): boolean {
 /** Apply the terminal index's keeper order to archives created before that index existed. */
 export function deduplicateArchivedWebhookFailures(rows: WebhookDeliveryFailureRow[]): WebhookDeliveryFailureRow[] {
   const owners = new Map<string, WebhookDeliveryFailureRow>();
-  const identity = (row: WebhookDeliveryFailureRow): string => JSON.stringify([row.webhookId, row.idempotencyKey]);
+  const identity = (row: WebhookDeliveryFailureRow): string =>
+    JSON.stringify([row.webhookId, row.idempotencyKey, row.event]);
   // SQLite's zone-less datetime strings represent UTC, just like PostgreSQL's explicit UTC exports.
   const timestamp = (value: string): number =>
     new Date(
@@ -194,7 +197,7 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
       session.name,
       session.status,
       session.phone,
-      nulFree(session.pushName),
+      sanitizeSessionPushName(session.pushName),
       nulFree(typeof session.config === 'string' ? session.config : JSON.stringify(session.config || {})),
       nulFree(session.proxyUrl),
       nulFree(session.proxyType),
@@ -324,6 +327,24 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
     ],
   }),
 
+  // Import message batch item results (optional; FK -> message_batches, restored above)
+  defineTableImporter({
+    key: 'messageBatchResults',
+    label: 'message batch result',
+    sql: `INSERT INTO message_batch_results ("batchDbId", "itemIndex", "chatId", status, "messageId", error, "sentAt")
+               VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    id: (row: MessageBatchResultRow) => `${row.batchDbId}/${row.itemIndex}`,
+    map: (row: MessageBatchResultRow) => [
+      row.batchDbId,
+      row.itemIndex,
+      row.chatId,
+      row.status,
+      row.messageId ?? null,
+      nulFree(row.error ?? null),
+      row.sentAt ?? null,
+    ],
+  }),
+
   // Import templates (optional; FK -> sessions, restored above)
   defineTableImporter({
     key: 'templates',
@@ -387,7 +408,7 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
   defineTableImporter({
     key: 'chatStates',
     label: 'chat state',
-    sql: `INSERT INTO chat_states ("sessionId", "chatId", "muteEndTime", archived, pinned, observed, "deletedAt", "updatedAt") VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+    sql: `INSERT INTO chat_states ("sessionId", "chatId", "muteEndTime", archived, pinned, observed, "deletedAt", "deletionFloor", "updatedAt") VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
     id: (cs: ChatStateRow) => `${cs.sessionId}/${cs.chatId}`,
     map: (cs: ChatStateRow) => [
       cs.sessionId,
@@ -397,6 +418,7 @@ export const TABLE_IMPORTERS: AnyTableImporter[] = [
       cs.pinned,
       cs.observed ?? null,
       cs.deletedAt ?? null,
+      cs.deletionFloor ?? null,
       cs.updatedAt,
     ],
   }),
@@ -635,6 +657,7 @@ const EXPECTED_TABLE_KEYS: ReadonlyArray<keyof MigrationTables> = [
   'webhooks',
   'messages',
   'messageBatches',
+  'messageBatchResults',
   'templates',
   'baileysStoredMessages',
   'lidMappings',

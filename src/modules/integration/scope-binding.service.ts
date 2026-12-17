@@ -5,21 +5,20 @@ import { Repository } from 'typeorm';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 import { AuditService } from '../audit/audit.service';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
+import { applyPluginSessionsDelta, type PluginSessionsDelta } from '../../core/plugins/plugin-storage.service';
 import { recordsBinding, sessionScopeKey } from '../../core/plugins/plugin-activation';
-import { PluginInstanceSanitizationError, updatePluginConfigDurable } from '../../core/plugins/plugin-lifecycle';
+import {
+  PluginInstanceSanitizationError,
+  type PluginConfigInput,
+  updatePluginConfigDurable,
+} from '../../core/plugins/plugin-lifecycle';
 import { Session } from '../session/entities/session.entity';
 import { PluginInstanceService } from './plugin-instance.service';
 import { PluginInstance } from './entities/plugin-instance.entity';
-import type { PluginConfigField } from '../../core/plugins/plugin.interfaces';
 import { createLogger } from '../../common/services/logger.service';
 import { isDatabaseError } from '../../common/utils/db-errors';
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import { KeyedAsyncLock } from './ordering-lock';
-
-/** Whether a config field is a secret, or holds one at any depth. */
-const holdsSecret = (field: PluginConfigField | undefined): boolean =>
-  !!field &&
-  (field.secret === true || Object.values(field.properties ?? {}).some(holdsSecret) || holdsSecret(field.items));
 
 const isDefined = (value: unknown): boolean => value != null && value !== '';
 
@@ -319,8 +318,8 @@ export class ScopeBindingService implements OnApplicationBootstrap {
    * path only ever ADDS the row's scope; it removes nothing.
    *
    * `previousConfig` is what an enabled wildcard instance contributed to the base config before the change
-   * being applied. The base config merges, so a secret that the instance no longer defines (activation) or
-   * no longer contributes at all (teardown) would otherwise stay in it; see retractedSecrets.
+   * being applied. The base config merges, so keys that the instance no longer defines (activation) or
+   * no longer contributes at all (teardown) would otherwise stay in it; see retractedBaseKeys.
    *
    * A session the change takes the plugin off has its takeovers handed back unless an instance still binds it:
    * see PluginInstanceService.releaseLeftTakeovers.
@@ -368,10 +367,40 @@ export class ScopeBindingService implements OnApplicationBootstrap {
   }
 
   /** Run the plugin on `sessions`, answering what that replaced, read in the same step as the write. */
-  private activate(pluginId: string, sessions: string[]): ActivationChange {
+  private async activate(pluginId: string, sessions: string[]): Promise<ActivationChange> {
     const from = this.loader.getPlugin(pluginId)?.activeSessions;
-    this.loader.setPluginSessions(pluginId, sessions);
+    if (this.loader.setPluginSessionsDurable) {
+      await this.loader.setPluginSessionsDurable(pluginId, sessions);
+    } else {
+      this.loader.setPluginSessions(pluginId, sessions);
+    }
     return { from, to: sessions };
+  }
+
+  /** Atomically apply a per-session activation delta, falling back to full-list activation on minimal mocks. */
+  private async activateDelta(
+    pluginId: string,
+    delta: PluginSessionsDelta,
+    fallback?: (current: string[] | undefined) => string[],
+  ): Promise<ActivationChange> {
+    const from = this.loader.getPlugin(pluginId)?.activeSessions;
+    if (this.loader.updatePluginSessionsDurable) {
+      const updated = await this.loader.updatePluginSessionsDurable(pluginId, delta);
+      return { from, to: updated.activeSessions ?? [] };
+    }
+    return this.activate(pluginId, fallback ? fallback(from) : applyPluginSessionsDelta(from, delta));
+  }
+
+  private async writeSessionConfig(
+    pluginId: string,
+    sessionId: string,
+    config: Record<string, unknown>,
+  ): Promise<void> {
+    if (this.loader.setPluginSessionConfigDurable) {
+      await this.loader.setPluginSessionConfigDurable(pluginId, sessionId, config);
+    } else {
+      this.loader.setPluginSessionConfig(pluginId, sessionId, config);
+    }
   }
 
   private async bindScope(
@@ -400,29 +429,38 @@ export class ScopeBindingService implements OnApplicationBootstrap {
         // enabled instance still binds a wildcard/null scope — otherwise disabling/deleting a wildcard
         // instance would leave the plugin firing on every session with stale config.
         if (activate) {
-          await this.updateBaseConfig(pluginId, {
-            ...(await this.retractedSecrets(pluginId, config, opts.previousConfig)),
-            ...config,
-          });
-          return globalPlugin ? undefined : this.activate(pluginId, ['*']);
+          const retracted = await this.retractedBaseKeys(pluginId, config, opts.previousConfig);
+          await this.updateBaseConfig(
+            pluginId,
+            Object.keys(retracted).length > 0
+              ? current => ({
+                  ...this.filterRetractedForCurrentConfig(retracted, opts.previousConfig, current.config),
+                  ...config,
+                })
+              : config,
+          );
+          return globalPlugin ? undefined : await this.activate(pluginId, ['*']);
         }
         // One read of the instances serves the retraction and the activation, before either changes anything.
         const rows = globalPlugin ? [] : await this.instances.list(pluginId);
-        const retracted = await this.retractedSecrets(
+        const retracted = await this.retractedBaseKeys(
           pluginId,
           {},
           opts.previousConfig,
           globalPlugin ? undefined : rows,
         );
-        if (Object.keys(retracted).length > 0) await this.updateBaseConfig(pluginId, retracted);
+        if (Object.keys(retracted).length > 0) {
+          await this.updateBaseConfig(pluginId, current =>
+            this.filterRetractedForCurrentConfig(retracted, opts.previousConfig, current.config),
+          );
+        }
         if (globalPlugin) return;
         const anyWildcardLeft = rows.some(i => i.enabled && (!i.sessionScope || i.sessionScope === '*'));
         if (!anyWildcardLeft) {
           // Activating a wildcard replaced activeSessions with ['*'], dropping the scopes enabled
           // concrete siblings bind, so put those back rather than leave them silenced until a restart.
-          const current = this.loader.getPlugin(pluginId)?.activeSessions ?? [];
           const concrete = rows.filter(i => i.enabled && i.sessionScope).map(i => i.sessionScope as string);
-          return this.activate(pluginId, [...new Set([...current.filter(s => s !== '*'), ...concrete])]);
+          return await this.activateDelta(pluginId, { add: concrete, remove: ['*'] });
         }
         return;
       }
@@ -450,29 +488,34 @@ export class ScopeBindingService implements OnApplicationBootstrap {
         // An operator's per-session override (PUT /plugins/:id/config/:sessionId) shares this slice
         // and is cleared with it. That is the safe direction — provisioning already overwrites such
         // an override, and a missing default beats another tenant's credential.
-        this.loader.setPluginSessionConfig(pluginId, scope, {});
+        await this.writeSessionConfig(pluginId, scope, {});
         return;
       }
-      this.loader.setPluginSessionConfig(pluginId, scope, activate ? config : {});
-      // No recorded activation runs the plugin on every session, as the dispatch gate and the API read it.
-      const current = this.loader.getPlugin(pluginId)?.activeSessions ?? ['*'];
-      // Provisioning retires '*' (this instance narrows the plugin to one session); the additive boot
-      // path keeps the restored set whole, so an operator's PUT /plugins/:id/sessions survives a restart.
-      const set = new Set(opts.additive ? current : current.filter(s => s !== '*'));
-      // "*" covered the sessions of the plugin's other concrete instances too, so retiring it narrows the
-      // plugin to those scopes rather than to this one alone (the wildcard teardown above does the same).
-      // An explicit list has no "*" and stays as the operator set it.
-      if (!opts.additive && current.includes('*')) {
-        for (const i of siblings) if (i.enabled && i.sessionScope && i.sessionScope !== '*') set.add(i.sessionScope);
-      }
-      if (activate) set.add(scope);
-      else set.delete(scope);
-      // Preserve '*' while an enabled wildcard/null sibling still binds all sessions ('*' subsumes
-      // every concrete scope): a concrete activation/teardown must not silence that sibling either.
-      if (current.includes('*') && siblings.some(i => i.enabled && (!i.sessionScope || i.sessionScope === '*'))) {
-        set.add('*');
-      }
-      return this.activate(pluginId, [...set]);
+      await this.writeSessionConfig(pluginId, scope, activate ? config : {});
+      // Provisioning retires '*' unless an enabled wildcard/null sibling still binds all sessions;
+      // the additive boot path keeps the restored set whole so an operator's PUT /plugins/:id/sessions
+      // survives a restart. When '*' is retired, narrow it to the sessions of enabled concrete siblings
+      // too (an explicit list without '*' stays untouched aside from adding or removing this scope).
+      const hasEnabledWildcard = siblings.some(i => i.enabled && (!i.sessionScope || i.sessionScope === '*'));
+      const retireWildcard = !opts.additive && !hasEnabledWildcard;
+      const enabledConcrete = retireWildcard
+        ? siblings.filter(i => i.enabled && i.sessionScope && i.sessionScope !== '*').map(i => i.sessionScope as string)
+        : undefined;
+      const delta: PluginSessionsDelta = {
+        ...(activate ? { add: [scope] } : { remove: [scope] }),
+        ...(retireWildcard ? { retireWildcard: true, addWhenWildcardRetired: enabledConcrete } : {}),
+      };
+      const preserveWildcardOrder = !opts.additive && hasEnabledWildcard;
+      return await this.activateDelta(
+        pluginId,
+        delta,
+        preserveWildcardOrder
+          ? current => {
+              const next = applyPluginSessionsDelta(current, delta);
+              return next.includes('*') ? [...next.filter(s => s !== '*'), '*'] : next;
+            }
+          : undefined,
+      );
     } catch (err) {
       // An instance route puts its change back and answers 503 for this, so a retry starts clean.
       if (opts.failOnDatabase && databaseRefused(err)) {
@@ -493,18 +536,42 @@ export class ScopeBindingService implements OnApplicationBootstrap {
   }
 
   /**
+   * Keep only retracted base keys whose live value still matches what this instance previously
+   * projected, so a concurrent peer update serialized in PostgreSQL is never clobbered.
+   */
+  private filterRetractedForCurrentConfig(
+    retracted: Record<string, unknown>,
+    previous: Record<string, unknown> | null | undefined,
+    currentConfig: Record<string, unknown> | undefined,
+  ): Record<string, unknown> {
+    const before = previous ?? {};
+    const filtered: Record<string, unknown> = {};
+    for (const [key, replacement] of Object.entries(retracted)) {
+      if (
+        isDeepStrictEqual(currentConfig?.[key], before[key]) &&
+        !isDeepStrictEqual(replacement, currentConfig?.[key])
+      ) {
+        filtered[key] = replacement;
+      }
+    }
+    return filtered;
+  }
+
+  /**
    * Project a wildcard config patch onto the plugin's base config and sanitize any persisted
    * instances whose config inherits a redirected base host key in a single durable pass.
    */
-  private async updateBaseConfig(pluginId: string, patch: Record<string, unknown>): Promise<void> {
+  private async updateBaseConfig(pluginId: string, input: PluginConfigInput): Promise<void> {
     const plugin = this.loader.getPlugin(pluginId);
     if (!plugin) {
+      const patch = typeof input === 'function' ? {} : input;
       this.loader.updatePluginConfig(pluginId, patch);
       return;
     }
-    if (await updatePluginConfigDurable(plugin, patch)) return;
+    if (await updatePluginConfigDurable(plugin, input)) return;
     // Fallback when `this.loader` is a test double without a live PluginLifecycle.
     const previousBase = plugin.config ? { ...plugin.config } : undefined;
+    const patch = typeof input === 'function' ? input(plugin) : input;
     this.loader.updatePluginConfig(pluginId, patch);
     if (!previousBase) return;
     const currentBase = this.loader.getPlugin(pluginId)?.config;
@@ -514,16 +581,17 @@ export class ScopeBindingService implements OnApplicationBootstrap {
   }
 
   /**
-   * What to write over the base config to take back the secrets `previous` held and `config` no longer
-   * defines (none, for a teardown). The wildcard projection only merges, so on its own it cannot delete a
-   * key: a secret the operator revoked, or one of an instance that was disabled, deleted or moved off the
-   * wildcard scope, would stay in the base config, in registry.json and in the config of every hook and
-   * ingress delivery. A key is taken back only while the base config still holds the value the instance
-   * put there. It is written as the value another enabled wildcard instance still defines (the last by id,
-   * as boot reconciliation replays them), else as null, which is how a removed top-level secret is stored
-   * there. Siblings are read only when a secret was actually removed.
+   * What to write over the base config to take back keys `previous` held and `config` no longer defines
+   * (none, for a teardown). The wildcard projection only merges, so on its own it cannot delete a key:
+   * both secret and non-secret keys (such as an endpoint URL) from an instance that was disabled,
+   * deleted, edited to drop the key, or moved off the wildcard scope would otherwise stay stranded in
+   * the base config and reach remaining wildcard or concrete instances. A key is taken back only while
+   * the base config still holds the value the instance put there, leaving manual operator base keys and
+   * overrides untouched. Each removed key is rebuilt from the remaining enabled wildcard instances (the
+   * last by id, matching boot reconciliation), else cleared with null. Siblings are read only when a
+   * projected key was actually removed.
    */
-  private async retractedSecrets(
+  private async retractedBaseKeys(
     pluginId: string,
     config: Record<string, unknown>,
     previous: Record<string, unknown> | null | undefined,
@@ -532,10 +600,8 @@ export class ScopeBindingService implements OnApplicationBootstrap {
   ): Promise<Record<string, unknown>> {
     const before = previous ?? {};
     const plugin = this.loader.getPlugin(pluginId);
-    const properties = plugin?.manifest.configSchema?.properties ?? {};
     const removed = Object.keys(before).filter(
       key =>
-        holdsSecret(properties[key]) &&
         isDefined(before[key]) &&
         !isDefined(config[key]) &&
         // Only what this instance put there: a value set on the plugin since, or one a sibling projected
@@ -546,9 +612,14 @@ export class ScopeBindingService implements OnApplicationBootstrap {
     const siblings = (instances ?? (await this.instances.list(pluginId)))
       .filter(row => row.enabled && (!row.sessionScope || row.sessionScope === '*'))
       .sort((a, b) => String(a.instanceId).localeCompare(String(b.instanceId)));
-    return Object.fromEntries(
-      removed.map(key => [key, siblings.findLast(row => isDefined(row.config?.[key]))?.config?.[key] ?? null]),
-    );
+    const patch: Record<string, unknown> = {};
+    for (const key of removed) {
+      const replacement = siblings.findLast(row => isDefined(row.config?.[key]))?.config?.[key] ?? null;
+      if (!isDeepStrictEqual(replacement, plugin?.config?.[key])) {
+        patch[key] = replacement;
+      }
+    }
+    return patch;
   }
 }
 

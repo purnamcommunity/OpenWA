@@ -34,6 +34,8 @@ describe('SessionController — create() response contract', () => {
     nodeUrl: null,
     leaseExpiresAt: null,
     desiredState: null,
+    pairedNodeId: null,
+    pairedNodeUrl: null,
     createdAt: new Date('2026-01-01T00:00:00Z'),
     updatedAt: new Date('2026-01-01T00:00:00Z'),
   };
@@ -211,6 +213,8 @@ describe('SessionController — logout() audit + error forwarding contract', () 
     nodeUrl: null,
     leaseExpiresAt: null,
     desiredState: null,
+    pairedNodeId: null,
+    pairedNodeUrl: null,
     createdAt: new Date('2026-01-01T00:00:00Z'),
     updatedAt: new Date('2026-01-01T00:00:00Z'),
   };
@@ -277,6 +281,8 @@ describe('SessionController — start/stop lifecycle', () => {
     nodeUrl: null,
     leaseExpiresAt: null,
     desiredState: null,
+    pairedNodeId: null,
+    pairedNodeUrl: null,
     createdAt: new Date('2026-01-01T00:00:00Z'),
     updatedAt: new Date('2026-01-01T01:00:00Z'),
   };
@@ -440,11 +446,15 @@ describe('SessionController chat routes document the 400 of a session that is no
 
 describe('SessionController findAll name filter', () => {
   const apiKey = { allowedSessions: ['sess-uuid-1'] } as unknown as ApiKey;
-  let sessionService: { findAll: jest.Mock; engineLoaded: jest.Mock };
+  let sessionService: { findAll: jest.Mock; engineLoaded: jest.Mock; leaseClockNow: jest.Mock };
   let controller: SessionController;
 
   beforeEach(() => {
-    sessionService = { findAll: jest.fn().mockResolvedValue([]), engineLoaded: jest.fn().mockReturnValue(false) };
+    sessionService = {
+      findAll: jest.fn().mockResolvedValue([]),
+      engineLoaded: jest.fn().mockReturnValue(false),
+      leaseClockNow: jest.fn().mockResolvedValue(undefined),
+    };
     controller = new SessionControllerClass(
       sessionService as unknown as SessionService,
       { logInfo: jest.fn() } as unknown as AuditService,
@@ -493,6 +503,8 @@ describe('SessionController findAll name filter', () => {
       nodeUrl: 'http://peer:2785',
       leaseExpiresAt: new Date(dbNow.getTime() + 60_000),
       desiredState: null,
+      pairedNodeId: null,
+      pairedNodeUrl: null,
       createdAt: dbNow,
       updatedAt: dbNow,
     };
@@ -1003,5 +1015,23 @@ describe('SessionController.getPresence() OpenAPI response', () => {
       Object.getOwnPropertyDescriptor(SessionControllerClass.prototype, 'getPresence')!.value as object,
     ) as Record<string, { schema?: { nullable?: boolean } }>;
     expect(responses['200'].schema?.nullable).toBe(true);
+  });
+});
+
+describe('SessionController.findAll() name filter validation', () => {
+  it('rejects empty, repeated, non-string, or NUL name values with 400', async () => {
+    const findAll = jest.fn().mockResolvedValue([]);
+    const controller = new SessionControllerClass(
+      { findAll } as unknown as SessionService,
+      {} as AuditService,
+      new ChatScopeService(),
+    );
+
+    for (const bad of ['', ['a', 'b'], { nested: 'a' }, 'bad\0name']) {
+      await expect(controller.findAll(undefined, undefined, undefined, bad as unknown as string)).rejects.toThrow(
+        BadRequestException,
+      );
+    }
+    expect(findAll).not.toHaveBeenCalled();
   });
 });

@@ -19,6 +19,7 @@ import { Message } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
 import { SendPacingService } from './send-pacing.service';
 import { createLogger } from '../../common/services/logger.service';
+import { resolveNonNegativeIntEnv } from '../../common/utils/env-int';
 import { resolveJidCandidates as expandJidCandidates } from '../../engine/identity/jid-candidates';
 import {
   SERIALIZED_MESSAGE_ID,
@@ -121,8 +122,10 @@ export interface GetMessagesOptions extends MessageWindow {
 export const DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES = 8 * 1024 * 1024;
 
 export function resolveMessageListInlineMediaBudgetBytes(): number {
-  const parsed = Number.parseInt(process.env.MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES ?? '', 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES;
+  return resolveNonNegativeIntEnv(
+    process.env.MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES,
+    DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES,
+  );
 }
 
 /** `metadata.media.data` holds `base64 || url`, so a pointer must never be mistaken for a payload. */
@@ -389,6 +392,15 @@ export class MessageService implements PluginMessagePort {
     options: GetMessagesOptions = {},
   ): Promise<{ messages: Message[]; total: number; unknownTimestampTotal?: number }> {
     const { chatId, from, after, inlineMedia } = options;
+    if (chatId !== undefined && (typeof chatId !== 'string' || chatId.includes('\0'))) {
+      throw new BadRequestException('chatId must be a single string without NUL bytes');
+    }
+    if (from !== undefined && (typeof from !== 'string' || from.includes('\0'))) {
+      throw new BadRequestException('from must be a single string without NUL bytes');
+    }
+    if (after !== undefined && (typeof after !== 'string' || after.includes('\0'))) {
+      throw new BadRequestException('after must be a single string without NUL bytes');
+    }
     validateMessageWindow(options);
     const messageTimeOrder = options.orderBy === 'timestamp';
     // Sanitize pagination: a non-finite limit/offset — e.g. `?limit=abc` -> NaN —

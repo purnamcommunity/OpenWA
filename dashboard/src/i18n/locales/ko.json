@@ -189,7 +189,12 @@
       "post": "게시",
       "posted": "상태가 게시되었습니다",
       "postFailed": "상태를 게시할 수 없습니다",
-      "imageFile": "상태 이미지"
+      "imageFile": "상태 이미지",
+      "manualRecipientPlaceholder": "전화번호 또는 JID (예: +628123456789)",
+      "manualRecipientsEmpty": "전화번호 또는 JID를 하나 이상 추가하세요.",
+      "invalidRecipient": "국가 코드가 포함된 유효한 전화번호 또는 WhatsApp ID(@c.us, @s.whatsapp.net 또는 @lid)를 입력하세요.",
+      "addRecipient": "추가",
+      "removeRecipient": "{{recipient}} 제거"
     },
     "channels": {
       "notSupported": "Baileys 엔진에서는 채널을 지원하지 않습니다.",
@@ -208,7 +213,9 @@
       "clickButton": "버튼 클릭에 실패했습니다",
       "fileTooLarge": "파일이 너무 큽니다 (최대 18 MB)",
       "searchHitSessionNotReady": "이 메시지의 세션이 연결되어 있지 않습니다",
-      "searchHitChatNotListed": "목록에서 이 메시지의 채팅을 찾을 수 없습니다"
+      "searchHitChatNotListed": "목록에서 이 메시지의 채팅을 찾을 수 없습니다",
+      "sendUncertainTitle": "메시지 전송 결과 불확실",
+      "sendUncertain": "전송 결과가 불확실합니다. 다시 보내기 전에 채팅을 확인하세요."
     },
     "loadMessagesError": "메시지를 불러올 수 없습니다. 서버 로그를 확인하세요.",
     "messageStatus": {
@@ -227,7 +234,7 @@
       "unsupported": "이 브라우저는 알림을 표시할 수 없어 소리만 재생됩니다.",
       "insecure": "브라우저 알림은 대시보드를 HTTPS 또는 localhost에서 열어야 표시되므로 소리만 재생됩니다."
     },
-    "tooManySubscriptions": "일부 실시간 업데이트와 알림이 누락됩니다. 이 키의 허용 채팅 목록이 연결 하나로 따라가기에는 너무 깁니다. 목록을 줄이거나 다른 세션의 알림을 끄세요.",
+    "tooManySubscriptions": "일부 실시간 업데이트와 알림이 누락됩니다. 이 연결이 따라가는 세션이 너무 많습니다. 다른 세션의 알림을 끄거나 세션 수를 줄이세요.",
     "clearSearch": "검색 지우기",
     "filters": {
       "label": "채팅 필터",
@@ -289,6 +296,7 @@
       "name": "그룹 이름",
       "picture": "그룹 사진",
       "pictureHint": "이 영역을 클릭해 새 그룹 사진을 선택하세요.",
+      "pictureUnsupported": "JPEG, PNG 및 WebP 이미지만 지원됩니다.",
       "readOnlyHint": "그룹 관리자만 이 그룹을 변경할 수 있습니다.",
       "description": "설명",
       "descriptionPlaceholder": "그룹 설명(선택)",
@@ -400,7 +408,8 @@
     "help": "도움이 필요하신가요?",
     "viewDocs": "문서 보기",
     "footer": "Yudhi Armyndharis와 OpenWA 커뮤니티가 ❤️로 만들었습니다",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "로그아웃 요청이 게이트웨이에 도달하지 못했습니다. 다시 로그인하거나 사이트 쿠키를 삭제할 때까지 브라우저 세션 쿠키가 계속 활성 상태일 수 있습니다."
   },
   "dashboard": {
     "title": "대시보드",
@@ -611,6 +620,12 @@
       "teardownPendingTitle": "세션 시작 중",
       "teardownPending": "이 세션의 자격 증명 해체가 아직 진행 중입니다. 잠시 기다린 후 다시 시도하세요.",
       "errorTitle": "시작 실패"
+    },
+    "relink": {
+      "title": "이 노드에서 세션 다시 연결",
+      "message": "세션 <strong>\"{{name}}\"</strong>의 저장된 자격 증명이 다른 노드에 있습니다.",
+      "warning": "다시 연결하면 이 노드에서 새 페어링을 시작하며 새 QR 코드를 스캔하거나 페어링 코드를 입력해야 합니다.",
+      "confirm": "세션 다시 연결"
     },
     "restriction": {
       "reachout_timelock": "새 대화 차단됨",
@@ -1077,8 +1092,11 @@
       },
       "progress": "{{total}}개 중 {{sent}}개 전송됨 · {{failed}}개 실패 · {{pending}}개 대기 중",
       "cancel": "배치 취소",
-      "cancelling": "취소 중..."
-    }
+      "cancelling": "취소 중...",
+      "progressUnavailable": "실시간 진행률 폴링에는 messages:read 권한이 필요합니다."
+    },
+    "uncertainLabel": "결과 불확실",
+    "sendUncertain": "전송 결과가 불확실합니다. 다시 보내기 전에 채팅을 확인하세요."
   },
   "numberChecker": {
     "subtitle": "메시지를 보내지 않고 전화번호에 활성 WhatsApp 계정이 있는지 조용히 확인하세요",

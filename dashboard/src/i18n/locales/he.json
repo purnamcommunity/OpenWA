@@ -198,7 +198,12 @@
       "post": "פרסם",
       "posted": "הסטטוס פורסם",
       "postFailed": "לא ניתן היה לפרסם את הסטטוס",
-      "imageFile": "תמונת סטטוס"
+      "imageFile": "תמונת סטטוס",
+      "manualRecipientPlaceholder": "מספר טלפון או JID (למשל ‎+628123456789)",
+      "manualRecipientsEmpty": "הוסף לפחות מספר טלפון אחד או JID.",
+      "invalidRecipient": "הזן מספר טלפון תקין עם קידומת מדינה או מזהה WhatsApp (‎@c.us, ‎@s.whatsapp.net או ‎@lid).",
+      "addRecipient": "הוסף",
+      "removeRecipient": "הסר את {{recipient}}"
     },
     "channels": {
       "notSupported": "ערוצים אינם נתמכים במנוע Baileys.",
@@ -219,7 +224,9 @@
       "clickButton": "לחיצה על הכפתור נכשלה",
       "fileTooLarge": "הקובץ גדול מדי (מקסימום 18 MB)",
       "searchHitSessionNotReady": "ה-Session של הודעה זו אינו מחובר",
-      "searchHitChatNotListed": "לא ניתן למצוא את השיחה של הודעה זו ברשימה"
+      "searchHitChatNotListed": "לא ניתן למצוא את השיחה של הודעה זו ברשימה",
+      "sendUncertainTitle": "תוצאת השליחה אינה ודאית",
+      "sendUncertain": "התוצאה אינה ודאית. בדוק את הצ׳אט לפני שליחה חוזרת."
     },
     "loadMessagesError": "לא ניתן לטעון את ההודעות. בדקו את יומני השרת.",
     "messageStatus": {
@@ -238,7 +245,7 @@
       "unsupported": "הדפדפן הזה לא יכול להציג התראות, ולכן רק הצליל מושמע.",
       "insecure": "התראות דפדפן דורשות לפתוח את הדאשבורד דרך HTTPS או ב-localhost, ולכן רק הצליל מושמע."
     },
-    "tooManySubscriptions": "חלק מהעדכונים בזמן אמת וההתראות חסרים: רשימת הצ'אטים המותרים של המפתח הזה ארוכה מדי לחיבור אחד. קצרו את הרשימה, או כבו את ההתראות של Sessions אחרים.",
+    "tooManySubscriptions": "חלק מהעדכונים בזמן אמת וההתראות חסרים: החיבור הזה עוקב אחרי יותר מדי Sessions. כבו את ההתראות של Sessions אחרים, או צמצמו את מספר ה-Sessions.",
     "clearSearch": "ניקוי החיפוש",
     "filters": {
       "label": "סינון שיחות",
@@ -300,6 +307,7 @@
       "name": "שם הקבוצה",
       "picture": "תמונת הקבוצה",
       "pictureHint": "לחצו על שדה זה כדי לבחור תמונת קבוצה חדשה.",
+      "pictureUnsupported": "נתמכות רק תמונות בפורמט JPEG, PNG ו-WebP.",
       "readOnlyHint": "רק מנהלי הקבוצה יכולים לשנות אותה.",
       "description": "תיאור",
       "descriptionPlaceholder": "תיאור הקבוצה (אופציונלי)",
@@ -411,7 +419,8 @@
     "help": "צריך עזרה?",
     "viewDocs": "לצפייה בתיעוד",
     "footer": "נבנה באהבה על ידי Yudhi Armyndharis וקהילת OpenWA",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "ההתנתקות לא הגיעה אל השער. קובץ ה-cookie של ה-Session בדפדפן עשוי להישאר פעיל עד להתחברות מחדש או למחיקת קובצי ה-cookie של האתר."
   },
   "dashboard": {
     "title": "דאשבורד",
@@ -622,6 +631,12 @@
       "teardownPendingTitle": "הפעלת Session",
       "teardownPending": "פירוק אישורים ל-Session זה עדיין מתבצע. המתן רגע ונסה שוב.",
       "errorTitle": "ההפעלה נכשלה"
+    },
+    "relink": {
+      "title": "קישור מחדש של ה-Session בצומת זה",
+      "message": "האישורים השמורים עבור ה-Session <strong>\"{{name}}\"</strong> נמצאים בצומת אחר.",
+      "warning": "קישור מחדש מתחיל צימוד חדש בצומת זה ודורש סריקת קוד QR חדש או הזנת קוד צימוד.",
+      "confirm": "קשר מחדש"
     },
     "restriction": {
       "reachout_timelock": "צ׳אטים חדשים חסומים",
@@ -1090,8 +1105,11 @@
       },
       "progress": "נשלחו {{sent}} מתוך {{total}} · {{failed}} נכשלו · {{pending}} ממתינים",
       "cancel": "ביטול אצווה",
-      "cancelling": "מבטל..."
-    }
+      "cancelling": "מבטל...",
+      "progressUnavailable": "מעקב התקדמות חי דורש את ההרשאה messages:read."
+    },
+    "uncertainLabel": "תוצאה לא ודאית",
+    "sendUncertain": "התוצאה אינה ודאית. בדוק את הצ׳אט לפני שליחה חוזרת."
   },
   "numberChecker": {
     "subtitle": "בדיקה שקטה אם למספרי טלפון יש חשבונות WhatsApp פעילים, ללא שליחת הודעות",

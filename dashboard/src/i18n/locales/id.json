@@ -189,7 +189,12 @@
       "post": "Posting",
       "posted": "Status diposting",
       "postFailed": "Gagal memposting status",
-      "imageFile": "Gambar status"
+      "imageFile": "Gambar status",
+      "manualRecipientPlaceholder": "Nomor telepon atau JID (mis. +628123456789)",
+      "manualRecipientsEmpty": "Tambahkan minimal satu nomor telepon atau JID.",
+      "invalidRecipient": "Masukkan nomor telepon yang valid dengan kode negara atau ID WhatsApp (@c.us, @s.whatsapp.net, atau @lid).",
+      "addRecipient": "Tambah",
+      "removeRecipient": "Hapus {{recipient}}"
     },
     "channels": {
       "notSupported": "Saluran tidak didukung pada engine Baileys.",
@@ -208,7 +213,9 @@
       "clickButton": "Gagal menekan tombol",
       "fileTooLarge": "Berkas terlalu besar (maks 18 MB)",
       "searchHitSessionNotReady": "Sesi dari pesan ini tidak terhubung",
-      "searchHitChatNotListed": "Obrolan dari pesan ini tidak dapat ditemukan di daftar"
+      "searchHitChatNotListed": "Obrolan dari pesan ini tidak dapat ditemukan di daftar",
+      "sendUncertainTitle": "Status pengiriman tidak pasti",
+      "sendUncertain": "Hasil tidak pasti. Periksa chat sebelum mengirim ulang."
     },
     "loadMessagesError": "Gagal memuat pesan. Periksa log server.",
     "messageStatus": {
@@ -227,7 +234,7 @@
       "unsupported": "Browser ini tidak dapat menampilkan notifikasi, jadi hanya suara yang diputar.",
       "insecure": "Notifikasi browser memerlukan dasbor melalui HTTPS atau di localhost, jadi hanya suara yang diputar."
     },
-    "tooManySubscriptions": "Sebagian pembaruan langsung dan peringatan tidak sampai: daftar obrolan yang diizinkan untuk kunci ini terlalu panjang untuk satu koneksi. Persingkat daftarnya, atau matikan peringatan untuk sesi lain.",
+    "tooManySubscriptions": "Sebagian pembaruan langsung dan peringatan tidak sampai: koneksi ini mengikuti terlalu banyak sesi. Matikan peringatan untuk sesi lain, atau kurangi jumlah sesi.",
     "clearSearch": "Hapus pencarian",
     "filters": {
       "label": "Filter obrolan",
@@ -289,6 +296,7 @@
       "name": "Nama grup",
       "picture": "Foto grup",
       "pictureHint": "Klik kolom ini untuk memilih foto grup baru.",
+      "pictureUnsupported": "Hanya gambar JPEG, PNG, dan WebP yang didukung.",
       "readOnlyHint": "Hanya admin grup yang dapat mengubah grup ini.",
       "description": "Deskripsi",
       "descriptionPlaceholder": "Deskripsi grup (opsional)",
@@ -400,7 +408,8 @@
     "help": "Butuh bantuan?",
     "viewDocs": "Lihat Dokumentasi",
     "footer": "Dibuat dengan ❤️ oleh Yudhi Armyndharis dan Komunitas OpenWA",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "Keluar tidak mencapai gateway. Cookie sesi browser mungkin masih aktif hingga Anda masuk kembali atau menghapus cookie situs."
   },
   "dashboard": {
     "title": "Dasbor",
@@ -500,6 +509,12 @@
       "teardownPendingTitle": "Sesi Sedang Dimulai",
       "teardownPending": "Pembersihan kredensial untuk sesi ini masih berlangsung. Tunggu sebentar dan coba lagi.",
       "errorTitle": "Gagal Memulai"
+    },
+    "relink": {
+      "title": "Tautkan Ulang Sesi di Node Ini",
+      "message": "Kredensial tersimpan untuk sesi <strong>\"{{name}}\"</strong> berada di node lain.",
+      "warning": "Menautkan ulang akan memulai pemasangan baru di node ini dan memerlukan pemindaian kode QR baru atau memasukkan kode pemasangan.",
+      "confirm": "Tautkan Ulang Sesi"
     },
     "qr": {
       "title": "Pindai Kode QR",
@@ -1077,8 +1092,11 @@
       },
       "progress": "Terkirim {{sent}} dari {{total}} · {{failed}} gagal · {{pending}} menunggu",
       "cancel": "Batalkan Batch",
-      "cancelling": "Membatalkan..."
-    }
+      "cancelling": "Membatalkan...",
+      "progressUnavailable": "Pemantauan progres langsung memerlukan izin messages:read."
+    },
+    "uncertainLabel": "Hasil Tidak Pasti",
+    "sendUncertain": "Hasil tidak pasti. Periksa chat sebelum mengirim ulang."
   },
   "numberChecker": {
     "subtitle": "Periksa apakah nomor telepon memiliki akun WhatsApp aktif secara senyap, tanpa mengirim pesan",

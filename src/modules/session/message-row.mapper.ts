@@ -42,7 +42,7 @@ export const OMITTED_MEDIA = { mimetype: '', omitted: true } as const;
 export function buildMessageMetadata(
   message: Pick<
     IncomingMessage,
-    'media' | 'quotedMessage' | 'call' | 'buttons' | 'poll' | 'album' | 'hdCopyOf' | 'type'
+    'media' | 'quotedMessage' | 'call' | 'buttons' | 'poll' | 'album' | 'hdCopyOf' | 'adReferral' | 'type'
   >,
   synthesizeOmittedMedia = false,
 ): Record<string, unknown> | undefined {
@@ -57,6 +57,8 @@ export function buildMessageMetadata(
   }
   if (message.album) metadata.album = message.album;
   if (message.hdCopyOf) metadata.hdCopyOf = message.hdCopyOf;
+  // The ad that brought the contact: only the first message of an ad conversation carries it, so the row keeps it.
+  if (message.adReferral) metadata.adReferral = message.adReferral;
   if (message.call) {
     metadata.call = message.call;
   }

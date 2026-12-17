@@ -7,39 +7,265 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes (behavior changes)
+
+- Webhooks (0.39.2): migration `ScopeTerminalWebhookFailureIndexByEvent1792800000000` rebuilds an index on `webhook_delivery_failures`; reverting it deletes dead-letter rows (see `docs/14-migration-guide.md`).
+- Config (0.39.2): the boot refuses, naming the key, integers beyond 2^53, `SESSION_LEASE_TTL_MS` above 36500 days, and whitespace-only secrets in production.
+- Scripts (0.39.0): `scripts/restore.sh` needs free space for a second copy of each SQLite database.
+- Scripts (0.39.2): `scripts/restore.sh` refuses a dangling symlink or a directory at a target path.
+- Scripts (0.39.0, HA): `scripts/backup.sh` exits 1 instead of writing an archive without the PostgreSQL main database; `--allow-partial` writes it.
+- Scripts (0.39.0): `scripts/backup.sh` exits 1 on an unknown argument.
+- Baileys (0.39.0): message secrets move to one `message-secrets.json` and the `message-secret-*.json` files are deleted, so 0.38.0 cannot decrypt votes or edits on earlier messages after a rollback.
+- API (0.39.2): an overlapping storage export and import answers `409 Conflict`.
+- API (0.39.2): a catalog URL the SSRF guard blocks answers `400`.
+- API (0.39.2, whatsapp-web.js): an audio-only video sticker answers `400`.
+- API (0.39.2): bulk result `messageId` is cut at 255 characters and `pushName` at 100 code points.
+- Plugins (0.39.0): at most 8 concurrent `ctx.net.fetch` calls per plugin.
+- Plugins (0.39.0): `ctx.storage.set` refuses binary values.
+- Helm (0.39.2): an explicit `null` for `terminationGracePeriodSeconds` renders `90`.
+- Helm (0.39.2): `null` entries in `env` and `secretEnv` are left out.
+- Go SDK (0.39.0): `DefaultRetryPolicy()` backs off from 1 s up to 10 s.
+
+### Changed
+
+- CI: the engine smoke refuses an arm64 image whose chromium major differs from the Dockerfile pin.
+- CI: `docs-governance.spec.ts` requires a docs/14 hazards row for every new database migration.
+
+### Fixed
+
+- Docker: an arm64 build from source warns instead of failing when Debian ships a new chromium major.
+- Plugins: `ctx.storage.set` now takes values expanding to up to 100,000 nodes (up from 50,000) so large plugin buffers persist, and capability argument limits are documented in `docs/19-plugin-architecture.md` and `docs/30-plugin-sandboxing.md`.
+- Plugins: an ingress handler that returns a non-string body or header, or a status outside 100-599, no longer fails a delivery it has already handled; the value is ignored, as before 0.39.2.
+
+## [0.39.2] - 2026-12-16
+
+### Added
+
+- Plugins (HA): wire `PLUGIN_REGISTRY_RESYNC_INTERVAL_MS` to `plugins.registryResyncIntervalMs` so operators can tune the PostgreSQL registry resync fallback interval (default `15000` ms).
+
+### Fixed
+
+- Integrations: mark BullMQ-dead-lettered ingress events `failed` instead of `dispatched`, require a post-dead-letter `lastDispatchAt` before skipping redrive, and skip duplicate redrive jobs when a live or completed reconciler job already exists.
+- Integrations: restore held events when queue inspection or enqueue fails or Redis is unreachable, preserve worker-settled `dispatched` rows during redrive, ignore actively claimed DLQ rows during `-requeued-*` dedup, and tolerate SQLite whole-second timestamps in `isEventAlreadyDispatched`.
+- Webhooks: omit `replayData` on `fromKeptCopy` redrives, enforce `isMessageHeld` on direct delivery failures and operator redrive, re-check live outbox state before persisting replay-exhaustion payloads, and scope `webhook_delivery_failures` (`ScopeTerminalWebhookFailureIndexByEvent1792800000000`), backup import deduplication, failure clearing, reconciler checks, and `isLocallyPending` by `event` so Note-to-Self `message.sent` and `message.received` deliveries never collide.
+- Webhooks: skip failure recording when replay-exhausted messages are held, deleted, or unreadable, fail closed on unreadable outbox checks in both direct delivery and `WebhookProcessor.replayCopy`, and advance redrive batches past held rows with an immutable snapshot keyset cursor.
+- Plugins (HA): preserve built-in base config on PostgreSQL row-locked config updates, serialize per-session config writes with `SELECT ... FOR UPDATE`, fall back cleanly on malformed `updatedAt` values during legacy `registry.json` import, rethrow caller validation errors verbatim from durable config patches, preserve in-memory `sessionConfig` when a patch callback does not run, compare plugin configs independent of PostgreSQL JSONB key ordering, and reject NUL bytes in plugin manifests, archives, and all PostgreSQL registry writes without mutating in-memory state.
+- Plugins & sandbox: enforce visited-node, depth, and expanded-byte budgets (including extra array properties and backing `ArrayBuffer` slices) on `cap`/`hook-result`/`search-result` IPC payloads, subscription log relays, and `DeliveryPreflight` JSON serialization while preserving large media hook payloads and streaming webhook send-dedup digests up to the capability byte limit, separate omitted-property caps from real JSON bytes and handle boxed primitives in plugin storage quota checks, fail fast on worker dispatches once `terminate()` starts, validate capability permissions and argument shapes before execution, catch `onConfigChange` failures, make `containsNul` iterative, and cap/whitelist `PluginSearchProvider` results.
+- Baileys: strip all protocol noise keys including `senderKeyDistributionMessage` when forwarding messages, discard open prior auth stores on corrupt-creds quarantine inside the `creds.json` lock, preserve original write errors when atomic auth-store temp cleanup fails, and retain failed secret flushes for reconnect, remove only OpenWA listeners on socket detach so Baileys internal cleanup runs, skip first-sync settlement during unlink teardown, fence `BaileysSessionStore.markDeleted` and `ChatStateStoreService.forget` against session clears, decode plain serialized `Long` objects in edit timestamps and inbound media declared sizes, map profile, call-link, and blocklist IQ refusals and throttles, normalize sticker image MIME types case-insensitively, and respect `AbortSignal` in `BaileysVersionResolver`.
+- Baileys: serialize `ChatStateStoreService.replayWrite` on the per-session write chain with generation checks and recheck socket generation after recording LID mappings on poll event responses.
+- whatsapp-web.js: keep active LID-addressed groups in `getGroups` when self LID is unavailable or participant WIDs cannot be read, keep `@lid` self identities separate from phone numbers, return `undefined` for `isAdmin` when self cannot be matched, flip pairing markers on QR/`UNPAIRED` events, refused-link logouts, and partial `clearLocalAuth` failures, and convert video stickers through OpenWA's bounded `ffmpeg` runner with resilient temp-dir cleanup, MIME parameter stripping, and `400` classification for audio-only inputs.
+- Sessions & database: verify linked Baileys `creds.json` (`me.id` and `account`) and `whatsapp-web.js` pairing markers in `EngineFactory.hasAuthCredentials`, defer `relink=true` `pairedNodeId` clearing until `initializeEngine` succeeds without racing `onReady`, post-`READY` disconnects, or pre-relink parked affinity, park and settle empty-phone `onReady` `pairedNodeId` updates without discarding parked unlinks or `pushName` writes, release stopped orphan sessions when `POST /api/infra/import-data` rolls back, preserve `allowUnowned` recovery writes across all session callsites while honoring `hasLostLease`, clamp `sessions.pushName` to 100 code points across entity writes and data imports, guard `MessageRecoveryPark.keepChange` against concurrent `releaseParked`, preserve the intact on-disk recovery journal on compaction or delete flush errors, use `IF EXISTS` in `AddMessageStatus` SQLite revert, and validate NUL bytes, JSON object structure, non-negative counts/byte sizes, non-empty IDs, `int32` bounds, and `varchar` lengths across all tables in `migrate-main-sqlite-to-postgres`.
+- Infra, storage, catalog & metrics: map `SsrfBlockedError` to `400` in `CatalogService.sendProduct`, add mutual exclusion between storage export and import with atomic staged local writes that clean partial temp files on write errors, reserved `.openwa-tmp-*` keys, and boot temp cleanup, reject whitespace-only secrets in production and trim numeric, path, and selector env fields consistently across boot security, config loading, Redis options, ffmpeg, recovery journal, config saves, Docker specs, and CLI data sources, forward `MAIN_SQLITE_PATH` in Compose and `.env.example`, switch `MetricsService` cache and stale-stats deadlines to a monotonic clock, and stage private files atomically at mode `0600` with external symlink snapshots, dangling symlink and directory-target refusal, bare `..` tar checks, and exit temp cleanup in `scripts/restore.sh`.
+- Bulk messaging & status: finish marking orphaned batches `FAILED` even when result flushes throw, clamp bulk `messageId` lengths to 255 characters, commit `cancelBatch` before updating active-batch state, validate status media payloads before entering the send circuit breaker, and URL-encode status `mediaUrl` segments.
+- Dashboard: raise timeouts on slow session (`forceKill`, `stop`, `delete`, `logout`), bulk, media, plugin, and `contactApi.profilePictures` requests, add `?relink=true` confirmation (with automatic QR modal opening, concurrent-409/unmount/fetch-failure guards, and modal busy locks) for `409 SESSION_CREDENTIALS_ON_OTHER_NODE` and in-flight stop guards, stop reusing rejected `Idempotency-Key` values after `409`/`422`/`400` key errors, treat per-key `409` idempotency responses as non-refusal, restore reply targets on failed text sends without leaking them across unmounts or failed attachments, preserve per-group retry keys and uncertain alerts on partial multi-group sends, and lift `ChatThread` button locks into `useChatMessageActions` across room close and tab switches.
+- Dashboard: add synchronous in-flight mutation locks and busy modal close locks across chat sends, message tester, API keys, templates, sessions, webhooks, plugins, plugin instances (including explicit-close one-time secret modals), chat row actions, group creation, status compose, backup/config/restart flows, and number checker, clear stale template delete targets across session switches, gate `contacts:read`, `groups:read`, `messages:read`, `channels:read`, `search:read`, `sessions:proxy`, `status:send`, live `.refetch()` calls, background number/chat lookups, and unblocked-key `PluginInstances` controls cleanly (with manual Baileys status recipients when `contacts:read` is denied).
+- SDKs: clamp adjacent, delimiter-bearing, scheme-less, protocol-relative, multi-slash, WHATWG single-slash/backslash, opaque, userinfo-embedded (including `(`, `)`, and `'` before `@`), and extended-query URLs in linear-time redaction across all five SDKs, preserve valid UTF-8 URLs in PHP, drop dirty exception causes/notes/previous chains and custom transport errors in Java (including `SecurityException` and null causes), Python (including `httpx.DecodingError`, `__notes__`, `ExceptionGroup`, non-`RequestError` transport errors, and throwing descriptors/constructors), and PHP (including `TransferException`, `MalformedUriException`, non-public properties and cyclic/object `handlerContext`, safe public method checks, and `$timeout` validation), sanitize `AggregateError`, `DOMException`, non-string `name`/`stack`, prototype/non-enumerable/Symbol properties, `Map`/`Set`/`Headers`/`Request`/`Response`, and cross-realm errors in JavaScript, guard typed-nil direct and wrapped errors across URL redaction, request logging, timeout detection, and retry middleware, preserve outer request URL redaction, redact `url.Error.Op` and opaque URLs while preserving `net.Error` in Go, and strip multi-slash `baseUrl` tails in JavaScript and Java.
+- Docker, Helm & docs: default Helm `terminationGracePeriodSeconds` (`90`), `podDisruptionBudget.minAvailable` (`1`), and `serviceMonitor` fields safely when unset or `null` while preserving explicit `0`, accept `null` optional `ingress`, `podDisruptionBudget`, `serviceMonitor`, and `serviceAccount` blocks cleanly across schema, templates, and `NOTES.txt`, probe `127.0.0.1` instead of `localhost` in container healthchecks, add `publishNotReadyAddresses: true` to the raw Kubernetes headless service example, update CI/CodeQL, database, and migration-guide docs, and correct paginated endpoint names in `docs/18-sdk-design.md`.
+- Harden Puppeteer argument parsing and JavaScript SDK path trimming against quadratic regex backtracking, restrict dashboard group-picture uploads to JPEG/PNG/WebP, and tighten inline containment checks on filesystem and plugin path helpers.
+- Config & infra: fall back to the default in `resolveRequestTimeoutMs` on whitespace-only `REQUEST_TIMEOUT_MS`, inherit `DATABASE_PORT` before `5432` when `MAIN_DATABASE_PORT` is invalid, require safe integers in `resolveNonNegativeIntEnv`, and trim bundled PostgreSQL username and schema defaults in config saves.
+- Engine media & Baileys: reject negative, boolean, Symbol, and throwing `.toNumber()` inputs in `parseBaileysNumber` and `coerceDeclaredSize` so malformed protobuf sizes cannot throw or emit negative omitted-media markers.
+- Plugins & sandbox: fail fast on paced `dispatchHook` calls after teardown, drain parked `roomWaiters` immediately on `terminate()` or worker exit, and validate `webhook-result` status, headers, and body bounds before resolving.
+- SDKs: guard recursive typed-nil errors, multi-wrapped errors, cyclic slice/map errors, and panicking error methods in Go URL redaction and retry helpers, and sanitize boxed `String` objects and `URLSearchParams` in JavaScript transport errors.
+- Helm: omit `null` entries in ConfigMap `env`, Secret `secretEnv`, and `NOTES.txt` `NODE_ENV` checks, and omit `resources` and container `securityContext` blocks in `StatefulSet` when set to `null`.
+- Dashboard: guard the session `autoRejectCalls` toggle with a synchronous in-flight ref lock to prevent duplicate `PATCH` races.
+- Config & infra: trim `REDIS_HOST`, `FFMPEG_PATH`, `NODE_ID`, `NODE_URL`, `S3_KEY_PREFIX`, `BASE_URL`, `DASHBOARD_URL`, `BOOTSTRAP_KEY_FILE`, `BAILEYS_LOG_LEVEL`, and infra config reads consistently so whitespace-only overrides fall back to configured defaults, and validate `DOCKER_HOST` TCP ports in `[1, 65535]`.
+- Config & runtime env parsing: align remaining integer environment readers (including `WS_RATE_LIMIT_*` and `SEND_PACING_*`) and boot validation on strict safe-integer parsing with TCP port, `MAX_TIMER_MS`, and 36500-day date-cutoff bounds (covering `SESSION_LEASE_TTL_MS`, retention services, and grace windows), and skip invalid `statement_timeout` values in `postgresUtcExtra`.
+- Sessions, recovery & Baileys: cap `RecoveryQueue.drain` wait timers at `MAX_TIMER_MS`, ignore non-numeric reconnect config types in `resolveReconnectConfig`, and route `BaileysPollEventResponses.toPollVoteTimestampMs` and `deviceLinkedAt` through `parseBaileysNumber`.
+
+### Dependencies
+
+- Override transitive `glob` to `^14.0.9` and update transitive `minimatch` to `11.0.13` in the server lockfile.
+
+## [0.39.1] - 2026-12-15
+
+### Fixed
+
+- Release workflow: emit `registry:channel` keys from `promote` job outputs instead of full image refs containing the repository owner so GitHub Actions secret masking on `DOCKERHUB_USERNAME` does not drop the promoted tag list before anonymous verification.
+
+## [0.39.0] - 2026-12-15
+
+### Upgrade notes (behavior changes)
+
+- Sessions (HA): migration `AddSessionPairedNode1792700000000` adds nullable `pairedNodeId` and `pairedNodeUrl` columns to `sessions`; in HA deployments, `POST /api/sessions/:sessionId/start` returns `409 Conflict` (`SESSION_CREDENTIALS_ON_OTHER_NODE`) instead of silently re-pairing when stored credentials live on an unavailable peer pod unless `relink=true` is passed.
+- Main database: when moving an existing SQLite `main.sqlite` install onto `MAIN_DATABASE_TYPE=postgres`, run `node --run migrate:main-to-postgres:prod` (or `npm run migrate:main-to-postgres`) before first HA boot while keeping the same `API_KEY_PEPPER`.
+
+### Added
+
+- Sessions (HA): record per-node credential affinity (`pairedNodeId` / `pairedNodeUrl`) on `READY`, forward stopped-session `start` and `delete` requests to the paired pod, and add optional `relink=true` on `POST /api/sessions/:sessionId/start` (and matching options across all five SDKs) for explicit re-pairing on a replacement pod.
+- Database: add an idempotent SQLite-to-PostgreSQL main migration helper (`npm run migrate:main-to-postgres` / `node --run migrate:main-to-postgres:prod`) copying `api_keys`, `audit_logs`, `plugin_registry`, and `plugin_kv` with `ON CONFLICT DO NOTHING`, plus a boot warning when PostgreSQL `main` starts alongside an unmigrated `main.sqlite`.
+- Metrics & observability: expose `openwa_inbound_media_downloads_total{outcome}` (`ok`, `omitted_cap`, `omitted_error`, `omitted_timeout`) in `/api/metrics`, emit a once-per-WhatsApp-Web-build summary warning on inbound media download errors, and log `idb_backend_selected` (`leveldb_stage`, `legacy_sqlite`, or `custom_args`) at whatsapp-web.js startup.
+- Dashboard: attach `Idempotency-Key` headers to single-recipient sends and surface uncertain send outcomes when the gateway responds `409 IDEMPOTENCY_OUTCOME_UNKNOWN`.
+- CI & release: add `.github/workflows/codeql.yml` static analysis (`javascript-typescript`, `go`, `python`, `java-kotlin`), `release.yml` `workflow_dispatch` (`dry_run: true`) rehearsal mode, a two-node PostgreSQL + Redis HA smoke (`scripts/ha-ci-smoke.mjs`), and an arm64 `EXPECTED_ARM64_CHROMIUM_MAJOR` drift check in `security-scan.yml`.
+
+### Changed
+
+- Baileys: store `message-secret` auth keys in a single bounded `message-secrets.json` file per session (10,000-entry LRU, 30-day TTL, debounced atomic writes) and migrate/unlink legacy `message-secret-*.json` files on startup.
+- Plugins: serialize cross-replica PostgreSQL `plugin_registry` wildcard and base config updates with `SELECT ... FOR UPDATE`, add a 15-second periodic resync fallback (`plugins.registryResyncIntervalMs`), reject binary payloads in `ctx.storage.set` before `JSON.stringify`, and enforce a per-plugin fair-share cap of 8 concurrent `ctx.net.fetch` calls within the global cap of 16.
+- Scripts: make `scripts/backup.sh` exit non-zero (unless `--allow-partial` or `OPENWA_BACKUP_ALLOW_PARTIAL=1` is set) when `MAIN_DATABASE_TYPE=postgres` targets a separate PostgreSQL host/port/database/schema or `DATABASE_TYPE` is SQLite, and stage SQLite restores via `.restore-tmp` atomic rename with `ERR`-trap safety snapshot reporting in `scripts/restore.sh`.
+- Go SDK: raise `DefaultRetryPolicy()` backoff to 1s base / 10s max with equal jitter and export typed group request structs (`ParticipantsRequest`, `GroupSubjectRequest`, `GroupDescriptionRequest`, `GroupMemberLabelRequest`).
+- CI & Docker: deduplicate PostgreSQL specs behind `scripts/run-pg-specs.mjs`, re-check live registry channels in `release.yml` `promote` before moving `latest` or `X.Y`, validate `docker-compose*.yml` in `chart`, verify LevelDB IndexedDB creation in `scripts/smoke-test-engine-libs.sh`, and add network retry hardening to `Dockerfile`.
+
+### Fixed
+
+- whatsapp-web.js: resolve the MMS media type via `WAWebMmsMediaTypes.getMsgMediaType` (with `mediaData.type`, `interactiveHeader.mediaType`, and `mimetype` fallbacks) before calling `downloadAndMaybeDecrypt`, fixing inbound media downloads on WhatsApp Business `interactive` messages and other composite media types ([#2312](https://github.com/rmyndharis/OpenWA/issues/2312)). Thanks @robbie-thompson for the report.
+- whatsapp-web.js: filter left groups from `getGroups`, expire cached phone-to-LID send IDs after 15 minutes, abort over-cap and timed-out inbound media transfers inside the page, and allow-list valid MMS media types before composite fallback.
+- Baileys: flush `sock.ev` on transient connection closes before leaving `READY`, decode group and newsletter `<status>` stanzas in `scripts/patch-baileys-status-ack.js`, strip `messageContextInfo` when forwarding messages, restrict chat-state routing and deletion marks to confirmed LID mappings, restart the registration socket when pairing-code RPC fails, handle plain `Long` objects in `toUnixSeconds`, and suppress teardown limiter errors during inbound message handling.
+- Sessions (HA): skip linked sessions without local auth credentials during boot auto-start and takeover sweeps, fence message projector revokes and journal-restored recovery writes on cluster ownership and boot recovery, guard orphan teardown starts, renew lapsed own leases with post-SQL claim generation checks, scrub ownership and `pairedNodeId`/`pairedNodeUrl` from backup exports while preserving destination affinity on in-place restores, and unify shared main-DB proxy checks.
+- Plugins & integrations: await `PluginStorageService` hydration in `PluginLoaderService` and `EngineFactory` before boot scan and built-in engine registration, close the duplicate-delivery window between integration redrive and reconciler, use a monotonic clock for webhook deadlines, avoid phantom PostgreSQL base-host redirect sanitization on stale replicas, and bound sparse-array traversal during `ctx.storage.set` quota pre-checks.
+- Data, search, storage & messaging: preserve inherited PostgreSQL `DATABASE_NAME` in `MAIN_DATABASE_NAME` when switching the data DB to SQLite, bound `webhook_outbox_events` export batch memory, preserve the recovery journal when boot rewrite fails, reject tar directory entries declaring non-zero size during storage import, skip redundant SQLite FTS boot checks while rethrowing non-corruption errors, persist bulk item results before progress checkpoints, preserve repeated query arrays for `400` validation, and drop the legacy cold-chat SQL fallback.
+- Dashboard: add request/blob/auth timeouts, isolate modal pending state, surface failed sign-out with bounded logout wait, filter `hdCopyOf` previews, fit the API keys table cleanly at 1440px, and align `EngineHistoryMessage` with `ChatHistoryMessageDto`.
+- SDKs: redact URLs and paths in Go and PHP errors, gate `Idempotency-Key` routes cleanly, align JavaScript and Python error and null-array formatting, and keep operation type bindings aligned.
+
+### Dependencies
+
+- Update `i18next` to 27.2.12, `lucide-react` to 1.90.0, and `minimatch` to 11.0.13 in the dashboard bundle.
+- Update `protobufjs` to 7.6.6, `terser` to 5.51.4, `hono` to 4.13.27, and `@hono/node-server` to 2.1.12 in the server lockfile.
+
+## [0.38.0] - 2026-12-14
+
+### Upgrade notes (behavior changes)
+
+- Image: global `npm`, `npx`, and `corepack` are removed from the production image; run in-container migrations with `node --run migration:run:prod` (and `migration:revert:prod` / `migration:show:prod`, plus the `:main:prod` equivalents for the main DB) instead of `npm run`.
+- Main database: migration `CreatePluginRegistryAndKvTables1795000000000` adds `plugin_registry` and `plugin_kv` to the main database; before rolling back to `0.37.0` with `main.sqlite` kept, run `node --run migration:revert:main:prod` in the new image until `node --run migration:show:main:prod` lists it pending, or `0.37.0` refuses to boot with `MainSchemaMismatchError` (see `docs/14-migration-guide.md`).
+- Bulk messaging: migration `AddMessageBatchResultsAndMessageIndexes1792600000000` stores new bulk item outcomes in `message_batch_results` instead of `message_batches.results`; before rolling back to `0.37.0` with the database kept, run `node --run migration:revert:prod` in the new image to copy results back into `message_batches.results` (see `docs/14-migration-guide.md`).
+- Infra: `PUT /api/infra/config` and `GET /api/infra/storage/export` return `409 Conflict` when concurrent config writes or storage exports overlap.
+- Baileys: image, product, and image status sends reject SVGs and images over 50M pixels with `400` before writing to the socket.
+- Go and Java SDKs: `CreateCallLinkRequest.StartTime` / `CreateCallLinkRequest.startTime` changed from `float64` / `Double` to `int64` / `Long` to match the integer OpenAPI contract.
+
+### Added
+
+- Messages: on Baileys, the message a contact sends by tapping a Meta Click-to-WhatsApp ad carries `adReferral` (the ad's id, link, headline, click id and conversion source) in `message.received` and `metadata.adReferral`, so a client can tell which ad brought each contact ([#2301](https://github.com/rmyndharis/OpenWA/issues/2301)). Thanks @csura-jflores.
+- Horizontal scaling: opt-in `MAIN_DATABASE_TYPE=postgres` stores `api_keys`, `audit_logs`, `browser_sessions`, `plugin_registry`, and `plugin_kv` in PostgreSQL with a dedicated `migrations_main` ledger.
+- Horizontal scaling: Redis pub/sub propagates API key, browser session, plugin registry, and WebSocket evictions across replicas, and session proxy requests forward the `openwa_session` cookie.
+- Helm chart: support `replicaCount > 1` with Downward-API `NODE_ID`/`POD_NAME`, headless `NODE_URL`, configurable `clusterDomain`, and 63-character-safe headless service naming.
+- Bulk messaging: store per-item bulk send outcomes in child table `message_batch_results` instead of rewriting `message_batches.results` JSON on every send.
+- Database: add composite and partial `messages` indexes (`IDX_messages_createdAt_direction_sessionId`, `IDX_messages_sessionId_chatId_direction_createdAt`, `IDX_messages_mediaPath_createdAt_id`) and drop the redundant `messages(status)` index.
+- SDKs: add deterministic OpenAPI wire type generation (`scripts/generate-sdk-types.mjs`) across JavaScript, Python, Go, Java, and PHP with a CI drift check (`npm run check:sdk-types`), and replace the remaining inline `@ApiBody` schemas with `AddLabelDto` and `SubscribeChannelDto`.
+- CI: add a scheduled `chrome-drift` check in `security-scan.yml` comparing the Dockerfile Chrome for Testing pin against Stable.
+
+### Changed
+
+- Baileys engine: upgrade `@whiskeysockets/baileys` 7.1.1 to 7.2.0 (`libsignal` 7.0.0 to 7.0.1, `baileys-core` 0.6.1, `protococktail` 3.x), retire `scripts/patch-baileys-ciphertext-retry.js` (now upstream), narrow `scripts/patch-baileys-pairing.js` to the QR-timer and closed-socket guards in `socket.js`, adapt `scripts/patch-baileys-status-ack.js` to the new `handleStatus` shape, and add `listIds` to `useAtomicMultiFileAuthState` for `message-secret` cleanup.
+- Plugins: migrate local KV storage in `PluginStorageService` to per-plugin-queued async `fs.promises`, drain writes on teardown/uninstall, enforce symlink/realpath containment, and bound `PluginWorkerHost` `storage.*` queues with webhook timeout eviction.
+- Image: strip global `npm`, `npx`, and `corepack` from the production stage and remove all 22 `node-tar` `.trivyignore` entries.
+- Compose: pin `postgres:16-alpine` and `redis:7-alpine` by multi-arch digest in `docker-compose.yml` and cap `/tmp` tmpfs mounts to `512m` (`rw,noexec,nosuid,size=512m`).
+- CI: verify `js-sdk-release.yml` npm/undici tarballs by SHA-512, build and smoke-test arm64 release images natively on `ubuntu-24.04-arm`, split `audit` from `lint` in `release.yml`, and paginate staging package cleanup.
+- Build and tests: add `OPENWA_SKIP_DASHBOARD_POSTINSTALL` and shell-free dashboard installs in `scripts/postinstall.js`, and consolidate `test:docs` into `jest.docs.config.cjs`.
+- Code structure: split `dashboard/src/pages/Chats.tsx`, `MessageProjectorService`, and `BaileysEvents` into smaller collaborator modules with no public API change.
+
+### Fixed
+
+- Baileys: close a reconnect-drop race during startup, abort reconnects on terminal 440/403 closes, run full local cleanup on pre-socket `logout()`, and fence/drain atomic auth-store writes across `disconnect()`, `destroy()`, `clearAuthState()`, terminal closes, `logout()`, and `EngineFactory.purgeSessionData()`.
+- Baileys: preserve `429` throttling errors in `send()` and `sendProduct()`, map `groupMetadata()` failures in `deleteMessage()`, fence group ack aggregation on store generation, and drain `releasedChatUpdates` before emitting in the event-buffer patch.
+- whatsapp-web.js: cancel in-flight onboarding probe timers, skip post-teardown dialog diagnostics on disconnect or destroy, and refund cold-reachout budgets when pre-write group checks hit dead-page transport errors.
+- Webhooks: delay retries on transient Redis/DB errors instead of recording payload-less failures, consult stored message changes before stale `unwrittenChange` marks in `deliver()` and `replayCopy()`, and isolate Note-to-Self `message.sent` and `message.received` outbox rows.
+- Webhooks: fix a `writeJobMarks` microtask race, clamp hold-wait delays to `[1000, 2147483647]` ms, and handle `BigInt`, invalid dates, and empty `statusId` in idempotency keys.
+- Plugins: guard worker capability error replies against closed ports, coalesce concurrent send-dedup waiters without TTL bypass, cap `manifest.id` at 120 characters, CAS-gate dead-letter retirement, and retire malformed redrive rows.
+- Integrations: withhold shared wildcard `plugin.config` from concrete instances, and retract both secret and non-secret keys when a wildcard instance is disabled, removed, or narrowed.
+- Plugins (HA): apply atomic PostgreSQL `plugin_registry` patches, schema default seeding, and per-session `sessionConfig`/`activeSessions` deltas without clobbering peer writes, await durable registry writes on install/update, delete registry rows from PostgreSQL even on cold local replica caches, preserve extension defaults during remote sync, and fence remote reconciles behind active local lifecycle operations.
+- Runtime: fix `SendPacingService` cold-cap double counting on repeat sends, select `echoOf` in `MessageSendService.rerunSentWrite()`, clear `MessageProjector` ack-reconcile timers on shutdown, and fence async inbound, history, status, and mutation paths on cluster ownership loss.
+- Storage and infra: reject trailing-slash and case variants of `.fallback-sync-pending`, rebuild corrupted SQLite `messages_fts` tables when triggers already match, schema-qualify PostgreSQL `DROP INDEX`/`DROP TABLE` migrations on custom `search_path`, bound `openSqliteReader` busy timeouts to signed 32-bit integers, and cover `MAIN_DATABASE_TYPE=postgres` across secret validation, split-DB config saves, Compose Postgres init (including `MAIN_DATABASE_USERNAME` fallback), and host-pin restart guards.
+- Auth, audit, and query validation: serialize replacement browser-session logins against cap races, prevent `ActiveKeyIndex` in-flight loads from resurrecting evicted credentials, evict only stale sockets on authorization sweeps, clamp `audit_logs` columns for PostgreSQL, reject non-scalar or NUL query filters across audit, webhook failures, messages, contacts, sessions, and search, and fix IPv4-mapped IPv6 CIDR and `%zone` matching.
+- Dashboard: update `role`, `scoped`, and cached actor state on live WebSocket authorization eviction, preserve manually marked-unread (`-1`) chats on unseen leave or load error, fix cross-tab re-login races and `403` chat-restricted session probes, and resolve cached `@lid` phone numbers across row actions and the Unknown filter.
+- Java SDK: serialize explicit `null` fields on generated `OpenApiSchemas.MuteChatDto` and `UpdateSessionProxyDto` payloads and reject literal backslash dot-segments in `Http.buildUrl`.
+
+### Security
+
+- WebSocket & MCP: short-circuit in-flight `subscribe` re-validation on evicted sockets before emitting, disconnecting, or joining rooms, and enforce `groupId` length caps on group write tools.
+- Docker & Storage: enforce `STORAGE_IMPORT_MAX_BYTES` and `STORAGE_IMPORT_MAX_TOTAL_BYTES` on non-regular tar entries during archive import, canonicalize `SESSION_DATA_PATH` with `cd -P` before clearing Chromium `Singleton*` locks in `docker-entrypoint.sh`, and use `lstat` when sweeping stale import temp directories.
+
+### Dependencies
+
+- Update `helmet` to 9.0.0, `@aws-sdk/client-s3` to 3.1189.0 and `bullmq` to 6.7.13 in the gateway.
+- Update `@fontsource-variable/*` fonts to 5.3.1, `@tanstack/react-query` to 5.108.7 and `lucide-react` to 1.89.0 in the dashboard bundle.
+- Update `vite` to 8.4.2 and `jsdom` to 31.2.0 in the dashboard, `eslint-config-prettier` to 10.2.0 in the gateway, and `@types/node` to 22.20.8 and `typescript-eslint` to 8.75.0 in both; these are build, lint and test tooling only.
+- Update `guzzlehttp/guzzle` to 8.7.0 in the PHP SDK lockfile (closing `GHSA-q8xj-qg45-4pvq`) and `maven-surefire-plugin` to 3.7.0 in the Java SDK; these touch development and test setups only.
+
+## [0.37.0] - 2026-12-11
+
+### Upgrade notes (behavior changes)
+
+- The amd64 image moves from Chrome for Testing 158 to 159.
+- An amd64 rollback to 0.36.0 or earlier deletes the stored whatsapp-web.js logins (Baileys sessions are unaffected) unless `sessions/` is restored from a backup taken before the first start on 0.37.0 (see `docs/11-operational-runbooks.md`).
+- The arm64 image runs the chromium Debian ships when it is built, whose major can differ between releases.
+- WebSocket: an `unsubscribe` that names `events` leaves only the rooms of those events, where 0.36.0 ignored the field and left every room of the session.
+- WebSocket: an `unsubscribe` whose `events` is not an array or names no recognized event is rejected with `INVALID_EVENTS`.
+- WebSocket: to leave every room of a session as before, send no `events`, or `"*"`.
+- WebSocket: a chat-restricted key whose `"*"` subscription is narrowed by a blocked chat event joins one more room per allowed group or privacy id, for `chat.update`.
+- WebSocket: such a subscription close to the 4096-room limit can therefore be refused with `TOO_MANY_SUBSCRIPTIONS`.
+- Baileys: the migration `AddChatStateDeletionFloor1792500000000` adds a nullable `deletionFloor` column to `chat_states`; before a rollback to 0.36.0 that keeps the database, run `npm run migration:revert:prod` in the 0.37.0 image, or 0.36.0 lists a chat deleted on the phone or through the API and re-created by a message as an empty chat when the gateway holds none of its messages (see `docs/14-migration-guide.md`).
+- Baileys: a rollback that imports a 0.37.0 data export into 0.36.0 skips `deletionFloor` and cannot be reverted, so restore the pre-upgrade backup without merging that export to avoid the empty chats (see `docs/14-migration-guide.md`).
+- Baileys: editing or deleting a channel message can take up to a minute to answer, so raise a client's request timeout above the SDKs' 30 s default.
+- Baileys: deleting a channel post made before 0.37.0 always answers `503`, since the gateway holds no server id for it.
+
 ### Added
 
 - Dashboard: Chats can announce new incoming messages with a tone and a browser notification, turned on per session with the bell in the chat list header; a click opens the message in its session ([#2233](https://github.com/rmyndharis/OpenWA/issues/2233)). Thanks @nniejadlik.
-- WebSocket: `unsubscribe` takes an optional `events` list and then leaves only the rooms of those events; with `events` absent, `null` or empty it still leaves every room of the session.
+- WebSocket: `unsubscribe` takes an optional `events` list and leaves only the rooms of those events, answering with the recognized events it named.
+- WebSocket: an `unsubscribe` with `events` absent, `null` or empty still leaves every room of the session.
 - Report a chat's mute and archive changes as a `chat.update` webhook and WebSocket event on both engines, with a `changedAt` time to order two updates that arrive out of order; the JavaScript, Python, Go and Java SDKs list the event name.
 
 ### Changed
 
-- Baileys engine: `@whiskeysockets/baileys` 7.0.0-rc14 to 7.1.1 and `libsignal` 6.0.0 to 7.0.0; the media stream, media signal and app-state patches are removed, as the library carries those fixes. Thanks @Purushotham-Prajapati-24.
-- Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` after a minute, with nothing sent and a keyed send's `Idempotency-Key` freed.
-- Baileys: editing or deleting a channel message waits for WhatsApp's acknowledgement, answering `403` when WhatsApp refuses it and `503` when none arrives within a minute; deleting a post the gateway holds no server id of, such as one made before this version, answers `503` without sending anything.
+- Baileys engine: `@whiskeysockets/baileys` 7.0.0-rc14 to 7.1.1 and `libsignal` 6.0.0 to 7.0.0; the media stream, media signal and app-state patches are removed, as the library carries those fixes ([#2251](https://github.com/rmyndharis/OpenWA/issues/2251)). Thanks @ulises2k and @Purushotham-Prajapati-24.
+- Baileys: a send whose recipient lookup WhatsApp never answers fails with `503` within a minute, with nothing sent and a keyed send's `Idempotency-Key` freed.
+- Baileys: editing or deleting a channel message waits up to a minute for WhatsApp's acknowledgement.
+- Baileys: a channel message edit or delete answers `403` when WhatsApp refuses it and `503` when no acknowledgement arrives within a minute.
+- Baileys: deleting a channel post the gateway holds no server id of, such as one made before 0.37.0, answers `503` without sending anything.
 - Baileys: `scripts/patch-baileys-ciphertext-retry.js` lets a message that decrypts only on a retry update its chat and report its RSVP, which 7.1.1 skips as a repeat.
 - Baileys: `scripts/patch-baileys-status-ack.js` replaces the `<status>` handler the library now registers, keeping one plain ack for every outcome.
 - Baileys: `scripts/patch-baileys-sync-actions.js` passes on the date of each app-state chat action and the messages a chat deletion covered, which 7.1.1 drops.
+- WebSocket: a chat-restricted key takes one room per allowed phone number instead of two, so its connection can follow twice as many.
+- CI: the image is built once per architecture, on a native runner and alongside the other jobs; a `publish` job tags it `:<sha>` once every job has passed, and `:main` while the commit is the branch head.
+- CI: a pull request that changes only documentation skips the dashboard, shell script, chart, build and image jobs.
+- CI: the non-root and engine-library image smoke tests run on the arm64 build as well as the amd64 one.
+- Image (amd64): update Chrome for Testing from 158.0.8127.107 to 159.0.8154.59, for the browser security fixes released since.
 
 ### Fixed
 
 - Baileys: an RSVP from the event's own poster, the account's answer from its phone included, is reported as `event.response`; it was dropped in a 1:1 chat, and in a group when the RSVP did not name its poster.
 - Baileys: the mute and pin a newly linked account syncs for a chat its recent history does not carry are kept, and so is its archive while the account keeps chats archived; the chat is listed with them.
 - Baileys: a chat's mute, archive or pin change made while linking still synced is applied at once, not held until the chat's history arrives.
-- Baileys: a chunk of a full history sync no longer overwrites a chat's newer mute, archive or pin.
+- Baileys: a history sync chunk no longer overwrites a chat's newer mute, archive or pin, including a change that arrives just before the chunk.
+- Baileys: a contact's status no longer rewrites the stored lid pairing and session on every delivery, and a poster's new number is learned without a lookup.
 - whatsapp-web.js: a chat deleted on the phone or through the API no longer comes back as an empty chat in the chat list.
-- Baileys: a chat deleted on the phone while the session was unlinked is no longer listed after it links again.
-- Baileys: a chat deletion is dated by the newest message it removed, so a message sent after it re-creates the chat however late it arrives.
+- Baileys: a chat deleted on the phone while the session was unlinked is no longer listed after it links again, nor after a restart unless the read of its stored messages fails or takes over ten seconds.
+- Baileys: a message the gateway cannot read, with no text, that came before a chat was deleted on the phone no longer lists the deleted chat again.
+- Baileys: a message sent after the newest one a chat deletion removed or named re-creates the chat however late it arrives.
+- Baileys: a chat deleted on the phone is listed again, with its state and without the messages the deletion covered, when a mute, archive, pin or unread mark is set on it afterwards.
+- Baileys: once the gateway knows both holders of a reassigned phone number, deleting one holder's chat no longer hides or breaks the other's.
+- Baileys: a chat deleted on the phone and re-created by a new message no longer lists its other spelling (phone or lid) with the last message from before the deletion, also after a restart and when the gateway learns of the deletion after that message.
+- Baileys: an update dated before a contact's chat deletion no longer applies to the chat once a new message has re-created it.
+- Baileys: a read mark, clear or delete of a re-created contact chat no longer keys a message from before its deletion.
+- Dashboard: a read followed by a pin, archive, mute or rename of the chat no longer hides the unread count of a newer message.
+- Dashboard: messages in a chat the list does not show reload the chat list at most once a minute, not once per message.
+- Baileys: a send, reaction, edit, delete, pin, status post or status delete that failed before anything was written, after a reconnect or stop, no longer answers that it may have happened, and frees its `Idempotency-Key`.
+- Sessions: deleting a session, or importing data that replaces the sessions, drops the state the gateway kept in memory for it (liveness probes, send pacing, cached webhook subscriptions, failing-receiver marks, edit marks), where each deleted session left a small entry until a restart.
 
 ### Security
 
 - Baileys: a Signal session opened, closed or pruned is no longer printed to the process output.
 - Baileys: a retry receipt is answered only with a message the account sent.
-- Baileys: the server's certificate is verified in the Noise handshake.
-- Baileys: a downloaded media file is checked against its MAC and fetched from WhatsApp media hosts only, redirects included; a file that fails the check or is cut short is not delivered with its message.
+- Baileys: the Noise handshake checks that the server's certificate is for the key the server presents.
+- Baileys: a downloaded media file is fetched from WhatsApp media hosts only, redirects included.
+- Baileys: a downloaded media file that fails its MAC check or is cut short is not delivered with its message.
 - Baileys on Windows: a backslash in a key id is mapped in the auth file name like a slash.
-- Override `unzipper` to `^0.12.5` (0.12.5 installed), closing GHSA-2756-j7rr-9464, a path traversal on archive extraction; `whatsapp-web.js` 1.34.8 pins 0.12.3 for its `RemoteAuth` strategy, which OpenWA does not use.
+- Override `unzipper` to `^0.12.5` (0.12.5 installed), closing GHSA-2756-j7rr-9464, a path traversal on archive extraction.
+- `whatsapp-web.js` 1.34.8 pins `unzipper` 0.12.3 for its `RemoteAuth` strategy, which OpenWA does not use.
+- Image (amd64): the Chrome for Testing archive is checked against a pinned sha256 before it is unpacked.
+- Image: Node.js 22.23.5 to 22.24.0, a security release for the `http`, `http2`, `https`, `tls`, `crypto` and `permission` modules.
+- Image: patch npm's bundled Undici to 6.29.2 in the production image and the JavaScript SDK publishing toolchain, closing four advisories, three of them high-severity (GHSA-fgj4-8x8v-fqhm, GHSA-h5rf-4xrf-76mc, GHSA-5p8q-mfqp-v63m).
+- Image: npm and the Undici copy it bundles are not on the request path.
+- Image: CVE-2026-140118 and CVE-2026-140119 (`tar` 7.5.22) in the npm CLI's own bundle are accepted in `.trivyignore` until npm ships a fixed copy; npm is not on the request path.
+
+### Dependencies
+
+- Update `undici` to 8.14.1 in the gateway, closing the 13 advisories published for 8.13.1 on 2026-12-04, seven of them high-severity; it ships in the runtime tree.
+- Update `@aws-sdk/client-s3` to 3.1185.0, `bullmq` to 6.7.12, `ioredis` to 6.1.1, `sharp` to 0.35.6 and `typeorm` to 1.1.4 in the gateway.
+- Update `i18next` to 27.2.11, `lucide-react` to 1.88.0, `@tanstack/react-query` to 5.108.6 and `recharts` to 3.11.3 in the dashboard bundle.
+- Update `vite` to 8.4.1 and `@vitejs/plugin-react` to 6.3.1 in the dashboard, `concurrently` to 10.1.0 in the gateway, and `eslint` to 10.16.0, `globals` to 17.15.0 and `prettier` to 3.10.2 in both; these are build, lint and test tooling only.
+- Update `guzzlehttp/guzzle` to 8.6.2 and `guzzlehttp/psr7` to 3.6.1 in the PHP SDK lockfile; this touches development and test setups only.
+- Update the pinned digest of the `tecnativa/docker-socket-proxy` 3.4 image in the bundled Compose file.
 
 ## [0.36.0] - 2026-12-08
 

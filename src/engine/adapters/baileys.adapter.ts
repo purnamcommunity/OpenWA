@@ -58,6 +58,7 @@ import {
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineNotSentError, markNothingSent } from '../../common/errors/engine-not-sent.error';
+import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { createLogger } from '../../common/services/logger.service';
@@ -138,6 +139,9 @@ export class BaileysAdapter implements IWhatsAppEngine {
           this.logger.warn('chat.update consumer failed', { chatId: event.chatId, error: String(error) });
         }
       },
+      // The lifecycle delegate is built below: the read runs long after, when a deletion is dated.
+      chatIds => this.lifecycle.readStoredRows(chatIds),
+      () => this.accountClears,
     );
     // Constructed before messaging: the messaging delegate's own-send echo maps through
     // events.mapMessage (and the lifecycle delegate clears that same live-call cache on teardown).
@@ -209,7 +213,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
           const callback = this.callbacks.onStoredCopyRefused;
           const current = clears === this.accountClears;
           if (lib && callback && msg.key.id && current && isDatabaseUnavailable(error)) {
-            callback({ messageId: msg.key.id, raw: keptInboundRaw(lib, copy) });
+            // The acknowledgement can be handled while the write is in flight, when no copy is kept for it to revise.
+            callback({ messageId: msg.key.id, raw: keptInboundRaw(lib, this.events.withServerId(copy)) });
           }
           throw error;
         });
@@ -251,7 +256,11 @@ export class BaileysAdapter implements IWhatsAppEngine {
       chatJid: chatId => this.sessionStore.chatJid(chatId),
       forgetGroupMetadata: groupId => this.lifecycle.groupMetadata.invalidate(groupId),
       getEphemeralExpiration: chatId => this.sessionStore.getEphemeralExpiration(chatId),
-      getStoredMessage: messageId => this.config.messageStore?.getMessage(this.config.dbSessionId, messageId),
+      // A channel post's server id the store refused to keep is still known here, and a delete of the post needs it.
+      getStoredMessage: messageId =>
+        this.config.messageStore
+          ?.getMessage(this.config.dbSessionId, messageId)
+          .then(stored => (stored ? this.events.withServerId(stored) : stored)),
       keepUnreadInbound: (msg, targetId) => {
         const lib = this.lifecycle.loadedLib;
         const callback = this.callbacks.onInboundUnreadable;
@@ -981,9 +990,11 @@ export class BaileysAdapter implements IWhatsAppEngine {
       // Still 403, but no longer an EngineRefusedError: the send breaker counts WhatsApp refusing a
       // send, and a catalog read it refused says nothing about the account's send standing.
       if (error instanceof EngineRefusedError) throw markNothingSent(new ForbiddenException(error.message));
-      // A lookup that timed out or was throttled failed before the message was handed to WhatsApp, and so did
-      // any other failure of this read: the write comes after it.
-      if (error instanceof EngineTransportError) throw new EngineNotSentError(error.message);
+      // A lookup that timed out failed before the message was handed to WhatsApp, and so did any other failure
+      // of this read: the write comes after it. A rate limit keeps its own class so the send breaker still sees it.
+      if (error instanceof EngineTransportError && !(error instanceof EngineThrottledError)) {
+        throw new EngineNotSentError(error.message);
+      }
       throw markNothingSent(mapSendRefusal(error));
     });
     this.ensureReadySocket(sock);

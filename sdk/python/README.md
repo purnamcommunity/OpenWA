@@ -1,6 +1,6 @@
 # rmyndharis-openwa
 
-This document describes SDK 0.17.0. The `chat.update` webhook event name requires OpenWA 0.36.1 or later. `messages.send_album` requires OpenWA 0.34.0 or later. The `deniedPermissions` key of the `auth()` response requires OpenWA 0.33.0 or later. The `idempotency_key` parameter on `messages.click_button` requires OpenWA 0.32.0 or later, and `SessionStatsOverview.memoryUsage` is optional starting in OpenWA 0.32.0. The `phone` key of a chat summary requires OpenWA 0.31.0 or later. The `linkPreview` key of a session's config requires OpenWA 0.30.3 or later. `messages.receipts` requires OpenWA 0.28.0 or later. `contacts.lid` requires OpenWA 0.27.1 or later. `groups.set_member_label`, the `match` key of the search query, and the `thumbnailUrl` and `thumbnailBase64` keys of `CustomLinkPreview` require OpenWA 0.27.0 or later. Send idempotency, webhook failure redrive, message-window filters, poll choices, last-message types, and the `event.response` webhook event name require OpenWA 0.25.0 or later. The `message.receipt` and `poll.vote` webhook event names require OpenWA 0.26.0 or later.
+This document describes SDK 0.19.1. The optional `relink` argument on `sessions.start` requires OpenWA 0.39.0 or later. The `chat.update` webhook event name requires OpenWA 0.37.0 or later. `messages.send_album` requires OpenWA 0.34.0 or later. The `deniedPermissions` key of the `auth()` response requires OpenWA 0.33.0 or later. The `idempotency_key` parameter on `messages.click_button` requires OpenWA 0.32.0 or later, and `SessionStatsOverview.memoryUsage` is optional starting in OpenWA 0.32.0. The `phone` key of a chat summary requires OpenWA 0.31.0 or later. The `linkPreview` key of a session's config requires OpenWA 0.30.3 or later. `messages.receipts` requires OpenWA 0.28.0 or later. `contacts.lid` requires OpenWA 0.27.1 or later. `groups.set_member_label`, the `match` key of the search query, and the `thumbnailUrl` and `thumbnailBase64` keys of `CustomLinkPreview` require OpenWA 0.27.0 or later. Send idempotency, webhook failure redrive, message-window filters, poll choices, last-message types, and the `event.response` webhook event name require OpenWA 0.25.0 or later. The `message.receipt` and `poll.vote` webhook event names require OpenWA 0.26.0 or later.
 
 Official Python SDK for [OpenWA](https://github.com/rmyndharis/OpenWA), the open-source WhatsApp API Gateway. OpenWA is an independent project, not affiliated with or endorsed by WhatsApp or Meta.
 
@@ -88,7 +88,8 @@ though the gateway may still complete the request: retry a send only with the sa
 is draining or short of a dependency, or, on Baileys, WhatsApp throttled (code 429) or timed out
 (code 408) the request. Back off and retry later instead of at once, because repeating a throttled
 request straight away prolongs the throttle; a catalog 503 can persist because WhatsApp may never
-answer that query, so bound any retry. A 429 from the global rate limiter lifts when its window
+answer that query, and so can the 503 of deleting a channel post made before the gateway kept its
+server id, so bound any retry. A 429 from the global rate limiter lifts when its window
 expires (seconds for the per-second tier, up to an hour for the hourly tier by default), and
 `.retry_after_seconds` carries its `Retry-After` header. A 429 whose `.code` is
 `"SEND_PACING_LIMITED"` is usually not transient: do not retry it before `.retry_after_seconds`,
@@ -186,8 +187,11 @@ rejects the upload, so configure it first.
 Cutting a release:
 
 1. Bump `version` in `pyproject.toml` and land it on `main`.
-2. Tag that commit `py-sdk-v<version>` (e.g. `py-sdk-v0.17.0`) and push the tag.
-   The SDK has its own version line — the monorepo's `v*` tags are the app
+2. If this release targets a new gateway version, push the server tag `vX.Y.Z`
+   alone first and wait for `release.yml` (`verify-published`) to pass. Then tag
+   the commit `py-sdk-v<version>` (e.g. `py-sdk-v0.19.1`) and push that tag in
+   its own `git push origin py-sdk-v<version>` command.
+   The SDK has its own version line; the monorepo's `v*` tags are the app
    version and never trigger an SDK publish.
 3. The workflow re-runs the test suite, builds the sdist and wheel, and
    uploads. The artifacts published are the ones those tests passed against.

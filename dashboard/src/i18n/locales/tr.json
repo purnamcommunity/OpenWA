@@ -189,7 +189,12 @@
       "post": "Paylaş",
       "posted": "Durum paylaşıldı",
       "postFailed": "Durum paylaşılamadı",
-      "imageFile": "Durum görseli"
+      "imageFile": "Durum görseli",
+      "manualRecipientPlaceholder": "Telefon numarası veya JID (ör. +628123456789)",
+      "manualRecipientsEmpty": "En az bir telefon numarası veya JID ekleyin.",
+      "invalidRecipient": "Ülke kodu içeren geçerli bir telefon numarası veya WhatsApp kimliği (@c.us, @s.whatsapp.net veya @lid) girin.",
+      "addRecipient": "Ekle",
+      "removeRecipient": "{{recipient}} kaldır"
     },
     "channels": {
       "notSupported": "Kanallar Baileys motorunda desteklenmemektedir.",
@@ -208,7 +213,9 @@
       "clickButton": "Düğmeye tıklanamadı",
       "fileTooLarge": "Dosya çok büyük (maks 18 MB)",
       "searchHitSessionNotReady": "Bu mesajın oturumu bağlı değil",
-      "searchHitChatNotListed": "Bu mesajın sohbeti listede bulunamadı"
+      "searchHitChatNotListed": "Bu mesajın sohbeti listede bulunamadı",
+      "sendUncertainTitle": "Mesaj sonucu belirsiz",
+      "sendUncertain": "Sonuç belirsiz. Tekrar göndermeden önce sohbeti kontrol edin."
     },
     "loadMessagesError": "Mesajlar yüklenemedi. Sunucu kayıtlarını kontrol edin.",
     "messageStatus": {
@@ -227,7 +234,7 @@
       "unsupported": "Bu tarayıcı bildirim gösteremediğinden yalnızca ses çalar.",
       "insecure": "Tarayıcı bildirimleri için panelin HTTPS üzerinden veya localhost üzerinde açılması gerektiğinden yalnızca ses çalar."
     },
-    "tooManySubscriptions": "Bazı canlı güncellemeler ve uyarılar eksik: bu anahtarın izin verilen sohbet listesi tek bir bağlantı için çok uzun. Listeyi kısaltın veya diğer oturumların uyarılarını kapatın.",
+    "tooManySubscriptions": "Bazı canlı güncellemeler ve uyarılar eksik: bu bağlantı çok fazla oturumu takip ediyor. Diğer oturumların uyarılarını kapatın veya oturum sayısını azaltın.",
     "clearSearch": "Aramayı temizle",
     "filters": {
       "label": "Sohbetleri filtrele",
@@ -289,6 +296,7 @@
       "name": "Grup adı",
       "picture": "Grup resmi",
       "pictureHint": "Yeni bir grup resmi seçmek için bu alana tıklayın.",
+      "pictureUnsupported": "Yalnızca JPEG, PNG ve WebP görselleri desteklenir.",
       "readOnlyHint": "Bu grubu yalnızca grup yöneticileri değiştirebilir.",
       "description": "Açıklama",
       "descriptionPlaceholder": "Grup açıklaması (isteğe bağlı)",
@@ -400,7 +408,8 @@
     "help": "Yardıma mı ihtiyacınız var?",
     "viewDocs": "Dokümantasyonu Görüntüle",
     "footer": "Yudhi Armyndharis ve OpenWA Topluluğu tarafından ❤️ ile yapılmıştır",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "Çıkış isteği ağ geçidine ulaşmadı. Yeniden giriş yapana veya site çerezlerini temizleyene kadar tarayıcı oturum çerezi etkin kalabilir."
   },
   "dashboard": {
     "title": "Kontrol Paneli",
@@ -500,6 +509,12 @@
       "teardownPendingTitle": "Oturum Başlatılıyor",
       "teardownPending": "Bu oturum için bir kimlik bilgisi sıfırlama işlemi devam ediyor. Lütfen biraz bekleyip tekrar deneyin.",
       "errorTitle": "Başlatma Başarısız"
+    },
+    "relink": {
+      "title": "Oturumu Bu Düğümde Yeniden Bağla",
+      "message": "<strong>\"{{name}}\"</strong> oturumu için kayıtlı kimlik bilgileri başka bir düğümde bulunuyor.",
+      "warning": "Yeniden bağlama bu düğümde yeni bir eşleştirme başlatır ve yeni bir QR kodu taramayı veya eşleştirme kodu girmeyi gerektirir.",
+      "confirm": "Oturumu Yeniden Bağla"
     },
     "qr": {
       "title": "QR Kodunu Tara",
@@ -1077,8 +1092,11 @@
       },
       "progress": "{{total}} içerisinden {{sent}} gönderildi · {{failed}} başarısız · {{pending}} beklemede",
       "cancel": "Toplu İşlemi İptal Et",
-      "cancelling": "İptal ediliyor..."
-    }
+      "cancelling": "İptal ediliyor...",
+      "progressUnavailable": "Canlı ilerleme takibi için messages:read izni gereklidir."
+    },
+    "uncertainLabel": "Sonuç Belirsiz",
+    "sendUncertain": "Sonuç belirsiz. Tekrar göndermeden önce sohbeti kontrol edin."
   },
   "numberChecker": {
     "subtitle": "Telefon numaralarının aktif bir WhatsApp hesabı olup olmadığını mesaj göndermeden sessizce kontrol edin",

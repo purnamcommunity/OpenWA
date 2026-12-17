@@ -15,6 +15,7 @@ import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { MessageBatch, BatchStatus } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
@@ -104,6 +105,7 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -178,6 +180,70 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     expect(restored.nodeUrl).toBe('http://10.0.0.5:2785');
     expect(new Date(restored.claimedAt as unknown as string).toISOString()).toBe(claimedAt.toISOString());
     expect(new Date(restored.leaseExpiresAt as unknown as string).toISOString()).toBe(leaseExpiresAt.toISOString());
+  });
+
+  it('scrubs node ownership and paired-node affinity on export and preserves destination pairedNodeId/pairedNodeUrl on in-place restore', async () => {
+    await seedSession('live-paired');
+    await seedSession('stopped-paired');
+    await seedSession('unpaired');
+
+    const leaseExpiresAt = new Date(Date.now() + 60_000);
+    await ds.getRepository(Session).update(
+      { id: 'live-paired' },
+      {
+        nodeId: 'pod-a',
+        claimedAt: new Date(),
+        leaseExpiresAt,
+        nodeUrl: 'http://10.0.0.5:2785',
+        pairedNodeId: 'pod-a',
+        pairedNodeUrl: 'http://10.0.0.5:2785',
+      },
+    );
+    await ds.getRepository(Session).update(
+      { id: 'stopped-paired' },
+      {
+        nodeId: null,
+        claimedAt: null,
+        leaseExpiresAt: null,
+        nodeUrl: null,
+        pairedNodeId: 'pod-b',
+        pairedNodeUrl: 'http://10.0.0.6:2785',
+      },
+    );
+
+    const dump = await controller.exportData().then(readExport);
+    for (const exported of dump.tables.sessions as unknown as Record<string, unknown>[]) {
+      expect(exported).not.toHaveProperty('nodeId');
+      expect(exported).not.toHaveProperty('claimedAt');
+      expect(exported).not.toHaveProperty('leaseExpiresAt');
+      expect(exported).not.toHaveProperty('nodeUrl');
+      expect(exported).not.toHaveProperty('pairedNodeId');
+      expect(exported).not.toHaveProperty('pairedNodeUrl');
+    }
+
+    // Inject foreign cluster affinity into the archive payload to prove import ignores it.
+    for (const row of dump.tables.sessions as unknown as Record<string, unknown>[]) {
+      row.pairedNodeId = 'foreign-cluster-pod';
+      row.pairedNodeUrl = 'http://198.51.100.77:2785';
+    }
+
+    const res = await controller.importData({ tables: dump.tables });
+    expect(res.warnings).toEqual([]);
+    expect(res.imported).toBe(true);
+
+    const liveRestored = await ds.getRepository(Session).findOneByOrFail({ id: 'live-paired' });
+    expect(liveRestored.nodeId).toBe('pod-a');
+    expect(liveRestored.pairedNodeId).toBe('pod-a');
+    expect(liveRestored.pairedNodeUrl).toBe('http://10.0.0.5:2785');
+
+    const stoppedRestored = await ds.getRepository(Session).findOneByOrFail({ id: 'stopped-paired' });
+    expect(stoppedRestored.nodeId).toBeNull();
+    expect(stoppedRestored.pairedNodeId).toBe('pod-b');
+    expect(stoppedRestored.pairedNodeUrl).toBe('http://10.0.0.6:2785');
+
+    const unpairedRestored = await ds.getRepository(Session).findOneByOrFail({ id: 'unpaired' });
+    expect(unpairedRestored.pairedNodeId).toBeNull();
+    expect(unpairedRestored.pairedNodeUrl).toBeNull();
   });
 
   it('keeps a stopped session stopped across an export and import', async () => {
@@ -1811,6 +1877,7 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -1883,11 +1950,12 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
 
   // The mark of a deleted chat outlives a restart because the stored messages it guards do, and a
   // restore brings both back.
-  it('restores the deletion mark of a chat state, and reads an archive taken without one as none', async () => {
+  it('restores the deletion mark and floor of a chat state, and reads an archive taken without them as none', async () => {
     await seedSession('s1');
     const repo = ds.getRepository(ChatState);
     await repo.save([
       repo.create({ sessionId: 's1', chatId: '628111@s.whatsapp.net', deletedAt: 1790000000000 }),
+      repo.create({ sessionId: 's1', chatId: '628222@s.whatsapp.net', deletionFloor: 1790000000500 }),
       repo.create({ sessionId: 's1', chatId: '120363@g.us', pinned: true }),
     ]);
 
@@ -1897,13 +1965,31 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
 
     expect(res.warnings).toEqual([]);
     expect(await repo.findOneByOrFail({ chatId: '628111@s.whatsapp.net' })).toMatchObject({ deletedAt: 1790000000000 });
-    expect(await repo.findOneByOrFail({ chatId: '120363@g.us' })).toMatchObject({ pinned: true, deletedAt: null });
+    expect(await repo.findOneByOrFail({ chatId: '628222@s.whatsapp.net' })).toMatchObject({
+      deletedAt: null,
+      deletionFloor: 1790000000500,
+    });
+    expect(await repo.findOneByOrFail({ chatId: '120363@g.us' })).toMatchObject({
+      pinned: true,
+      deletedAt: null,
+      deletionFloor: null,
+    });
 
-    const states = (dump.tables as unknown as { chatStates: { deletedAt?: number | null }[] }).chatStates;
-    for (const state of states) delete state.deletedAt;
+    const states = (
+      dump.tables as unknown as { chatStates: { deletedAt?: number | null; deletionFloor?: number | null }[] }
+    ).chatStates;
+    for (const state of states) {
+      delete state.deletedAt;
+      delete state.deletionFloor;
+    }
+    await repo.clear();
     const legacy = await controller.importData({ tables: dump.tables });
     expect(legacy.warnings).toEqual([]);
-    expect((await repo.findOneByOrFail({ chatId: '628111@s.whatsapp.net' })).deletedAt).toBeNull();
+    expect(await repo.findOneByOrFail({ chatId: '628111@s.whatsapp.net' })).toMatchObject({
+      deletedAt: null,
+      deletionFloor: null,
+    });
+    expect((await repo.findOneByOrFail({ chatId: '628222@s.whatsapp.net' })).deletionFloor).toBeNull();
   });
 
   // Restoring ONTO the instance that produced the archive is the rollback flow, and it is the one the
@@ -2399,6 +2485,7 @@ describe('InfraDataController audit trail — import emits only on a committed r
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -2763,6 +2850,7 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -3320,6 +3408,32 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
     expect(res.restartRequired).toBe(false); // sessions survive the rollback; restart them via the API
   });
 
+  it('calls releaseStoppedOrphans on rollback and never masks the rollback result if cleanup fails', async () => {
+    await seedSession('s1');
+    const stopOrphanEngines = jest.fn().mockResolvedValue({ stopped: ['ghost'], notRunning: [], failed: ['stuck'] });
+    const releaseStoppedOrphans = jest.fn().mockRejectedValue(new Error('transient release failure'));
+    const controller = build({
+      sessionService: { getActiveSessionIds: () => ['ghost', 'stuck'], stopOrphanEngines, releaseStoppedOrphans },
+    });
+    const dump = await controller.exportData().then(readExport);
+
+    const res = await controller.importData({
+      tables: {
+        ...dump.tables,
+        messages: [
+          { id: 'mX', sessionId: 's1', chatId: 'c', type: 'text', direction: 'incoming', status: 'sent' },
+        ] as never,
+      },
+      stopOrphans: true,
+    });
+
+    expect(res.imported).toBe(false);
+    expect(res.stoppedOrphanEngines).toEqual(['ghost']);
+    expect(res.failedOrphanEngines).toEqual(['stuck']);
+    expect(res.restartRequired).toBe(true);
+    expect(releaseStoppedOrphans).toHaveBeenCalledWith(['ghost', 'stuck']);
+  });
+
   it('flags restartRequired on a rolled-back import whose orphan teardown failed', async () => {
     // The failed teardown is the one irreversible thing a rollback cannot undo: the Chromium/socket
     // may still be alive, so this must stay true even though no data changed.
@@ -3551,6 +3665,36 @@ describe('restoreSessionOwnership', () => {
     expect(typeof (await bindLease('2026-08-06T10:00:30.000Z', readAt, commitAt))).toBe('string');
     expect(await bindLease(null, readAt, commitAt)).toBeNull();
   });
+
+  it('restores pairedNodeId and pairedNodeUrl alongside ownership when present', async () => {
+    const bound: unknown[][] = [];
+    const statements: string[] = [];
+    const insert = (sql: string, params: unknown[]): Promise<unknown> => {
+      statements.push(sql);
+      bound.push(params);
+      return Promise.resolve();
+    };
+
+    await restoreSessionOwnership(
+      [
+        {
+          id: 's1',
+          nodeId: null,
+          claimedAt: null,
+          leaseExpiresAt: null,
+          nodeUrl: null,
+          pairedNodeId: 'pod-a',
+          pairedNodeUrl: 'http://10.0.0.5:2785',
+        },
+      ],
+      insert,
+      new Date(),
+    );
+
+    expect(statements[0]).toContain('"pairedNodeId" = $5');
+    expect(statements[0]).toContain('"pairedNodeUrl" = $6');
+    expect(bound).toEqual([[null, null, null, null, 'pod-a', 'http://10.0.0.5:2785', 's1']]);
+  });
 });
 
 /**
@@ -3617,6 +3761,7 @@ describe('InfraDataController.importData re-syncs plugin instance bindings', () 
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,

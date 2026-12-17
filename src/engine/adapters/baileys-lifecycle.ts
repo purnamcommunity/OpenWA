@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { nextQrTiming, type QrTiming } from '../qr-timing';
 import * as fs from 'fs';
-import type { ClientRequest, IncomingMessage } from 'http';
+import type { ClientRequest } from 'http';
 import type { Agent } from 'https';
 import type { Socket } from 'net';
 import * as qrcode from 'qrcode';
@@ -9,7 +9,7 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { type Dispatcher } from 'undici';
 import type * as BaileysLib from '@whiskeysockets/baileys';
-import type { CacheStore, Chat, WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { BaileysEventMap, CacheStore, Chat, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
 import {
   type ConnectionCloseStage,
@@ -22,10 +22,11 @@ import { createProxyDispatcher, hasUnauthenticatableSocks4Credentials } from '..
 import { type ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 import { type createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig } from '../types/baileys.types';
-import { useAtomicMultiFileAuthState } from './baileys-auth-store';
+import { drainAuthFolder, useAtomicMultiFileAuthState } from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
 import { BaileysVersionResolver } from './baileys-version-resolver';
+import { parseBaileysNumber } from './baileys-number';
 import { unappliedPatches, unappliedPatchesMessage } from './engine-patch-status';
 import {
   ACCOUNT_REJECTED_REASON,
@@ -44,7 +45,7 @@ import {
   withoutNonContentOnlyFlush,
 } from './baileys-message-mapper';
 import { SESSION_STORE_MAP_CAP_DEFAULT, type BaileysSessionStore } from './baileys-session-store';
-import { ownAccountIds } from './baileys-stored-chat-previews.service';
+import { ownAccountIds, type StoredChatPreview } from './baileys-stored-chat-previews.service';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { chatKind, userPart } from '../identity/wa-id';
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
@@ -56,6 +57,26 @@ import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
  * clock cannot fire until it has ended.
  */
 const STORED_PREVIEWS_READ_TIMEOUT_MS = 10_000;
+
+/** The read, or an error once it has taken {@link STORED_PREVIEWS_READ_TIMEOUT_MS}: a late answer is dropped. */
+async function withinStoredReadBudget<T>(read: Promise<T>): Promise<T> {
+  // Suppress late rejections if the timeout wins the race.
+  void read.catch(() => undefined);
+  let giveUp: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read,
+      new Promise<never>((_, reject) => {
+        giveUp = setTimeout(
+          () => reject(new Error(`no answer within ${STORED_PREVIEWS_READ_TIMEOUT_MS} ms`)),
+          STORED_PREVIEWS_READ_TIMEOUT_MS,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(giveUp);
+  }
+}
 
 /** Linked-device identity shown in WhatsApp (Settings → Linked Devices). The OS platform is
  * operator-configurable via BAILEYS_BROWSER_NAME; defaults to 'Ubuntu' because some accounts reject a
@@ -100,6 +121,24 @@ const BAILEYS_QR_REF_MAX_LIFETIME_MS = 60_000;
 const QR_REFS_ENDED = 'QR refs attempts ended';
 /** The close this lifecycle raises when a requested pairing code was not entered in time. */
 const PAIRING_CODE_NOT_ENTERED = 'Pairing code was not entered in time';
+/** The close this lifecycle raises when a pairing code RPC rejects while waiting for a QR, so QR rotation resumes. */
+const PAIRING_CODE_REQUEST_FAILED = 'Pairing code request failed';
+
+/**
+ * ws's error for a WebSocket upgrade answered with an HTTP status instead of 101. Baileys closes with that status
+ * as the code of a Boom whose `data` is this error, while a verdict WhatsApp gives on an open connection (a failure
+ * or stream error frame) carries the frame there.
+ */
+const UPGRADE_REFUSED = /^Unexpected server response: \d+$/;
+
+/**
+ * Whether a close is the edge or a proxy refusing the upgrade. Its status is the HTTP one, so a 401, 403 or 440 shares
+ * a code with the verdicts that end a session, though WhatsApp has said nothing about the account.
+ */
+function isRefusedUpgrade(error: unknown): boolean {
+  const message = (error as { data?: { message?: unknown } } | undefined)?.data?.message;
+  return typeof message === 'string' && UPGRADE_REFUSED.test(message);
+}
 
 /** Bound on an HTTP(S) proxy's CONNECT reply, matching Baileys' default connectTimeoutMs. */
 const PROXY_CONNECT_TIMEOUT_MS = 20_000;
@@ -129,10 +168,14 @@ const SOCKET_EVENTS = [
 /** The events scripts/patch-baileys-sync-actions.js adds to the socket's emitter, which Baileys' types do not name. */
 const SYNC_ACTION_EVENTS = ['openwa.sync-action', 'openwa.sync-actions.done'] as const;
 
-/** The socket's emitter, as seen for the events Baileys' types do not name. */
+type UntypedListener = (...args: never[]) => void;
+
+/** The socket's emitter, including events Baileys' types do not name and optional teardown methods on mocks. */
 type UntypedEmitter = {
-  on(event: string, listener: (arg: never) => void): unknown;
-  removeAllListeners(event: string): unknown;
+  on(event: string, listener: UntypedListener): unknown;
+  off?(event: string, listener: UntypedListener): unknown;
+  removeListener?(event: string, listener: UntypedListener): unknown;
+  removeAllListeners?(event: string): unknown;
 };
 
 /**
@@ -254,9 +297,8 @@ function deviceLinkedAt(
 ): number | undefined {
   if (!lib || !account?.details) return undefined;
   try {
-    // A Long, which reads as its digits.
-    const seconds = Number(lib.proto.ADVDeviceIdentity.decode(account.details).timestamp);
-    return seconds > 0 ? seconds * 1000 : undefined;
+    const seconds = parseBaileysNumber(lib.proto.ADVDeviceIdentity.decode(account.details).timestamp);
+    return seconds !== undefined && seconds > 0 ? seconds * 1000 : undefined;
   } catch {
     return undefined;
   }
@@ -296,6 +338,8 @@ export interface BaileysLifecycleHost {
   isStoredCopyKept?(messageId: string): boolean;
   /** The stored messages of the unlinked account are about to be cleared (see EngineEventCallbacks). */
   onStoredAccountCleared?(): void;
+  /** How many times the account was unlinked and its stored state cleared: a read begun before one is not the new account's. */
+  accountClears?(): number;
   /** The database refused that clear: it runs again up to `before` once it answers (see EngineEventCallbacks). */
   onStoredAccountWipeRefused?(before: Date): void;
   /** `628999:12@s.whatsapp.net` / `628999@s.whatsapp.net` -> `628999`. */
@@ -381,7 +425,7 @@ export class BaileysLifecycle {
   private qrRenderSequence = 0;
   private phoneNumber: string | null = null;
   private pushName: string | null = null;
-  /** Aborted by disconnect()/logout()/destroy(); the adapter is single-use from then on. */
+  /** Aborted by disconnect()/logout()/destroy() and terminal closes; the adapter is single-use from then on. */
   private readonly teardown = new AbortController();
   private get intentionalClose(): boolean {
     return this.teardown.signal.aborted;
@@ -402,6 +446,8 @@ export class BaileysLifecycle {
   private socketProgress = newSocketProgress(false);
   /** Set by the first connect, which is the only one that may seed the listing from the stored messages. */
   private storedPreviewsRead = false;
+  /** The number of the account the credentials name once its link is complete, as of the latest connect. */
+  private accountPhone?: string;
   /** Lazily loaded @whiskeysockets/baileys module (ESM-only; loaded on first connect, not at boot). */
   private lib?: typeof BaileysLib;
   /** The session proxy's fetch dispatcher, built on first use and closed at teardown. */
@@ -410,6 +456,12 @@ export class BaileysLifecycle {
   private proxyAgent?: Agent;
   /** One-shot latch so duplicate 401 loggedOut closes run remote-logout cleanup at most once. */
   private remoteLoggedOutHandled = false;
+  /** Active auth-state instances opened by this lifecycle, fenced and drained before wiping authPath. */
+  private readonly authClosers = new Set<() => Promise<void>>();
+  /** In-flight drain promises from auth states already fenced ahead of clearAuthState(). */
+  private readonly authDrains = new Set<Promise<void>>();
+  /** Listeners this lifecycle registered on `sock.ev`, so teardown detaches only ours and keeps Baileys' internal ones. */
+  private readonly socketListeners = new WeakMap<WASocket, Array<[string, UntypedListener]>>();
   /**
    * The participant lists Baileys reuses for group sends instead of querying one per message. Kept up to
    * date by the group events registered below, dropped with every socket (see dropConnectionState).
@@ -454,26 +506,85 @@ export class BaileysLifecycle {
     void dispatcher?.close().catch(() => undefined);
   }
 
-  private detachSocketListeners(sock: WASocket | null | undefined, keep: readonly string[] = []): void {
+  private trackedSocketEvents(sock: WASocket): {
+    on<T extends keyof BaileysEventMap>(event: T, listener: (arg: BaileysEventMap[T]) => void): void;
+    on<T = unknown>(event: string, listener: (arg: T) => void): void;
+  } {
+    let list = this.socketListeners.get(sock);
+    if (!list) {
+      list = [];
+      this.socketListeners.set(sock, list);
+    }
+    const tracked = list;
+    return {
+      on: (event: string, listener: UntypedListener): void => {
+        (sock.ev as unknown as UntypedEmitter).on(event, listener);
+        tracked.push([event, listener]);
+      },
+    };
+  }
+
+  private detachSocketListeners(
+    sock: WASocket | null | undefined,
+    keep: readonly string[] = [],
+    options: { settle?: boolean } = {},
+  ): void {
+    const settle = options.settle ?? true;
     // The first-sync chat updates the buffer still holds reach the store before nothing listens: a stop or a handover
     // ends the socket unheard, so the close that releases them otherwise (scripts/patch-baileys-event-buffer.js) is not.
-    // Not on a refused link, the one detach that keeps listeners (to follow its unlink): nothing of its account is kept.
+    // Not on a refused link (the one detach that keeps listeners to follow its unlink) and not on an unlink teardown:
+    // nothing of that account is kept.
     try {
-      if (!keep.length) {
+      if (!keep.length && settle) {
         (sock?.ev as { releaseFirstSyncChatUpdates?: () => void } | undefined)?.releaseFirstSyncChatUpdates?.();
       }
       // Likewise the deletions of a link's app-state sync still running, whose end goes unheard; the dates of
       // deletions the socket's buffer held go with it.
-      this.host.endSyncActions?.(!keep.length);
+      this.host.endSyncActions?.(!keep.length && settle);
     } catch (error) {
       this.host.logger.warn('Could not keep the chat states of the first sync', {
         error: error instanceof Error ? error.message : String(error),
       });
     }
+    const ev = sock?.ev as UntypedEmitter | undefined;
+    const remove =
+      typeof ev?.off === 'function'
+        ? ev.off.bind(ev)
+        : typeof ev?.removeListener === 'function'
+          ? ev.removeListener.bind(ev)
+          : undefined;
+    if (sock && remove) {
+      const tracked = this.socketListeners.get(sock);
+      if (!tracked) return;
+      const remaining: Array<[string, UntypedListener]> = [];
+      for (const entry of tracked) {
+        const [event, listener] = entry;
+        if (keep.includes(event)) {
+          remaining.push(entry);
+          continue;
+        }
+        try {
+          remove(event, listener);
+        } catch {
+          // Safe no-op for already-closed or minimal stub sockets.
+        }
+      }
+      if (remaining.length > 0) this.socketListeners.set(sock, remaining);
+      else this.socketListeners.delete(sock);
+      return;
+    }
+    if (sock) {
+      const tracked = this.socketListeners.get(sock);
+      if (tracked) {
+        const remaining = tracked.filter(([event]) => keep.includes(event));
+        if (remaining.length > 0) this.socketListeners.set(sock, remaining);
+        else this.socketListeners.delete(sock);
+      }
+    }
     for (const event of [...SOCKET_EVENTS, ...SYNC_ACTION_EVENTS]) {
       if (keep.includes(event)) continue;
       try {
-        (sock?.ev as UntypedEmitter | undefined)?.removeAllListeners?.(event);
+        ev?.removeAllListeners?.(event);
       } catch {
         // Safe no-op for already-closed or minimal stub sockets.
       }
@@ -544,11 +655,17 @@ export class BaileysLifecycle {
   }
 
   private async connectInner(): Promise<void> {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = undefined;
+    }
     this.setStatus(EngineStatus.INITIALIZING);
     // Build the egress proxy agent BEFORE any auth-state I/O so an unusable proxy value fails the
     // session (engine_error) instead of silently connecting direct (#859).
     let proxyAgent: Agent | undefined;
     let agentAdopted = false;
+    let closeAuth: (() => Promise<void>) | undefined;
+    let authAdopted = false;
     if (this.host.config.proxyUrl) {
       proxyAgent = createProxyAgent(this.host.config.proxyUrl);
       const { protocol, host } = new URL(this.host.config.proxyUrl);
@@ -568,7 +685,12 @@ export class BaileysLifecycle {
       if (this.intentionalClose) {
         return;
       }
-      const { state, saveCreds } = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+      const auth = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+      const { state, saveCreds } = auth;
+      closeAuth = typeof auth.close === 'function' ? auth.close : undefined;
+      if (closeAuth) {
+        this.authClosers.add(closeAuth);
+      }
       // A teardown during those loads already closed the dispatcher: the lookup would build a new one
       // that nothing closes and send the stopped session's requests through its proxy. One during the
       // lookup aborts it, and the latch check below bails.
@@ -599,9 +721,10 @@ export class BaileysLifecycle {
       // while no socket exists, so no message, edit or delete can come between the read and the seed. A first
       // link has no account yet and gets its chats from history sync, which the connect after the scan must
       // not race, so a connect that cannot seed still uses up the one read.
+      const me = state.creds.account ? state.creds.me?.id : undefined;
+      this.accountPhone = me ? userPart(me) : undefined;
       if (!this.storedPreviewsRead) {
         this.storedPreviewsRead = true;
-        const me = state.creds.account ? state.creds.me?.id : undefined;
         if (me) {
           await this.seedStoredPreviews(userPart(me));
           if (this.intentionalClose) {
@@ -648,7 +771,10 @@ export class BaileysLifecycle {
         try {
           void previous.end(undefined);
         } catch {
-          // end() may already have run from Baileys' own close handler — a safe no-op.
+          // end() may already have run from Baileys' own close handler: a safe no-op.
+        }
+        for (const priorClose of [...this.authClosers]) {
+          if (priorClose !== closeAuth) this.fenceAuthState(priorClose);
         }
       }
       this.destroyProxyAgent();
@@ -802,21 +928,11 @@ export class BaileysLifecycle {
           );
         });
 
-        // Baileys re-emits ws's 'unexpected-response', and any listener there stops ws from aborting the
-        // handshake itself: an upgrade answered with anything but 101 (a 503 from WhatsApp's edge or from a
-        // session proxy) leaves the socket CONNECTING for good, and the session at INITIALIZING with no
-        // retry (#1546). Ending it emits the close that handleConnectionUpdate logs, backs off and retries.
-        // A plain Error on purpose: a Boom carrying the HTTP status would turn a 401, 403 or 440 upgrade
-        // response into the terminal close of the same code.
-        sock.ws.on('unexpected-response', (_req: ClientRequest, res: IncomingMessage) => {
-          if (this.sock !== sock || this.intentionalClose) return;
-          void sock.end(new Error(`WebSocket upgrade refused (HTTP ${res.statusCode})`));
-        });
-
         // Baileys raises the counter above 0 once, when a first link's initial sync ends (or times out).
         // Whole-creds emits carry the field too, so only that transition on a first link arms the pull.
+        const ev = this.trackedSocketEvents(sock);
         let awaitingFirstSync = !((state.creds.accountSyncCounter ?? 0) > 0);
-        sock.ev.on('creds.update', update => {
+        ev.on('creds.update', update => {
           void saveCreds().catch(err => {
             this.host.logger.warn('Baileys creds.update save failed', {
               sessionId: this.host.config.sessionId,
@@ -835,22 +951,22 @@ export class BaileysLifecycle {
             this.host.getOnPushNameChanged()?.(name);
           }
         });
-        sock.ev.on('connection.update', update => this.handleConnectionUpdate(update, sock));
-        sock.ev.on('messages.upsert', event => {
+        ev.on('connection.update', update => this.handleConnectionUpdate(update, sock));
+        ev.on('messages.upsert', event => {
           this.countHeldFlushMessages(event.messages);
           this.host.handleMessagesUpsert(event);
         });
-        sock.ev.on('messages.update', updates => this.host.handleMessagesUpdate(updates));
-        sock.ev.on('message-receipt.update', updates => this.host.handleMessageReceiptUpdate(updates));
-        sock.ev.on('contacts.upsert', contacts => {
+        ev.on('messages.update', updates => this.host.handleMessagesUpdate(updates));
+        ev.on('message-receipt.update', updates => this.host.handleMessageReceiptUpdate(updates));
+        ev.on('contacts.upsert', contacts => {
           this.host.logContactEvent('contacts.upsert', contacts);
           this.host.upsertContacts(contacts);
         });
-        sock.ev.on('contacts.update', updates => {
+        ev.on('contacts.update', updates => {
           this.host.logContactEvent('contacts.update', updates);
           this.host.upsertContacts(updates);
         });
-        sock.ev.on('chats.upsert', chats => {
+        ev.on('chats.upsert', chats => {
           this.host.logger.debug('Baileys chats event', {
             action: 'baileys_chats',
             event: 'upsert',
@@ -858,7 +974,7 @@ export class BaileysLifecycle {
           });
           this.upsertMergedChats(chats);
         });
-        sock.ev.on('chats.update', updates => {
+        ev.on('chats.update', updates => {
           this.host.logger.debug('Baileys chats event', {
             action: 'baileys_chats',
             event: 'update',
@@ -880,7 +996,7 @@ export class BaileysLifecycle {
           }
           this.applyChatUpdates(now, update => withoutNonContentMessage(update, this.loadedLib));
         });
-        sock.ev.on('chats.delete', ids => {
+        ev.on('chats.delete', ids => {
           this.host.logger.debug('Baileys chats event', {
             action: 'baileys_chats',
             event: 'delete',
@@ -890,28 +1006,29 @@ export class BaileysLifecycle {
         });
         // A deletion the app state reports carries the newest message it covered (scripts/patch-baileys-sync-actions.js).
         // Unbuffered, so it is in before the chats.delete of the same sync; one of the sync after a link has none, and
-        // is applied when its resync ends.
-        const syncActions = sock.ev as unknown as UntypedEmitter;
-        syncActions.on('openwa.sync-action', (action: Parameters<BaileysSessionStore['noteSyncAction']>[0]) =>
+        // is applied when that resync ends. Another resync can end first while it still waits on a later collection.
+        ev.on('openwa.sync-action', (action: Parameters<BaileysSessionStore['noteSyncAction']>[0]) =>
           this.host.noteSyncAction?.(action),
         );
-        syncActions.on('openwa.sync-actions.done', () => this.host.settleSyncedDeletions?.());
+        ev.on('openwa.sync-actions.done', (end?: { initial?: boolean }) => {
+          if (end?.initial) this.host.settleSyncedDeletions?.();
+        });
         // The same events keep the group metadata cache honest: a membership change, a (re)join, a settings
         // change or a whole-metadata snapshot drops that group, so the next send reads it again.
-        sock.ev.on('group-participants.update', event => {
+        ev.on('group-participants.update', event => {
           this.groupMetadata.invalidate(event.id);
           this.host.handleGroupParticipantsUpdate(event);
         });
-        sock.ev.on('groups.update', updates => {
+        ev.on('groups.update', updates => {
           this.groupMetadata.applyUpdates(updates);
           this.host.handleGroupsUpdate(updates);
         });
-        sock.ev.on('groups.upsert', groups => {
+        ev.on('groups.upsert', groups => {
           for (const group of groups) this.groupMetadata.invalidate(group.id);
           this.host.handleGroupsUpsert(groups);
         });
-        sock.ev.on('group.join-request', event => this.host.handleGroupJoinRequest(event));
-        sock.ev.on('messaging-history.set', history => {
+        ev.on('group.join-request', event => this.host.handleGroupJoinRequest(event));
+        ev.on('messaging-history.set', history => {
           // A chunk still arriving means the pull could be absorbed into the next one: wait again.
           if (this.addressbookTimer) {
             this.scheduleAddressbookRestore(sock);
@@ -948,9 +1065,9 @@ export class BaileysLifecycle {
         });
         // WhatsApp pushes this when a lid<->phone mapping is learned (renamed from the pre-v7
         // 'chats.phoneNumberShare' event, whose { lid, jid } payload this shape directly replaces).
-        sock.ev.on('lid-mapping.update', ({ lid, pn }) => this.host.addLidMappings([{ lid, pn }]));
-        sock.ev.on('call', calls => this.host.handleCallEvents(calls));
-        sock.ev.on('presence.update', update => this.host.handlePresenceUpdate(update));
+        ev.on('lid-mapping.update', ({ lid, pn }) => this.host.addLidMappings([{ lid, pn }]));
+        ev.on('call', calls => this.host.handleCallEvents(calls));
+        ev.on('presence.update', update => this.host.handlePresenceUpdate(update));
       } catch (err) {
         this.detachSocketListeners(sock);
         try {
@@ -963,6 +1080,11 @@ export class BaileysLifecycle {
 
       this.proxyAgent = proxyAgent;
       agentAdopted = true;
+      authAdopted = true;
+      // Clear the in-flight connect guard before exposing the new socket: a close queued in a
+      // microtask during socket setup runs before connect()'s finally block, and must not be
+      // dropped as a duplicate close.
+      this.connecting = false;
       this.sock = sock;
       this.connectingTimer = setTimeout(() => {
         if (this.sock === sock && sock.ws.isConnecting) {
@@ -973,6 +1095,9 @@ export class BaileysLifecycle {
     } finally {
       if (!agentAdopted) {
         this.destroyAgent(proxyAgent);
+      }
+      if (!authAdopted && closeAuth) {
+        this.fenceAuthState(closeAuth);
       }
     }
   }
@@ -1216,6 +1341,10 @@ export class BaileysLifecycle {
 
     if (connection === 'open') {
       this.socketProgress.opened = true;
+      if (this.reconnectTimer) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = undefined;
+      }
       clearTimeout(this.connectingTimer);
       this.cancelPairingWindow();
       this.qrCode = null;
@@ -1249,13 +1378,16 @@ export class BaileysLifecycle {
       this.cancelPairingWindow();
       const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
         ?.statusCode;
+      // The code the terminal branches below act on. A refused upgrade keeps its HTTP status for the log and the
+      // reconnect callback, but it is no verdict on the account: it retries with backoff like any other drop.
+      const verdictCode = isRefusedUpgrade(lastDisconnect?.error) ? undefined : statusCode;
 
       if (this.intentionalClose) {
         this.setStatus(EngineStatus.DISCONNECTED);
         return;
       }
 
-      if (statusCode === this.lib?.DisconnectReason.loggedOut) {
+      if (verdictCode === (this.lib?.DisconnectReason.loggedOut ?? 401)) {
         // Credentials invalidated — terminal. Re-linking requires a fresh QR/pairing, so the now-dead
         // multi-file auth dir MUST be wiped: otherwise the next connect() reloads the stale creds and
         // Baileys silently retries them instead of emitting a new QR, leaving the session stuck (no QR).
@@ -1263,7 +1395,7 @@ export class BaileysLifecycle {
         return;
       }
 
-      if (statusCode === (this.lib?.DisconnectReason.connectionReplaced ?? 440)) {
+      if (verdictCode === (this.lib?.DisconnectReason.connectionReplaced ?? 440)) {
         // Another live instance took over this account. Reconnecting
         // would fight it — two instances endlessly replacing each other — so this is terminal:
         // the operator stops the other instance, then starts this session again (onError = terminal
@@ -1275,7 +1407,7 @@ export class BaileysLifecycle {
         return;
       }
 
-      if (statusCode === (this.lib?.DisconnectReason.forbidden ?? 403)) {
+      if (verdictCode === (this.lib?.DisconnectReason.forbidden ?? 403)) {
         // The account itself was rejected by WhatsApp (banned/blocked — an authorization-level
         // refusal that must not be retried). Retrying forever is pointless and risks worsening
         // the account's standing, so this is terminal like 440. Auth state is NOT cleared (unlike
@@ -1289,9 +1421,25 @@ export class BaileysLifecycle {
       }
 
       // Every other close (408/411/428/500/503/515/undefined) is transient: reconnect with capped
-      // backoff and NO attempt ceiling — a long network outage must
-      // not kill the session. The counter resets on a scan, when a QR window runs out, and via the
-      // stability window below.
+      // backoff and NO attempt ceiling, because a long network outage must not kill the session.
+      // Baileys end() (used under autoConnect: true) emits connection.update('close') and then calls
+      // ev.destroy() without flushing buffered events, unlike closeConnection(). Release any events
+      // buffered during post-connect catch-up before ev.destroy() discards them and before status leaves READY.
+      if (sock.ev.isBuffering?.()) {
+        try {
+          sock.ev.flush?.();
+        } catch (error) {
+          this.host.logger.warn('Failed to flush buffered Baileys events on transient close', {
+            sessionId: this.host.config.sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+        if (this.intentionalClose || this.sock !== sock) {
+          return;
+        }
+      }
+
+      // The counter resets on a scan, when a QR window runs out, and via the stability window below.
       // Do NOT fire onDisconnected here; this is a transient drop, not a terminal disconnect.
       // The code alone does not say what failed (a 428 ends a QR wait, an unanswered login and a
       // day-old session alike), so the line also says how far this connection had got and for how long.
@@ -1319,7 +1467,10 @@ export class BaileysLifecycle {
       // expiry counts too, which backs off rather than loops. A pairing code nobody entered ends the
       // same kind of window (armPairingWindow).
       const closeMessage = (lastDisconnect?.error as Error | undefined)?.message;
-      const qrWindowEnded = closeMessage === QR_REFS_ENDED || closeMessage === PAIRING_CODE_NOT_ENTERED;
+      const qrWindowEnded =
+        closeMessage === QR_REFS_ENDED ||
+        closeMessage === PAIRING_CODE_NOT_ENTERED ||
+        closeMessage === PAIRING_CODE_REQUEST_FAILED;
 
       // The socket is dead NOW, but the reconnect attempt only runs after the backoff delay below
       // (up to 60 s + jitter; connectInner's own setStatus(INITIALIZING) fires just before the new
@@ -1329,9 +1480,9 @@ export class BaileysLifecycle {
       // closes Baileys can emit per drop do not flap onStateChanged.
       this.setStatus(EngineStatus.INITIALIZING);
 
-      // Duplicate close while a reconnect timer is already pending — ignore it WITHOUT burning an
-      // attempt (Baileys can emit more than one close per drop; the increment must come after this).
-      if (this.reconnectTimer) {
+      // Duplicate close while a reconnect is already in flight or scheduled: ignore it without
+      // burning an attempt or arming a timer that would later disconnect the newly opened socket.
+      if (this.connecting || this.reconnectTimer) {
         return;
       }
 
@@ -1505,6 +1656,7 @@ export class BaileysLifecycle {
 
   disconnect(): Promise<void> {
     this.teardown.abort();
+    this.fenceAuthStates();
     this.host.fenceStoredWrites?.();
     this.host.inboundLimiter?.close();
     if (this.reconnectTimer) {
@@ -1524,7 +1676,7 @@ export class BaileysLifecycle {
     // not-found instead of acting on a closed connection.
     this.dropConnectionState();
     this.setStatus(EngineStatus.DISCONNECTED);
-    return Promise.resolve();
+    return this.drainAuthStates();
   }
 
   async logout(options: { refusedLink?: boolean } = {}): Promise<void> {
@@ -1540,7 +1692,7 @@ export class BaileysLifecycle {
     // registered for the whole reconnect backoff.
     const sourceSock = this.sock;
     if (!sourceSock) {
-      this.closeFetchDispatcher();
+      this.localSocketShutdown(null);
       throw new Error('No live WhatsApp socket — the unlink was not sent');
     }
 
@@ -1591,10 +1743,10 @@ export class BaileysLifecycle {
         throw new Error('WhatsApp did not acknowledge the unlink request');
       }
 
-      // Acknowledged. End/null the captured socket, clear live call handles, and drop to
-      // DISCONNECTED before the awaited cleanup so no send/path observes a half-torn-down socket.
-      this.localSocketShutdown(sourceSock);
-      this.host.fenceStoredWrites();
+      // Acknowledged. Fence pending inbound work, end/null the captured socket, clear live call
+      // handles, and drop to DISCONNECTED before the awaited cleanup so no send/path observes a
+      // half-torn-down socket.
+      this.localSocketShutdown(sourceSock, { settle: false });
       // A refused link's account wrote nothing to the session's stores (see above): they stay, as what the session
       // kept for its bound account does.
       if (!options.refusedLink) await this.clearStoredAccountState();
@@ -1609,7 +1761,7 @@ export class BaileysLifecycle {
       // remove auth state — the link may still be valid server-side, and the creds are needed to
       // retry. localSocketShutdown is identity-safe: it only nulls this.sock if it still points at
       // sourceSock (a concurrent reconnect may have already swapped in a fresh socket).
-      this.localSocketShutdown(sourceSock);
+      this.localSocketShutdown(sourceSock, { settle: !options.refusedLink });
       // Not a refused link's credentials: kept, they would link that account again at the next start, and an unlink
       // WhatsApp sent it later would clear the session's stores, which are the bound account's. That phone may list the
       // device until it is removed there.
@@ -1643,27 +1795,32 @@ export class BaileysLifecycle {
    * points at the same object (a concurrent reconnect could have swapped in a fresh one). Called at
    * every logout exit so the service's 502 genuinely means "stopped locally, operation incomplete".
    */
-  private localSocketShutdown(sourceSock: WASocket): void {
+  private localSocketShutdown(sourceSock?: WASocket | null, options: { settle?: boolean } = {}): void {
+    this.fenceAuthStates();
+    this.host.fenceStoredWrites?.();
     this.host.inboundLimiter?.close();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
     clearTimeout(this.connectingTimer);
+    this.connectingTimer = undefined;
     this.cancelAddressbookRestore();
     this.cancelPairingWindow();
-    this.detachSocketListeners(sourceSock);
-    try {
-      void sourceSock.end(undefined);
-    } catch {
-      // end() may already have run from Baileys' own close handler: a safe no-op.
+    if (sourceSock) {
+      this.detachSocketListeners(sourceSock, [], options);
+      try {
+        void sourceSock.end(undefined);
+      } catch {
+        // end() may already have run from Baileys' own close handler: a safe no-op.
+      }
     }
     this.destroyProxyAgent();
     this.closeFetchDispatcher();
     // Cached call handles die with the connection — drop them so a later rejectCall() reports
     // not-found (404) instead of acting on a dead socket (mirrors disconnect/destroy).
     this.dropConnectionState();
-    if (this.sock === sourceSock) {
+    if (sourceSock && this.sock === sourceSock) {
       this.sock = null;
     }
     this.setStatus(EngineStatus.DISCONNECTED);
@@ -1671,16 +1828,23 @@ export class BaileysLifecycle {
 
   /**
    * Synchronous teardown for terminal non-logout closes (440 connectionReplaced, 403 forbidden):
-   * detaches socket listeners before ending the dead socket, tears down proxy/dispatcher resources,
-   * drops connection-scoped caches, and transitions to FAILED before onError is emitted.
+   * aborts any in-flight connect, clears pending timers, detaches socket listeners before ending
+   * the dead socket, tears down proxy/dispatcher resources, drops connection-scoped caches, and
+   * transitions to FAILED before onError is emitted.
    */
   private teardownTerminalClose(): void {
+    this.teardown.abort();
+    this.fenceAuthStates();
     this.host.fenceStoredWrites?.();
     this.host.inboundLimiter?.close();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
     }
+    clearTimeout(this.connectingTimer);
+    this.connectingTimer = undefined;
+    this.cancelAddressbookRestore();
+    this.cancelPairingWindow();
     const dead = this.sock;
     this.sock = null;
     this.detachSocketListeners(dead);
@@ -1727,7 +1891,7 @@ export class BaileysLifecycle {
     // A message still being processed must not recreate a row of the unlinked account after the wipe below.
     this.host.fenceStoredWrites();
     this.host.inboundLimiter?.close();
-    this.detachSocketListeners(dead);
+    this.detachSocketListeners(dead, [], { settle: false });
     try {
       void dead?.end(undefined);
     } catch {
@@ -1735,6 +1899,7 @@ export class BaileysLifecycle {
     }
     this.destroyProxyAgent();
     this.closeFetchDispatcher();
+    this.fenceAuthStates();
 
     const cleanup = (async (): Promise<void> => {
       try {
@@ -1777,25 +1942,54 @@ export class BaileysLifecycle {
       process.env.BAILEYS_SESSION_STORE_MAX_ENTRIES,
       SESSION_STORE_MAP_CAP_DEFAULT,
     );
-    let giveUp: ReturnType<typeof setTimeout> | undefined;
     try {
-      const rows = await Promise.race([
+      const rows = await withinStoredReadBudget(
         source.latestPerChat(this.host.config.dbSessionId, ownAccountIds(phone), limit),
-        new Promise<never>((_, reject) => {
-          giveUp = setTimeout(
-            () => reject(new Error(`no answer within ${STORED_PREVIEWS_READ_TIMEOUT_MS} ms`)),
-            STORED_PREVIEWS_READ_TIMEOUT_MS,
-          );
-        }),
-      ]);
+      );
       this.host.seedStoredPreviews(rows);
     } catch (err) {
       this.host.logger.warn('Could not read the stored chats; the chat list fills as messages arrive', {
         sessionId: this.host.config.sessionId,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  /**
+   * The newest stored message of each chat asked for, of the account linked, which a deletion of the chat is weighed
+   * against once the session store dates it ({@link BaileysSessionStore.weighStored}): a session that started with no chat
+   * holds none of them. Read like the seed is, and answered with none when no account is known, when the read fails or
+   * outlasts the budget (the statements still to run are then dropped), or when the account was unlinked or the engine
+   * stopped while it was out: its rows belong to the account it was made for, and a stopped engine writes nothing more.
+   */
+  async readStoredRows(chatIds: string[]): Promise<StoredChatPreview[]> {
+    const source = this.host.config.storedChatPreviews;
+    const phone = this.accountPhone;
+    if (!source?.latestOf || !phone || !chatIds.length || this.intentionalClose) return [];
+    const clears = this.host.accountClears?.();
+    let over = false;
+    try {
+      const rows = await withinStoredReadBudget(
+        source.latestOf(
+          this.host.config.dbSessionId,
+          ownAccountIds(phone),
+          chatIds,
+          () => over || this.intentionalClose,
+        ),
+      );
+      return clears === this.host.accountClears?.() && !this.intentionalClose ? rows : [];
+    } catch (err) {
+      if (this.intentionalClose) return [];
+      this.host.logger.warn(
+        'Could not read the stored messages to date a chat deletion by; the chat may be listed again after a restart',
+        {
+          sessionId: this.host.config.sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      );
+      return [];
     } finally {
-      clearTimeout(giveUp);
+      over = true;
     }
   }
 
@@ -1839,6 +2033,38 @@ export class BaileysLifecycle {
     if (failure !== undefined) throw failure instanceof Error ? failure : new Error('The stores could not be cleared');
   }
 
+  /** Synchronously fence one auth-state instance and track its drain promise until settled. */
+  private fenceAuthState(close: (() => Promise<void>) | undefined): void {
+    if (!close) return;
+    this.authClosers.delete(close);
+    let drain: Promise<void>;
+    try {
+      drain = Promise.resolve(close()).catch(() => undefined);
+    } catch {
+      return;
+    }
+    this.authDrains.add(drain);
+    void drain.finally(() => this.authDrains.delete(drain));
+  }
+
+  /** Synchronously fence every active auth-state instance so no queued or future write touches authPath. */
+  private fenceAuthStates(): void {
+    for (const close of [...this.authClosers]) {
+      this.fenceAuthState(close);
+    }
+  }
+
+  /** Fence all active auth-state instances and wait for every in-flight write under authPath to finish. */
+  private async drainAuthStates(): Promise<void> {
+    this.fenceAuthStates();
+    if (this.authDrains.size > 0) {
+      await Promise.allSettled([...this.authDrains]);
+    }
+    if (typeof drainAuthFolder === 'function') {
+      await drainAuthFolder(this.host.authPath);
+    }
+  }
+
   /**
    * Delete this session's on-disk multi-file auth state (`authDir/sessionId`). Required after a terminal
    * logout: Baileys would otherwise reload the now-invalid creds on the next connect() and retry them
@@ -1848,8 +2074,9 @@ export class BaileysLifecycle {
    * is incomplete), not be swallowed.
    */
   private async clearAuthState(): Promise<void> {
+    await this.drainAuthStates();
     try {
-      await fs.promises.rm(this.host.authPath, { recursive: true, force: true });
+      await fs.promises.rm(this.host.authPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
       this.host.logger.log('Cleared Baileys auth state', { authPath: this.host.authPath });
     } catch (err) {
       this.host.logger.warn('Failed to clear Baileys auth state', {
@@ -1861,6 +2088,7 @@ export class BaileysLifecycle {
 
   destroy(): Promise<void> {
     this.teardown.abort();
+    this.fenceAuthStates();
     this.host.fenceStoredWrites?.();
     this.host.inboundLimiter?.close();
     if (this.reconnectTimer) {
@@ -1878,7 +2106,7 @@ export class BaileysLifecycle {
     this.closeFetchDispatcher();
     this.dropConnectionState();
     this.setStatus(EngineStatus.DISCONNECTED);
-    return Promise.resolve();
+    return this.drainAuthStates();
   }
 
   // Baileys has no separate Chromium process to SIGKILL (destroy() already ends the socket
@@ -1943,6 +2171,17 @@ export class BaileysLifecycle {
     } catch (error) {
       // A stop that closes the socket under the request rejects it (Boom 428) instead of resolving it.
       if (stopped()) throw notWaiting();
+      // While companion_hello was in flight, Baileys set creds.me, which stops the patched QR rotation
+      // timer if it fires before the RPC rejects. End this registration socket so reconnect starts a
+      // fresh QR rotation instead of leaving a stale QR on screen indefinitely.
+      if (sock.ws.isOpen) {
+        this.host.logger.warn('Pairing code request failed; restarting registration socket for fresh QR rotation', {
+          sessionId: this.host.config.sessionId,
+          error: error instanceof Error ? error.message : String(error),
+          action: 'baileys_pairing_code_failed_restart',
+        });
+        void sock.end(new Error(PAIRING_CODE_REQUEST_FAILED));
+      }
       throw error;
     }
     // A stop, logout or new socket while the code was being sent leaves a code nothing can link any more.

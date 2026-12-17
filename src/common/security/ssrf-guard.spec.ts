@@ -274,22 +274,24 @@ describe('resolveSafeFetchTarget', () => {
     }
   }, 1000);
 
-  it('falls back to the default deadline when SSRF_DNS_TIMEOUT_MS overflows a Node timer', async () => {
-    // Node clamps a delay above 2^31-1 ms to 1 ms, which would fail every lookup at once.
+  it('falls back to the default deadline when SSRF_DNS_TIMEOUT_MS is non-decimal or overflows a Node timer', async () => {
+    // Node clamps a delay above 2^31-1 ms to 1 ms, and non-decimal spellings like 1e1 / 0x0a are rejected.
     const prev = process.env.SSRF_DNS_TIMEOUT_MS;
-    process.env.SSRF_DNS_TIMEOUT_MS = '9999999999';
-    (dnsPromises.lookup as jest.Mock).mockReturnValueOnce(
-      new Promise(resolve => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 50)),
-    );
     try {
-      await expect(resolveSafeFetchTarget('https://slow.example/hook')).resolves.toEqual([
-        { address: '93.184.216.34', family: 4 },
-      ]);
+      for (const bad of ['9999999999', '1e1', '0x0a', '10ms']) {
+        process.env.SSRF_DNS_TIMEOUT_MS = bad;
+        (dnsPromises.lookup as jest.Mock).mockReturnValueOnce(
+          new Promise(resolve => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 30)),
+        );
+        await expect(resolveSafeFetchTarget('https://slow.example/hook')).resolves.toEqual([
+          { address: '93.184.216.34', family: 4 },
+        ]);
+      }
     } finally {
       if (prev === undefined) delete process.env.SSRF_DNS_TIMEOUT_MS;
       else process.env.SSRF_DNS_TIMEOUT_MS = prev;
     }
-  }, 1000);
+  }, 2000);
 });
 
 describe('urlCarriesCredentials', () => {
@@ -1111,4 +1113,13 @@ describe('redactSsrfError redacts network topology', () => {
   it('leaves ordinary operator-actionable messages untouched', () => {
     expect(redactSsrfError(new Error('socket hang up'))).toBe('socket hang up');
   });
+});
+
+describe('isBlockedAddress zone-id fail-closed handling', () => {
+  it.each(['2002:7f00:1::%eth0', '2001:0:a9fe:a9fe::%eth0', '2606:4700:4700::1111%eth0', 'fe80::1%eth0'])(
+    'blocks scoped IPv6 address with zone id %s',
+    ip => {
+      expect(isBlockedAddress(ip)).toBe(true);
+    },
+  );
 });

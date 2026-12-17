@@ -261,8 +261,10 @@ test('archived media forwards cancellation through fetch and the response body',
   assert.equal(options?.credentials, 'include');
   assert.equal((options?.headers as Record<string, string>)['X-Requested-With'], 'OpenWA-Dashboard');
   assert.equal((options?.headers as Record<string, string>)['X-API-Key'], undefined);
-  assert.equal(options?.signal, controller.signal);
+  assert.ok(options?.signal instanceof AbortSignal);
+  assert.equal(options.signal.aborted, false);
   controller.abort();
+  assert.equal(options.signal.aborted, true);
   await assert.rejects(bytes, { name: 'AbortError' });
 });
 
@@ -718,4 +720,365 @@ test('authApi.deleteSession uses keepalive and authApi.createSession waits for i
   finishDelete();
   await Promise.all([delPromise, createPromise]);
   assert.deepEqual(order, ['delete:start', 'delete:end', 'create:start']);
+});
+
+test('authApi.deleteSession treats 2xx, 401, and 404 as signed out without retrying', async () => {
+  const { authApi } = await import('./api.ts');
+  for (const status of [200, 204, 401, 404]) {
+    let calls = 0;
+    globalThis.fetch = (() => {
+      calls++;
+      return Promise.resolve(new Response(null, { status }));
+    }) as typeof fetch;
+
+    const result = await authApi.deleteSession({ retryDelayMs: 0 });
+    assert.deepEqual(result, { ok: true, status });
+    assert.equal(calls, 1, `status ${status} should not trigger a retry`);
+  }
+});
+
+test('authApi.deleteSession retries once on 502 or network failure and reports failure when both attempts fail', async () => {
+  const { authApi } = await import('./api.ts');
+
+  let attempts502 = 0;
+  globalThis.fetch = (() => {
+    attempts502++;
+    return Promise.resolve(new Response('Bad Gateway', { status: 502 }));
+  }) as typeof fetch;
+  const res502 = await authApi.deleteSession({ retryDelayMs: 0 });
+  assert.deepEqual(res502, { ok: false, status: 502 });
+  assert.equal(attempts502, 2);
+
+  let attemptsRecovered = 0;
+  globalThis.fetch = (() => {
+    attemptsRecovered++;
+    if (attemptsRecovered === 1) return Promise.reject(new TypeError('Failed to fetch'));
+    return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+  }) as typeof fetch;
+  const resRecovered = await authApi.deleteSession({ retryDelayMs: 0 });
+  assert.deepEqual(resRecovered, { ok: true, status: 200 });
+  assert.equal(attemptsRecovered, 2);
+
+  let attemptsNet = 0;
+  globalThis.fetch = (() => {
+    attemptsNet++;
+    return Promise.reject(new TypeError('Failed to fetch'));
+  }) as typeof fetch;
+  const resNet = await authApi.deleteSession({ retryDelayMs: 0 });
+  assert.deepEqual(resNet, { ok: false });
+  assert.equal(attemptsNet, 2);
+});
+
+test('authApi.deleteSession enforces its timeout and authApi.createSession bounds waiting on pendingLogout', async () => {
+  const { authApi } = await import('./api.ts');
+  let createCalled = false;
+
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    const url = String(input);
+    if (method === 'DELETE' && url.endsWith('/auth/session')) {
+      return new Promise<Response>(() => {});
+    }
+    if (method === 'POST' && url.endsWith('/auth/session')) {
+      createCalled = true;
+      return Promise.resolve(
+        new Response(JSON.stringify({ valid: true, role: 'admin', apiKeyId: 'k-after-hang' }), { status: 200 }),
+      );
+    }
+    return Promise.resolve(new Response('{}', { status: 404 }));
+  }) as typeof fetch;
+
+  const delPromise = authApi.deleteSession({ timeoutMs: 80, retryDelayMs: 0 });
+  const createPromise = authApi.createSession('owa_after_hang', { logoutWaitMs: 30 });
+
+  const createRes = await createPromise;
+  assert.equal(createCalled, true, 'createSession must not hang forever behind a stalled logout');
+  assert.equal(createRes.status, 200);
+
+  const delRes = await delPromise;
+  assert.deepEqual(delRes, { ok: false });
+});
+
+test('keyed messageApi sends attach Idempotency-Key when supplied and omit it otherwise', async () => {
+  const { messageApi } = await import('./api.ts');
+  const seen: Array<{ path: string; key: string | null }> = [];
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input).replace(/^.*\/api/, '');
+    const headers = new Headers(init?.headers);
+    seen.push({ path, key: headers.get('Idempotency-Key') });
+    return Promise.resolve(
+      new Response(JSON.stringify({ messageId: 'm1', timestamp: 1 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+  }) as typeof fetch;
+
+  await messageApi.sendText('s1', '100@c.us', 'hi', 'idem-1');
+  await messageApi.sendText('s1', '100@c.us', 'hi');
+  await messageApi.reply('s1', { chatId: '100@c.us', quotedMessageId: 'q1', text: 're' }, 'idem-2');
+  await messageApi.sendMedia('s1', '100@c.us', 'image', { url: 'https://example.com/a.jpg' }, 'idem-3');
+  await messageApi.sendLocation('s1', { chatId: '100@c.us', latitude: 1, longitude: 2 }, 'idem-4');
+  await messageApi.sendContact('s1', { chatId: '100@c.us', contactName: 'A', contactNumber: '123' }, 'idem-5');
+  await messageApi.sendSticker('s1', '100@c.us', { url: 'https://example.com/s.webp' }, 'idem-6');
+  await messageApi.sendPoll('s1', { chatId: '100@c.us', name: 'Q', options: ['a', 'b'] }, 'idem-7');
+  await messageApi.forward('s1', { fromChatId: '1@c.us', toChatId: '2@c.us', messageId: 'm0' }, 'idem-8');
+  await messageApi.clickButton('s1', { chatId: '100@c.us', messageId: 'm0', buttonId: 'b1' }, 'idem-9');
+
+  assert.deepEqual(seen, [
+    { path: '/sessions/s1/messages/send-text', key: 'idem-1' },
+    { path: '/sessions/s1/messages/send-text', key: null },
+    { path: '/sessions/s1/messages/reply', key: 'idem-2' },
+    { path: '/sessions/s1/messages/send-image', key: 'idem-3' },
+    { path: '/sessions/s1/messages/send-location', key: 'idem-4' },
+    { path: '/sessions/s1/messages/send-contact', key: 'idem-5' },
+    { path: '/sessions/s1/messages/send-sticker', key: 'idem-6' },
+    { path: '/sessions/s1/messages/send-poll', key: 'idem-7' },
+    { path: '/sessions/s1/messages/forward', key: 'idem-8' },
+    { path: '/sessions/s1/messages/click-button', key: 'idem-9' },
+  ]);
+});
+
+test('request() and getBatchStatus attach a default timeout signal and honor timeoutMs override', async () => {
+  const { messageApi, infraApi, DEFAULT_REQUEST_TIMEOUT_MS, DATA_MIGRATION_TIMEOUT_MS } = await import('./api.ts');
+  assert.equal(DEFAULT_REQUEST_TIMEOUT_MS, 30_000);
+  assert.ok(DATA_MIGRATION_TIMEOUT_MS > DEFAULT_REQUEST_TIMEOUT_MS);
+
+  const seenSignals: Array<AbortSignal | null | undefined> = [];
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    seenSignals.push(init?.signal);
+    return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+  }) as typeof fetch;
+
+  await sessionApi.get('s1');
+  await messageApi.getBatchStatus('s1', 'b1');
+  await infraApi.exportData();
+  await infraApi.importData({});
+
+  assert.equal(seenSignals.length, 4);
+  for (const sig of seenSignals) {
+    assert.ok(sig instanceof AbortSignal, 'expected request to carry a timeout AbortSignal');
+    assert.equal(sig.aborted, false);
+  }
+
+  // A hung getBatchStatus aborts cleanly when its timeout elapses.
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        'abort',
+        () => reject(init.signal?.reason ?? new DOMException('Timed out', 'TimeoutError')),
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+
+  const hold = setTimeout(() => {}, 1_000);
+  try {
+    await assert.rejects(messageApi.getBatchStatus('s1', 'b1', { timeoutMs: 25 }), { name: 'TimeoutError' });
+  } finally {
+    clearTimeout(hold);
+  }
+});
+
+test('requestBlob composes caller AbortSignal with the default timeout so downloads cannot hang forever', async () => {
+  const controller = new AbortController();
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        'abort',
+        () => reject(init.signal?.reason ?? new DOMException('Timed out', 'TimeoutError')),
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+
+  const hold = setTimeout(() => {}, 1_000);
+  try {
+    await assert.rejects(sessionApi.getMessageMediaBlob('s1', '100@c.us', 'WA1', controller.signal, 25), {
+      name: 'TimeoutError',
+    });
+    assert.equal(controller.signal.aborted, false, 'timeout must not mutate caller controller');
+  } finally {
+    clearTimeout(hold);
+  }
+});
+
+test('authApi.createSession and getSession attach default timeout signals', async () => {
+  const { authApi } = await import('./api.ts');
+  const seenSignals: Array<AbortSignal | null | undefined> = [];
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    seenSignals.push(init?.signal);
+    return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+  }) as typeof fetch;
+
+  await authApi.createSession('k1', { logoutWaitMs: 0 });
+  await authApi.getSession();
+  assert.equal(seenSignals.length, 2);
+  for (const sig of seenSignals) {
+    assert.ok(sig instanceof AbortSignal, 'expected authApi request to carry a timeout AbortSignal');
+    assert.equal(sig.aborted, false);
+  }
+
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    return new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener(
+        'abort',
+        () => reject(init.signal?.reason ?? new DOMException('Timed out', 'TimeoutError')),
+        { once: true },
+      );
+    });
+  }) as typeof fetch;
+
+  const hold = setTimeout(() => {}, 1_000);
+  try {
+    await assert.rejects(authApi.getSession({ timeoutMs: 25 }), { name: 'TimeoutError' });
+    await assert.rejects(authApi.createSession('k1', { logoutWaitMs: 0, timeoutMs: 25 }), { name: 'TimeoutError' });
+  } finally {
+    clearTimeout(hold);
+  }
+});
+
+test('infraApi.restart does not wrap a caller signal in a 30s timeout and uses DATA_MIGRATION_TIMEOUT_MS without one', async () => {
+  const { infraApi, DATA_MIGRATION_TIMEOUT_MS } = await import('./api.ts');
+  const timeoutCalls: number[] = [];
+  const origTimeout = AbortSignal.timeout;
+  const seenSignals: Array<AbortSignal | null | undefined> = [];
+
+  AbortSignal.timeout = ((ms: number) => {
+    timeoutCalls.push(ms);
+    return origTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+
+  globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+    seenSignals.push(init?.signal);
+    return Promise.resolve(
+      new Response(JSON.stringify({ message: 'restarting', restarting: true, estimatedTime: 5 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    );
+  }) as typeof fetch;
+
+  try {
+    const controller = new AbortController();
+    await infraApi.restart(['redis'], [], controller.signal);
+    assert.deepEqual(timeoutCalls, [], 'caller-controlled restart must not attach a shorter AbortSignal.timeout');
+    assert.equal(seenSignals[0], controller.signal);
+
+    await infraApi.restart(['redis'], []);
+    assert.deepEqual(timeoutCalls, [DATA_MIGRATION_TIMEOUT_MS]);
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
+});
+
+test('long-running plugin and media endpoints use LONG_REQUEST_TIMEOUT_MS', async () => {
+  const { messageApi, LONG_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS } = await import('./api.ts');
+  assert.equal(LONG_REQUEST_TIMEOUT_MS, 120_000);
+  assert.ok(LONG_REQUEST_TIMEOUT_MS > DEFAULT_REQUEST_TIMEOUT_MS);
+
+  const recorded: Array<{ path: string; timeoutMs: number | undefined }> = [];
+  const origTimeout = AbortSignal.timeout;
+  let lastTimeoutMs: number | undefined;
+
+  AbortSignal.timeout = ((ms: number) => {
+    lastTimeoutMs = ms;
+    return origTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const path = String(input).replace(/^.*\/api/, '');
+    recorded.push({ path, timeoutMs: lastTimeoutMs });
+    lastTimeoutMs = undefined;
+    return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    await pluginsApi.installFromUrl('https://example.com/plugin.zip');
+    await pluginsApi.updateFromUrl('p1', 'https://example.com/plugin-v2.zip');
+    await pluginsApi.catalog();
+    await messageApi.sendMedia('s1', '100@c.us', 'image', { url: 'https://example.com/a.jpg' });
+    await messageApi.sendSticker('s1', '100@c.us', { url: 'https://example.com/s.webp' });
+    await sessionApi.postImageStatus('s1', { url: 'https://example.com/st.jpg' });
+
+    assert.deepEqual(recorded, [
+      { path: '/plugins/install-url', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/p1/update', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/catalog', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/messages/send-image', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/messages/send-sticker', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/status/send-image', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+    ]);
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
+});
+
+test('slow session, media blob, bulk send, and plugin lifecycle endpoints pass their configured timeouts', async () => {
+  const { messageApi, DATA_MIGRATION_TIMEOUT_MS, LONG_REQUEST_TIMEOUT_MS, DEFAULT_REQUEST_TIMEOUT_MS } =
+    await import('./api.ts');
+
+  const recorded: Array<{ path: string; timeoutMs: number | undefined }> = [];
+  const origTimeout = AbortSignal.timeout;
+  let lastTimeoutMs: number | undefined;
+
+  AbortSignal.timeout = ((ms: number) => {
+    lastTimeoutMs = ms;
+    return origTimeout.call(AbortSignal, ms);
+  }) as typeof AbortSignal.timeout;
+
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const path = String(input).replace(/^.*\/api/, '');
+    recorded.push({ path, timeoutMs: lastTimeoutMs });
+    lastTimeoutMs = undefined;
+    return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+  }) as typeof fetch;
+
+  try {
+    const { contactApi } = await import('./api.ts');
+    await sessionApi.start('s1');
+    await sessionApi.start('s1', { relink: true });
+    await sessionApi.stop('s1');
+    await contactApi.profilePictures('s1', ['100@c.us']);
+    await sessionApi.requestPairingCode('s1', '628123456789');
+    await sessionApi.setGroupPicture('s1', 'g1@g.us', 'AA==', 'image/png');
+    await sessionApi.delete('s1');
+    await sessionApi.logout('s1');
+    await sessionApi.forceKill('s1');
+    await sessionApi.getChatHistory('s1', '100@c.us', 50, false);
+    await sessionApi.getChatHistory('s1', '100@c.us', 50, true);
+    await sessionApi.getMessageMediaBlob('s1', '100@c.us', 'WA1');
+    await sessionApi.getStatusMediaBlob('s1', 'ST1');
+    await messageApi.sendBulk('s1', { messages: [{ chatId: '100@c.us', type: 'text', content: { text: 'hi' } }] });
+    await pluginsApi.install(new File(['zip'], 'plugin.zip', { type: 'application/zip' }));
+    await pluginsApi.enable('p1');
+    await pluginsApi.disable('p1');
+    await pluginsApi.uninstall('p1');
+
+    assert.deepEqual(recorded, [
+      { path: '/sessions/s1/start', timeoutMs: DATA_MIGRATION_TIMEOUT_MS },
+      { path: '/sessions/s1/start?relink=true', timeoutMs: DATA_MIGRATION_TIMEOUT_MS },
+      { path: '/sessions/s1/stop', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/contacts/profile-pictures?ids=100%40c.us', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/pairing-code', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/groups/g1%40g.us/picture', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/logout', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/force-kill', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/messages/100%40c.us/history?limit=50', timeoutMs: DEFAULT_REQUEST_TIMEOUT_MS },
+      {
+        path: '/sessions/s1/messages/100%40c.us/history?limit=50&includeMedia=true',
+        timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+      },
+      { path: '/sessions/s1/messages/100%40c.us/WA1/media', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/status/ST1/media', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/sessions/s1/messages/send-bulk', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/install', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/p1/enable', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/p1/disable', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+      { path: '/plugins/p1', timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+    ]);
+  } finally {
+    AbortSignal.timeout = origTimeout;
+  }
 });

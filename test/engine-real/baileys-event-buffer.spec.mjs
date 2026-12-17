@@ -9,7 +9,23 @@
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FakeChatStateStore, lib, startSession, until } from './support/baileys-session.mjs';
+import * as fs from 'node:fs';
+import * as net from 'node:net';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { createRequire } from 'node:module';
+import {
+  FakeChatStateStore,
+  lib,
+  memoryMessageStore,
+  quiet,
+  startSession,
+  until,
+  wireMessage,
+} from './support/baileys-session.mjs';
+
+const require = createRequire(import.meta.url);
+const { BaileysAdapter } = require('../../dist/engine/adapters/baileys.adapter.js');
 
 const GROUP = '120363000000000001@g.us';
 const OTHER_GROUP = '120363000000000002@g.us';
@@ -267,4 +283,167 @@ test("a new link's pairing state replaces what an earlier link left, and its own
   );
   await settled();
   assert.equal(chatStateStore.get('real-session', PEER_CHAT)?.archived, false);
+});
+
+/**
+ * A change made on the phone after the link, dated by the patched library (scripts/patch-baileys-sync-actions.js), and
+ * a chunk of the chat's full history in one buffer window: the library merges the change into the chunk, and the change
+ * is newer than what the chunk tells, whichever of the two reached the buffer first. A change from a state the session
+ * never held (an unmute of a chat first seen in the chunk) is kept but not told.
+ */
+const LINKED_SEC = 1_765_500_000;
+const AFTER_LINK_MS = (LINKED_SEC + 60) * 1000;
+function syncAction(index, value) {
+  const wire = lib.proto.SyncActionValue.encode(lib.proto.SyncActionValue.fromObject(value)).finish();
+  return { index, syncAction: lib.proto.SyncActionData.create({ value: lib.proto.SyncActionValue.decode(wire) }) };
+}
+const madeAfterLink = {
+  mute: syncAction(['mute', PEER_CHAT], {
+    timestamp: AFTER_LINK_MS,
+    muteAction: { muted: true, muteEndTimestamp: -1 },
+  }),
+  unmute: syncAction(['mute', PEER_CHAT], { timestamp: AFTER_LINK_MS, muteAction: { muted: false } }),
+  archive: syncAction(['archive', PEER_CHAT], { timestamp: AFTER_LINK_MS, archiveChatAction: { archived: true } }),
+};
+const fullHistoryChunk = state => ({
+  chats: [{ id: PEER_CHAT, conversationTimestamp: 1_700_000_000, ...state }],
+  contacts: [],
+  messages: [],
+  syncType: 2,
+  progress: 50,
+});
+// How the adapter names the chat it lists and reports.
+const PEER_CHAT_LISTED = PEER_CHAT.replace('@s.whatsapp.net', '@c.us');
+const UNMUTED = { muteEndTime: null, archived: false };
+const MUTED = { muteEndTime: -1, archived: false };
+for (const [label, chunk, steps, [muted, archived], told] of [
+  [
+    'a mute after the chunk',
+    UNMUTED,
+    ['chunk', 'mute'],
+    [true, false],
+    [{ muted: true, muteExpiration: 0, archived: false }],
+  ],
+  [
+    'a mute before the chunk',
+    UNMUTED,
+    ['mute', 'chunk'],
+    [true, false],
+    [{ muted: true, muteExpiration: 0, archived: false }],
+  ],
+  ['an unmute before the chunk', MUTED, ['unmute', 'chunk'], [false, false], []],
+  [
+    'a mute before and an archive after the chunk',
+    UNMUTED,
+    ['mute', 'chunk', 'archive'],
+    [true, true],
+    [{ muted: true, muteExpiration: 0, archived: true }],
+  ],
+])
+  test(`${label}: a change made after the link wins over the history chunk one buffer window merges it into`, async t => {
+    const reported = [];
+    const { adapter, sock } = await startSession(t, {
+      chatStateStore: new FakeChatStateStore(),
+      callbacks: { onChatUpdate: event => reported.push(event) },
+    });
+    sock.authState.creds.account = { details: lib.proto.ADVDeviceIdentity.encode({ timestamp: LINKED_SEC }).finish() };
+    sock.ev.emit('connection.update', { connection: 'open' });
+    sock.ev.buffer();
+    for (const step of steps) {
+      if (step === 'chunk') sock.ev.emit('messaging-history.set', fullHistoryChunk(chunk));
+      else lib.processSyncAction(madeAfterLink[step], sock.ev, sock.user, undefined, quiet);
+    }
+    sock.ev.flush();
+    const expected = JSON.stringify([[PEER_CHAT_LISTED, muted, archived]]);
+    await until(async () => JSON.stringify(await listedState(adapter)) === expected, `the chat listed as ${expected}`);
+    await settled();
+    assert.deepEqual(
+      reported,
+      told.map(change => ({ chatId: PEER_CHAT_LISTED, ...change })),
+    );
+  });
+
+/**
+ * Baileys' autoConnect end() emits connection.update('close') and immediately calls ev.destroy()
+ * without flushing buffered events. Over a real makeWASocket dialing a closed loopback port (so
+ * Baileys' own end() runs on ECONNREFUSED), buffered offline messages must survive transient close
+ * because the adapter's close handler flushes the event buffer before ev.destroy() runs.
+ */
+test('buffered offline messages survive a transient close through real makeWASocket end()', async t => {
+  const probe = net.createServer();
+  await new Promise(resolve => probe.listen(0, '127.0.0.1', resolve));
+  const { port } = probe.address();
+  await new Promise(resolve => probe.close(resolve));
+
+  const authDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-real-end-flush-'));
+  const messageStore = memoryMessageStore();
+  const delivered = [];
+  const adapter = new BaileysAdapter({
+    sessionId: 'real-end-flush',
+    dbSessionId: 'db-real-end-flush',
+    authDir,
+    messageStore,
+  });
+  t.after(async () => {
+    await adapter.destroy();
+    fs.rmSync(authDir, { recursive: true, force: true });
+  });
+
+  // Seed logged-in credentials so real makeWASocket activates ev.buffer() in startConnection().
+  const creds = {
+    ...lib.initAuthCreds(),
+    me: { id: '6280000000000:3@s.whatsapp.net', lid: '99999999999999:3@lid', name: 'Gateway' },
+    account: { details: lib.proto.ADVDeviceIdentity.encode({ rawId: 1, timestamp: 1_700_000_000, keyIndex: 1 }).finish() },
+  };
+  fs.mkdirSync(adapter.authPath, { recursive: true });
+  fs.writeFileSync(path.join(adapter.authPath, 'creds.json'), JSON.stringify(creds, lib.BufferJSON.replacer));
+
+  let createdSock;
+  let sawConnectingBuffered = false;
+  let sawClose = false;
+  const offlineMsg = wireMessage({
+    id: 'OFFLINE-TRANSIENT-CLOSE-1',
+    chat: PEER_CHAT,
+    at: 1_700_000_000,
+    message: { conversation: 'survived transient drop' },
+  });
+
+  adapter.lifecycle.lib = {
+    ...lib,
+    default: config => {
+      const sock = lib.default({
+        ...config,
+        waWebSocketUrl: `ws://127.0.0.1:${port}`,
+        logger: quiet,
+      });
+      createdSock = sock;
+      sock.ev.on('connection.update', update => {
+        if (update.connection === 'connecting' && !sawConnectingBuffered) {
+          sawConnectingBuffered = sock.ev.isBuffering();
+          // Queue an offline message while Baileys' own startup buffer is active.
+          sock.ev.emit('messages.upsert', { messages: [offlineMsg], type: 'append' });
+          assert.equal(delivered.length, 0, 'message must remain buffered before close');
+        }
+        if (update.connection === 'close') {
+          sawClose = true;
+        }
+      });
+      return sock;
+    },
+  };
+
+  await adapter.initialize({
+    onMessage: msg => delivered.push(msg),
+    onMessageCreate: () => undefined,
+  });
+
+  await until(
+    () => sawClose && delivered.length >= 1 && messageStore.rows.has('OFFLINE-TRANSIENT-CLOSE-1'),
+    'buffered offline message flushed when real makeWASocket end() ran on ECONNREFUSED',
+    5_000,
+  );
+  assert.equal(sawConnectingBuffered, true);
+  assert.equal(createdSock.ev.isBuffering(), false);
+  assert.equal(delivered[0].id, 'OFFLINE-TRANSIENT-CLOSE-1');
+  assert.equal(delivered[0].body, 'survived transient drop');
 });

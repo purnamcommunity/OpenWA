@@ -1,4 +1,16 @@
-import { Body, Controller, Get, Post, Put, Delete, Param, Query, HttpCode, HttpStatus } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Post,
+  Put,
+  Delete,
+  Param,
+  Query,
+  HttpCode,
+  HttpStatus,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger';
 import { ContactService } from './contact.service';
 import { Capability, ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
@@ -82,12 +94,15 @@ export class ContactController {
       'later chunks are skipped and their ids are absent from the response.',
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
-  @ApiQuery({ name: 'ids', required: false, description: 'Comma-separated contact ids (max 50 used)' })
+  @ApiQuery({ name: 'ids', required: false, type: String, description: 'Comma-separated contact ids (max 50 used)' })
   @ApiResponse({ status: 200, description: 'Picture URL per requested id', type: ProfilePicturesResponseDto })
   @ApiResponse({ status: 400, description: 'Session is not started' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   // NOTE: declared BEFORE @Get(':contactId') so the literal segment wins over the param route.
-  async getProfilePictures(@Param('sessionId') sessionId: string, @Query('ids') ids?: string) {
+  async getProfilePictures(@Param('sessionId') sessionId: string, @Query('ids') ids?: string | string[]) {
+    if (ids !== undefined && (typeof ids !== 'string' || ids.includes('\0'))) {
+      throw new BadRequestException('ids must be a single comma-separated string without NUL bytes');
+    }
     const list = (ids ?? '')
       .split(',')
       .map(s => s.trim())

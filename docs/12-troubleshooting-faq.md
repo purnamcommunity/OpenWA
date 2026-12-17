@@ -53,9 +53,9 @@ flowchart TD
 
 **Symptoms:** A Linux source install exits during startup with an error such as `version GLIBC_2.29 not found` or `version GLIBC_2.33 not found (required by .../better-sqlite3/prebuilds/linux-x64.node)` or `ERR_DLOPEN_FAILED` naming that prebuild.
 
-**Cause:** The shipped `better-sqlite3` Linux x64/arm64 glibc prebuilds require **glibc 2.34 or newer**. The main authentication database always uses SQLite, so selecting PostgreSQL does not avoid this requirement. Node.js can run on older glibc versions while this native driver cannot.
+**Cause:** The shipped `better-sqlite3` Linux x64/arm64 glibc prebuilds require **glibc 2.34 or newer**. Both the data database and the main authentication database default to SQLite, so setting `DATABASE_TYPE=postgres` alone still loads `better-sqlite3` unless `MAIN_DATABASE_TYPE=postgres` is also enabled. Node.js can run on older glibc versions while this native driver cannot.
 
-**Solution:** Use a host with glibc 2.34+ (Ubuntu 22.04+, Debian 12+, RHEL 9+) or the published Docker image. `npm rebuild better-sqlite3 --build-from-source` does not help while the shipped prebuild exists: the package skips an ordinary rebuild when it finds a prebuild, and its loader chooses that file ahead of a local build.
+**Solution:** Use a host with glibc 2.34+ (Ubuntu 22.04+, Debian 12+, RHEL 9+), use the published Docker image, or configure both databases on PostgreSQL (`DATABASE_TYPE=postgres` and `MAIN_DATABASE_TYPE=postgres`). `npm rebuild better-sqlite3 --build-from-source` does not help while the shipped prebuild exists: the package skips an ordinary rebuild when it finds a prebuild, and its loader chooses that file ahead of a local build.
 
 ## 12.2 Podman Compatibility
 
@@ -118,13 +118,13 @@ and `docker-compose.dev.yml` already do; this applies to a healthcheck you wrote
 
 ```dockerfile
 HEALTHCHECK --interval=30s --timeout=10s --start-period=30s --retries=3 \
-    CMD curl -f http://localhost:2785/api/health/ready || exit 1
+    CMD curl -f http://127.0.0.1:2785/api/health/ready || exit 1
 ```
 
 ```yaml
 # docker-compose healthcheck
 healthcheck:
-  test: ['CMD', 'curl', '-f', 'http://localhost:2785/api/health/ready']
+  test: ['CMD', 'curl', '-f', 'http://127.0.0.1:2785/api/health/ready']
 ```
 
 Ensure `curl` is installed in the production stage:
@@ -299,7 +299,7 @@ initialization deadline, without it.
 
 **Cause:** WhatsApp added a passkey (WebAuthn) step to its companion linking handshake for some
 accounts. That step is enforced server-side inside the linking frames, which live in the engine
-libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.1.1 implements it, and OpenWA passes the
+libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.2.0 implements it, and OpenWA passes the
 QR string and the pairing-code request straight through to those libraries. There is no OpenWA-side
 fix, and nothing on the client side changes the outcome: switching engine, using a pairing code instead
 of a QR, or presenting a different client identity (`BAILEYS_BROWSER_NAME` or otherwise) all end at the
@@ -338,7 +338,7 @@ keeps the name it was paired with until it is re-linked. See the phone-number pa
 - From the fifth attempt, `lastError` on `GET /api/sessions/{sessionId}` names the same stage
 
 **What a first login does:** once the link is accepted the device logs in on a new connection.
-WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.1.1),
+WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.2.0),
 writes each one to the session's auth directory with a flush to disk, uploads them in one request of
 about 40 KB and activates the connection. Only then is the session `ready`. On a healthy host all of
 that takes a few seconds; Baileys gives the pre-key step 30. The `stage` on the drop line says how far
@@ -612,7 +612,7 @@ custom container that drops the `XDG_CONFIG_HOME` / `XDG_CACHE_HOME` setup or th
 
 **Cause D — Debian 12 OS Chromium SIGTRAP in non-root Pods.**
 If `Code: null` happens on Kubernetes, and the host kernel logs or `dmesg` shows `Trace/breakpoint trap (core dumped)` with exit code 133, the underlying Debian 12 OS `chromium` package has crashed due to strict non-root or seccomp constraints (even with `--no-zygote` or `Unconfined` seccomp).
-_Fix:_ On amd64, do not use the `chromium` package from Debian's `apt` — it SIGTRAPs under strict non-root/seccomp. Instead, download Chrome for Testing via Puppeteer during the Docker build (`./node_modules/.bin/puppeteer browsers install 'chrome@158.0.8127.107'`) and point `PUPPETEER_EXECUTABLE_PATH` to it. (arm64 keeps Debian's `chromium`, which ships a native arm64 binary, by choice: Chrome for Testing publishes linux-arm64 builds only from 153, and the image has not moved arm64 to one.) The official `Dockerfile` implements this mixed approach.
+_Fix:_ On amd64, do not use the `chromium` package from Debian's `apt` — it SIGTRAPs under strict non-root/seccomp. Instead, download Chrome for Testing during the Docker build (`https://storage.googleapis.com/chrome-for-testing-public/159.0.8154.59/linux64/chrome-linux64.zip`), check it against the sha256 the official `Dockerfile` pins, unzip it, and point `PUPPETEER_EXECUTABLE_PATH` to its `chrome-linux64/chrome`. (arm64 keeps Debian's `chromium`, which ships a native arm64 binary, by choice: Chrome for Testing publishes linux-arm64 builds only from 153, and the image has not moved arm64 to one.) The official `Dockerfile` implements this mixed approach.
 
 **Quick triage:** run `docker stats openwa-api`, click **Start**, and watch which resource spikes toward its
 limit the instant before the failure — that tells you A vs B. If neither moves and you see the crashpad
@@ -645,7 +645,7 @@ the session card) carries a short form of it, so the pointer survives without re
 of a profile a newer Chrome has opened, and that is where whatsapp-web.js keeps the WhatsApp login: every
 previously linked session starts at a QR code instead of reconnecting, the log names no cause (0.23.3 and
 0.23.4 log only a generic `relink_required` warning), and upgrading again does not bring the pairing back. On
-amd64 this follows a rollback from 0.31.0 or later (Chrome for Testing 158) to 0.30.3 or earlier,
+amd64 this follows a rollback from 0.37.0 or later (Chrome for Testing 159) to 0.36.0 or earlier, from 0.31.0 or later (158) to 0.30.3 or earlier,
 from 0.29.0 or later (157) to 0.28.0 or earlier, from 0.26.0 or later (156) to 0.25.0 or earlier, and from 0.23.5 or later to 0.23.4 or earlier (146); on arm64, a rollback to an image built with an older Debian
 chromium major; on a source install without `PUPPETEER_EXECUTABLE_PATH`, a rollback across the Puppeteer
 25.17.0 update, which moved the Chrome it downloads from 156 to 157, or across the 25.19.0 update, which
@@ -801,7 +801,7 @@ had existed:
 | `registration`      | while the session waited for a QR scan or a pairing code                                                                                                          |
 | `linked`            | right after the link was accepted                                                                                                                                 |
 | `login_unconfirmed` | before WhatsApp confirmed a linked device's login                                                                                                                 |
-| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.1.1) |
+| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.2.0) |
 | `open`              | after the session had opened                                                                                                                                      |
 
 The restart WhatsApp asks for once it has accepted a link (close `515`) is expected, and is logged on
@@ -911,7 +911,7 @@ not recognise: see "Session stuck at `action_required`" above.
 - On whatsapp-web.js, a session that is not linked yet never shows a QR code, and the start fails with
   `auth timeout` (the login-route patch is missing)
 
-**Cause:** OpenWA applies twenty-four exact source transforms to its engine libraries at install time
+**Cause:** OpenWA applies twenty-three exact source transforms to its engine libraries at install time
 (docs/29 §29.3). The Docker image runs them without `--best-effort`, so a source shape a patcher
 cannot recognise fails the image build. Source installs run the Puppeteer compatibility transform
 without best-effort too, because browser teardown depends on it. The other transforms use
@@ -932,8 +932,8 @@ node scripts/patch-wwebjs-media-id.js
 
 If a patcher answers with an unsupported-shape error instead of applying, the installed library has
 moved and the transform needs re-evaluating against it. Reinstalling will not help; open an issue
-quoting the message it printed. The exceptions are `patch-baileys-pairing.js` or
-`patch-baileys-sync-actions.js` saying the patch was cut short, and `patch-baileys-status-ack.js` saying
+quoting the message it printed. The exceptions are `patch-baileys-sync-actions.js` saying the patch
+was cut short, and `patch-baileys-pairing.js` or `patch-baileys-status-ack.js` saying
 the tree carries the patch in another shape than the one it writes: an interrupted install or an earlier
 version of the patch left it that way, and reinstalling `@whiskeysockets/baileys`
 (`rm -rf node_modules/@whiskeysockets/baileys && npm ci`) is the fix.
@@ -1393,19 +1393,19 @@ npm run migration:show
 # Run all pending migrations
 npm run migration:run
 
-# Inside the released image, which has no ts-node, use the :prod variants against dist/
-docker compose run --rm openwa-api npm run migration:show:prod
-docker compose run --rm openwa-api npm run migration:run:prod
+# Inside the released image, which has no ts-node or global npm, use `node --run` with the :prod variants against dist/
+docker compose run --rm openwa-api node --run migration:show:prod
+docker compose run --rm openwa-api node --run migration:run:prod
 
 # Schema is managed by migrations (there is no schema:sync)
 # The auth/audit DB has parallel :main variants, e.g.:
 npm run migration:run:main
-npm run migration:run:main:prod   # inside the released image
+node --run migration:run:main:prod   # inside the released image
 ```
 
 A failed migration is not recorded: the run executes in one transaction, so the failure rolls back that migration and the rest of the same run, and `migration:show` still lists them as pending. Fix what made it fail and run the migrations again; do not run `migration:revert` for it, which runs the `down()` of the newest migration that succeeded, a downgrade step ([14.6](./14-migration-guide.md#146-rollback-procedures)) that can delete data.
 
-**PostgreSQL crash-loop on boot after upgrade** — if logs show `column "id" is of type uuid but default expression is of type character varying` or `foreign key constraint ... cannot be implemented ... incompatible types: character varying and uuid`, the deployment was previously bootstrapped with `DATABASE_SYNCHRONIZE=true` (native `uuid` columns vs the migrations' `varchar`). A guard migration converts the columns automatically on the next boot; for large `messages` tables, run the migration against the stopped app (`npm run migration:run` from a source checkout, `npm run migration:run:prod` in the image) during a maintenance window. See [14.5 / 14.9 — PostgreSQL crash-loop after upgrading a `DATABASE_SYNCHRONIZE=true` deployment](./14-migration-guide.md). `DATABASE_SYNCHRONIZE=true` is unsupported on PostgreSQL for production.
+**PostgreSQL crash-loop on boot after upgrade** — if logs show `column "id" is of type uuid but default expression is of type character varying` or `foreign key constraint ... cannot be implemented ... incompatible types: character varying and uuid`, the deployment was previously bootstrapped with `DATABASE_SYNCHRONIZE=true` (native `uuid` columns vs the migrations' `varchar`). A guard migration converts the columns automatically on the next boot; for large `messages` tables, run the migration against the stopped app (`npm run migration:run` from a source checkout, `node --run migration:run:prod` in the image) during a maintenance window. See [14.5 / 14.9 — PostgreSQL crash-loop after upgrading a `DATABASE_SYNCHRONIZE=true` deployment](./14-migration-guide.md). `DATABASE_SYNCHRONIZE=true` is unsupported on PostgreSQL for production.
 
 ## 12.7 Docker Issues
 
@@ -1677,6 +1677,10 @@ Once an archive is copied off, the last command removes it from `/app/data/backu
 The shipped script also covers `main.sqlite`, the selected data store, whatsapp-web.js state,
 `BAILEYS_AUTH_DIR` (default `./data/baileys`), media, plugin packages/state, and generated secrets. Apply
 retention/encryption to completed archives externally; see the [backup and restore runbooks](./11-operational-runbooks.md#runbook-database-backup).
+
+**Q: Why did my linked sessions stay `disconnected` after restarting OpenWA?**
+
+> A: `AUTO_START_SESSIONS` defaults to `false` in the gateway runtime, production `docker-compose.yml`, and the Helm chart (only `docker-compose.dev.yml` defaults an unset value to `true` for local development). On a single-instance deployment, set `AUTO_START_SESSIONS=true` so previously linked sessions reconnect automatically on boot, or start each session explicitly via `POST /api/sessions/{sessionId}/start`. Sessions stopped with `POST /stop` or `POST /force-kill`, or logged out, stay disconnected until started explicitly. In multi-replica HA, auto-start only boots sessions whose WhatsApp credentials live on the local pod's volume.
 
 **Q: I lost the admin API key. How do I get back in?**
 

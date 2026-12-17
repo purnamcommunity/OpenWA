@@ -251,6 +251,15 @@ export interface IncomingMessage {
    * message of its own. A consumer that wants each picture once skips a message that carries it. Baileys only.
    */
   hdCopyOf?: string;
+  /**
+   * Set on the message a contact sends by tapping a Meta Click-to-WhatsApp ad (Facebook or Instagram), or the
+   * Send-message button of a promoted Facebook post: which ad or post brought them, read from the message's
+   * `contextInfo`. Present only when the message carries an ad signal, and `sourceType` tells an ad from a post. The
+   * sender's client supplies it and nothing verifies it, so a modified client can invent it: the sender's report, not
+   * proof of an ad click. A message the account itself wrote from an ad carries it too, so read it with `fromMe`.
+   * Usually only the first message of the conversation carries it. Baileys only.
+   */
+  adReferral?: AdReferral;
   media?: {
     mimetype: string;
     filename?: string;
@@ -500,6 +509,44 @@ export interface LocationInput extends Quotable {
   longitude: number;
   description?: string;
   address?: string;
+}
+
+/**
+ * The Click-to-WhatsApp ad attribution WhatsApp attaches to a message, as {@link IncomingMessage.adReferral} carries it.
+ * Every member is optional, present only when the message carried it, and holds what the sender's client wrote,
+ * unverified. Nothing binary is kept: the thumbnail bytes and the opaque `ctwaPayload` / `conversionData` blobs are
+ * left out.
+ */
+export interface AdReferral {
+  /** What the referral points at: `ad` for an ad, `post` for a promoted Facebook post. */
+  sourceType?: string;
+  /** The ad's id in Meta's ads tooling. */
+  sourceId?: string;
+  /** The ad's public link. */
+  sourceUrl?: string;
+  /** The app the ad ran in, such as `facebook` or `instagram`. */
+  sourceApp?: string;
+  /** The ad's headline and text as the contact saw them. */
+  title?: string;
+  body?: string;
+  /** The kind of creative the ad shows. Absent when it shows none. */
+  mediaType?: 'image' | 'video';
+  /** URL of the ad's preview image on Meta's CDN; it expires. */
+  thumbnailUrl?: string;
+  /** Meta's click id for this tap, used to report the conversion back to Meta. */
+  ctwaClid?: string;
+  /** The greeting the ad offered the contact before they wrote, and whether WhatsApp showed it automatically. */
+  greetingMessageBody?: string;
+  automatedGreetingMessageShown?: boolean;
+  /** Whether WhatsApp shows the "from an ad" attribution on the message. */
+  showAdAttribution?: boolean;
+  /** Where WhatsApp counts the conversation as coming from, such as `FB_Ads`. */
+  conversionSource?: string;
+  /** How the contact entered the chat (`ctwa_ad` for an ad), from which app, and from which external source and medium. */
+  entryPointConversionSource?: string;
+  entryPointConversionApp?: string;
+  entryPointConversionExternalSource?: string;
+  entryPointConversionExternalMedium?: string;
 }
 
 export interface PollInput extends Quotable {
@@ -1280,16 +1327,17 @@ export interface EngineEventCallbacks {
   reviseStoredCopy?: (messageId: string, revise: (raw: string) => string) => void;
   /**
    * Fired when a change of the engine's copy of `messageId` could not be written because the database could not answer
-   * (`changeId` names the message that made it; `kind` a delete, `blank`, an edit, `text`, or the removal of a copy a
-   * conflicting delivery stored, `remove`): `raw` is the change, for the session to keep and hand back once it answers,
-   * through the engine's InboundRedelivery. Fired too for a delete or edit a stop, a replaced connection or a destroy
-   * kept from reaching the copy, as they leave the account linked; not for one an unlink overtook. Baileys only.
+   * (`changeId` names the message that made it; `kind` a delete, `blank`, an edit, `text`, the removal of a copy a
+   * conflicting delivery stored, `remove`, or the server id a channel post was given, `server-id`): `raw` is the
+   * change, for the session to keep and hand back once it answers, through the engine's InboundRedelivery. Fired too
+   * for a delete or edit a stop, a replaced connection or a destroy kept from reaching the copy, as they leave the
+   * account linked; not for one an unlink overtook. Baileys only.
    */
   onStoredChangeRefused?: (kept: {
     messageId: string;
     changeId: string;
     raw: string;
-    kind: 'blank' | 'text' | 'remove';
+    kind: 'blank' | 'text' | 'remove' | 'server-id';
   }) => void;
   /**
    * Fired when the engine starts clearing the stored messages of an account it unlinked: what the session keeps to hand

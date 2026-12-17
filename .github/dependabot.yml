@@ -60,7 +60,7 @@ updates:
       # engine smoke tests before adopting the next major.
       - dependency-name: "puppeteer"
         versions: [">=26.0.0"]
-      # audio-decode v3 collides with Baileys: every release so far (through 7.1.1) declares
+      # audio-decode v3 collides with Baileys: every release so far (through 7.2.0) declares
       # `peerOptional audio-decode@"^2.1.3"`, so the bump fails `npm ci` with ERESOLVE before any
       # CI job runs. The pairing is load-bearing, not incidental — Baileys uses audio-decode to
       # draw voice-note amplitude bars, and src/engine/adapters/baileys-voice-waveform.spec.ts
@@ -244,8 +244,8 @@ updates:
 
   # The compose stack's pinned images (docker-compose.yml): socket-proxy, postgres, redis, and
   # pgsty/silo for the `minio` service. A postgres, redis or silo bump fails
-  # src/modules/docker/compose-parity.spec.ts until the same image reference (for silo, tag and
-  # digest) is set in src/modules/docker/docker.service.ts; that failure is intended, so edit both
+  # src/modules/docker/compose-parity.spec.ts until the same image reference (tag and digest)
+  # is set in src/modules/docker/docker.service.ts; that failure is intended, so edit both
   # on the Dependabot branch. tecnativa/docker-socket-proxy has no such mirror and no CI gate on its
   # behaviour: review its release notes against the allow-list in docker-compose.yml and re-run
   # scripts/smoke-test-docker-proxy.sh by hand before merging one.

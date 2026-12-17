@@ -835,6 +835,65 @@ describe('Changes the database refused, kept until it answers (SQLite)', () => {
           }),
         );
       });
+
+      it('evicts only the overflowing sender reaction on conflicting chat claims while preserving another sender in the same record', async () => {
+        await storeRow('R-BOUND');
+        outage = 'on';
+
+        // Seed alice's first conflicting claim and bob's valid claim so both live in the first ParkedChange record.
+        projector.applyReactionQueued(sessionId, {
+          messageId: 'R-BOUND',
+          chatId: '6280001@c.us',
+          senderId: 'alice',
+          reaction: '1',
+        });
+        await settle();
+        projector.applyReactionQueued(sessionId, {
+          messageId: 'R-BOUND',
+          chatId: CHAT,
+          senderId: 'bob',
+          reaction: 'b',
+        });
+        await settle();
+
+        // Fill remaining variant slots for alice with conflicting foreign chat claims, then overflow with a 5th claim.
+        const aliceClaims = [
+          { chatId: '6280002@c.us', reaction: '2' },
+          { chatId: '6280003@c.us', reaction: '3' },
+          { chatId: '6280004@c.us', reaction: '4' },
+          { chatId: CHAT, reaction: '5' },
+        ];
+        expect(aliceClaims.length + 1).toBe(PARKED_VARIANTS_MAX + 1);
+        for (const claim of aliceClaims) {
+          projector.applyReactionQueued(sessionId, {
+            messageId: 'R-BOUND',
+            chatId: claim.chatId,
+            senderId: 'alice',
+            reaction: claim.reaction,
+          });
+          await settle();
+        }
+
+        expect(changesLost()).toHaveLength(1);
+        expect(lost()).toHaveBeenCalledWith(
+          expect.any(String),
+          undefined,
+          expect.objectContaining({
+            messageId: 'R-BOUND',
+            slots: ['reactions'],
+            reason: 'conflict',
+            action: 'message_change_lost',
+          }),
+        );
+
+        await recover();
+
+        const row = await rowOf('R-BOUND');
+        expect((row?.metadata as { reactions?: Record<string, string> } | undefined)?.reactions).toEqual({
+          bob: 'b',
+          alice: '5',
+        });
+      });
     });
 
     it('drops what a removed session kept', async () => {
@@ -1069,5 +1128,215 @@ describe('Changes the database refused, kept until it answers (SQLite)', () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  it('serializes concurrent parkChange calls for revoke and acks into separate records with ageCapped false on revoke', async () => {
+    const recoveryPark = (
+      projector as unknown as {
+        recoveryPark: {
+          parkChange: (
+            sessionId: string,
+            waMessageId: string,
+            slots: Record<string, unknown>,
+            error: unknown,
+          ) => Promise<void>;
+        };
+      }
+    ).recoveryPark;
+
+    // Exercise both arrival orders concurrently on distinct message ids.
+    await Promise.all([
+      recoveryPark.parkChange(
+        sessionId,
+        'CONC-RA',
+        { revoke: { source: { kind: 'revoke', chatId: LID, fromMe: false }, announced: true, notify: true } },
+        ioerr(),
+      ),
+      recoveryPark.parkChange(
+        sessionId,
+        'CONC-RA',
+        { acks: { judge: { kind: 'reaction', chatId: '' }, acks: new Map([['', 'read']]) } },
+        ioerr(),
+      ),
+    ]);
+
+    await Promise.all([
+      recoveryPark.parkChange(
+        sessionId,
+        'CONC-AR',
+        { acks: { judge: { kind: 'reaction', chatId: '' }, acks: new Map([['', 'read']]) } },
+        ioerr(),
+      ),
+      recoveryPark.parkChange(
+        sessionId,
+        'CONC-AR',
+        { revoke: { source: { kind: 'revoke', chatId: LID, fromMe: false }, announced: true, notify: true } },
+        ioerr(),
+      ),
+    ]);
+
+    for (const msgId of ['CONC-RA', 'CONC-AR']) {
+      const records = [...projector.recoveryQueue().records('change')].filter(record =>
+        ((record as { key?: string }).key ?? '').startsWith(`${sessionId}:${msgId}#`),
+      ) as unknown as Array<{
+        slots: { revoke?: unknown; acks?: unknown };
+        ageCapped(): boolean;
+        expendable(): boolean;
+      }>;
+
+      expect(records).toHaveLength(2);
+      const revokeRecords = records.filter(r => r.slots.revoke !== undefined);
+      const ackRecords = records.filter(r => r.slots.acks !== undefined);
+      expect(revokeRecords).toHaveLength(1);
+      expect(ackRecords).toHaveLength(1);
+      expect(revokeRecords[0]).not.toBe(ackRecords[0]);
+      expect(revokeRecords[0].slots.acks).toBeUndefined();
+      expect(revokeRecords[0].ageCapped()).toBe(false);
+      expect(ackRecords[0].slots.revoke).toBeUndefined();
+      expect(ackRecords[0].expendable()).toBe(true);
+    }
+  });
+
+  it('allocates a fresh parked record when releaseParked fires while keepChange awaits claimsAgree for an edit', async () => {
+    await storeRow('RACE-EDIT');
+    const recoveryPark = (
+      projector as unknown as {
+        recoveryPark: {
+          parkedFor: Map<string, Array<{ key: string; slots: { edit?: { body?: string }; revoke?: unknown } }>>;
+          claimsAgree(kept: unknown, by: unknown): Promise<boolean>;
+          parkChange(
+            sessionId: string,
+            waMessageId: string,
+            slots: Record<string, unknown>,
+            error: unknown,
+          ): Promise<void>;
+          settleParked(sessionId: string, waMessageId: string, landed: Record<string, unknown>): Promise<void>;
+        };
+      }
+    ).recoveryPark;
+    const holdSpy = jest.spyOn(WebhookService.prototype, 'holdMessage');
+
+    // Park initial edit record r0.
+    await recoveryPark.parkChange(
+      sessionId,
+      'RACE-EDIT',
+      { edit: { body: 'first edit', judge: { kind: 'edit', chatId: CHAT } } },
+      ioerr(),
+    );
+    const key = `${sessionId}:RACE-EDIT`;
+    const [r0] = recoveryPark.parkedFor.get(key) ?? [];
+    expect(r0).toBeDefined();
+
+    let entered!: () => void;
+    const claimsEntered = new Promise<void>(resolve => (entered = resolve));
+    let finishClaims!: (agrees: boolean) => void;
+    const claimsGate = new Promise<boolean>(resolve => (finishClaims = resolve));
+    jest.spyOn(recoveryPark, 'claimsAgree').mockImplementationOnce(() => {
+      entered();
+      return claimsGate;
+    });
+
+    // Start parking a newer edit that checks claimsAgree against r0.
+    const secondPark = recoveryPark.parkChange(
+      sessionId,
+      'RACE-EDIT',
+      { edit: { body: 'second edit', judge: { kind: 'edit', chatId: LID } } },
+      ioerr(),
+    );
+    await claimsEntered;
+
+    // Release r0 from the recovery queue while claimsAgree is suspended.
+    projector.recoveryQueue().settle('change', r0.key);
+    expect(recoveryPark.parkedFor.get(key)).toBeUndefined();
+
+    // Resume claimsAgree(true) and finish keepChange.
+    finishClaims(true);
+    await secondPark;
+
+    const liveRecords = recoveryPark.parkedFor.get(key) ?? [];
+    expect(liveRecords).toHaveLength(1);
+    const [r1] = liveRecords;
+    expect(r1).not.toBe(r0);
+    expect(r1.key).not.toBe(r0.key);
+    expect(r1.slots.edit?.body).toBe('second edit');
+    expect(projector.recoveryQueue().get('change', r1.key)).toBe(r1);
+    expect(projector.recoveryQueue().get('change', r0.key)).toBeUndefined();
+
+    // Webhook hold stays active for the freshly parked edit.
+    const holdCalls = holdSpy.mock.calls.filter(([sid, mid]) => sid === sessionId && mid === 'RACE-EDIT');
+    expect(holdCalls.at(-1)?.[2]).toBe('copies');
+
+    // Subsequent settleParked sees r1, supersedes it cleanly, and drops the hold.
+    await recoveryPark.settleParked(sessionId, 'RACE-EDIT', {
+      edit: { body: 'landed edit', judge: { kind: 'edit', chatId: CHAT } },
+    });
+    expect(recoveryPark.parkedFor.get(key)).toBeUndefined();
+    expect(projector.recoveryQueue().get('change', r1.key)).toBeUndefined();
+    const callsAfterSettle = holdSpy.mock.calls.filter(([sid, mid]) => sid === sessionId && mid === 'RACE-EDIT');
+    expect(callsAfterSettle.at(-1)?.[2]).toBe(false);
+  });
+
+  it('allocates a fresh parked record and preserves revoke hold when releaseParked fires while keepChange awaits claimsAgree for a revoke', async () => {
+    await storeRow('RACE-REVOKE');
+    const recoveryPark = (
+      projector as unknown as {
+        recoveryPark: {
+          parkedFor: Map<string, Array<{ key: string; slots: { revoke?: { announced?: boolean } } }>>;
+          claimsAgree(kept: unknown, by: unknown): Promise<boolean>;
+          parkChange(
+            sessionId: string,
+            waMessageId: string,
+            slots: Record<string, unknown>,
+            error: unknown,
+          ): Promise<void>;
+        };
+      }
+    ).recoveryPark;
+    const holdSpy = jest.spyOn(WebhookService.prototype, 'holdMessage');
+
+    await recoveryPark.parkChange(
+      sessionId,
+      'RACE-REVOKE',
+      { revoke: { source: { kind: 'revoke', chatId: CHAT, fromMe: false }, announced: false, notify: true } },
+      ioerr(),
+    );
+    const key = `${sessionId}:RACE-REVOKE`;
+    const [r0] = recoveryPark.parkedFor.get(key) ?? [];
+    expect(r0).toBeDefined();
+
+    let entered!: () => void;
+    const claimsEntered = new Promise<void>(resolve => (entered = resolve));
+    let finishClaims!: (agrees: boolean) => void;
+    const claimsGate = new Promise<boolean>(resolve => (finishClaims = resolve));
+    jest.spyOn(recoveryPark, 'claimsAgree').mockImplementationOnce(() => {
+      entered();
+      return claimsGate;
+    });
+
+    const secondPark = recoveryPark.parkChange(
+      sessionId,
+      'RACE-REVOKE',
+      { revoke: { source: { kind: 'revoke', chatId: LID, fromMe: false }, announced: true, notify: true } },
+      ioerr(),
+    );
+    await claimsEntered;
+
+    projector.recoveryQueue().settle('change', r0.key);
+    expect(recoveryPark.parkedFor.get(key)).toBeUndefined();
+
+    finishClaims(true);
+    await secondPark;
+
+    const liveRecords = recoveryPark.parkedFor.get(key) ?? [];
+    expect(liveRecords).toHaveLength(1);
+    const [r1] = liveRecords;
+    expect(r1).not.toBe(r0);
+    expect(r1.slots.revoke?.announced).toBe(true);
+    expect(projector.recoveryQueue().get('change', r1.key)).toBe(r1);
+    const holdCalls = holdSpy.mock.calls.filter(([sid, mid]) => sid === sessionId && mid === 'RACE-REVOKE');
+    expect(holdCalls.at(-1)?.[2]).toBe('revoke');
+
+    await recover();
+    expect(await rowOf('RACE-REVOKE')).toMatchObject({ type: 'revoked', body: '' });
   });
 });

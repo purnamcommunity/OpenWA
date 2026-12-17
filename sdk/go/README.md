@@ -1,6 +1,6 @@
 # OpenWA Go SDK
 
-This document describes SDK 0.17.0. The `chat.update` webhook event name requires OpenWA 0.36.1 or later. `Messages.SendAlbum` requires OpenWA 0.34.0 or later. `AuthValidateResponse.DeniedPermissions` from `Auth.Validate` requires OpenWA 0.33.0 or later. Idempotency keys on `Messages.ClickButton` require OpenWA 0.32.0 or later, and `SessionStatsOverview.MemoryUsage` is `*MemoryUsage` (nil when omitted) starting in OpenWA 0.32.0. `ChatSummary.Phone` requires OpenWA 0.31.0 or later. The `linkPreview` key of a session's config requires OpenWA 0.30.3 or later. `Messages.Receipts` requires OpenWA 0.28.0 or later. `Contacts.Lid` requires OpenWA 0.27.1 or later. `Groups.SetMemberLabel`, `SearchQuery.Match`, `CustomLinkPreview.ThumbnailURL` and `CustomLinkPreview.ThumbnailBase64` require OpenWA 0.27.0 or later. Send idempotency, webhook failure redrive, message-window filters, poll choices, last-message types, and the `event.response` webhook event name require OpenWA 0.25.0 or later. The `message.receipt` and `poll.vote` webhook event names require OpenWA 0.26.0 or later.
+This document describes SDK 0.19.1. The optional `StartSessionOptions.Relink` option on `Sessions.Start` requires OpenWA 0.39.0 or later. The `chat.update` webhook event name requires OpenWA 0.37.0 or later. `Messages.SendAlbum` requires OpenWA 0.34.0 or later. `AuthValidateResponse.DeniedPermissions` from `Auth.Validate` requires OpenWA 0.33.0 or later. Idempotency keys on `Messages.ClickButton` require OpenWA 0.32.0 or later, and `SessionStatsOverview.MemoryUsage` is `*MemoryUsage` (nil when omitted) starting in OpenWA 0.32.0. `ChatSummary.Phone` requires OpenWA 0.31.0 or later. The `linkPreview` key of a session's config requires OpenWA 0.30.3 or later. `Messages.Receipts` requires OpenWA 0.28.0 or later. `Contacts.Lid` requires OpenWA 0.27.1 or later. `Groups.SetMemberLabel`, `SearchQuery.Match`, `CustomLinkPreview.ThumbnailURL` and `CustomLinkPreview.ThumbnailBase64` require OpenWA 0.27.0 or later. Send idempotency, webhook failure redrive, message-window filters, poll choices, last-message types, and the `event.response` webhook event name require OpenWA 0.25.0 or later. The `message.receipt` and `poll.vote` webhook event names require OpenWA 0.26.0 or later.
 
 Idiomatic Go client for the [OpenWA](https://github.com/rmyndharis/OpenWA) WhatsApp
 API Gateway. Stdlib-only (no dependencies), context-first, with typed errors and
@@ -122,7 +122,8 @@ gateway is draining or short of a dependency, or, on Baileys, WhatsApp throttled
 (code 429) or timed out (code 408) the request. Back off and retry later instead
 of at once, because repeating a throttled request straight away prolongs the
 throttle; a catalog 503 can persist because WhatsApp may never answer that
-query, so bound any retry. A 429 from the global rate limiter lifts when its
+query, and so can the 503 of deleting a channel post made before the gateway
+kept its server id, so bound any retry. A 429 from the global rate limiter lifts when its
 window expires (seconds for the per-second tier, up to an hour for the hourly
 tier by default); `APIError.RetryAfter` carries its `Retry-After` header, which
 `WithRetry` also honors. A 429 whose `APIError.Code` is `"SEND_PACING_LIMITED"`
@@ -161,9 +162,9 @@ then gets a `409` `IDEMPOTENCY_OUTCOME_UNKNOWN` instead of a second message, whi
 an unkeyed POST, including every status post (which takes no key), comes back after
 one attempt as an `*APIError` matching `ErrServiceUnavailable`. A 429 whose body has `code: "SEND_PACING_LIMITED"` is
 never retried, whatever the method: its delay is the body's `retryAfterSeconds`, which can be
-hours. Backoff is exponential, `Retry-After` is honored, and request bodies are safely rewound
+hours. Backoff is exponential with equal jitter, `Retry-After` is honored, and request bodies are safely rewound
 on each attempt. A 503 can be WhatsApp throttling a Baileys send, and the default backoff (three
-retries from 200ms) replays a keyed one within about a second and a half; for sends raise `BaseDelay` or lower
+retries from 1s, capped at 10s) spreads keyed retries across several seconds; for sustained throttles raise `BaseDelay` or lower
 `MaxRetries`, or retry the throttled send yourself later.
 
 ```go
@@ -294,10 +295,10 @@ subdirectory rather than at the repository root:
 
 ```bash
 # Correct — `sdk/go/` prefix, matching `module github.com/rmyndharis/OpenWA/sdk/go`
-git tag sdk/go/v0.17.0 && git push origin sdk/go/v0.17.0
+git tag sdk/go/v0.19.1 && git push origin sdk/go/v0.19.1
 ```
 
-A bare `v0.17.0` tag is the _app_ version and does nothing for this module.
+A bare `v0.19.1` tag is the _app_ version and does nothing for this module.
 Without a prefixed tag, `go get` resolves a pseudo-version
 (`v0.0.0-<date>-<commit>`) — usable, but callers cannot pin a release.
 
@@ -306,7 +307,10 @@ Cutting a release:
 1. Bump `DefaultUserAgent` in `options.go` (it carries the SDK version and is
    sent on every request, so it drifts silently if only the tag moves).
 2. Land that on `main`.
-3. Tag that commit `sdk/go/v<version>` and push the tag.
+3. If this release targets a new gateway version, push the server tag `vX.Y.Z`
+   alone first and wait for `release.yml` (`verify-published`) to pass. Then tag
+   the commit `sdk/go/v<version>` and push that tag in its own
+   `git push origin sdk/go/v<version>` command.
 
 > **A published version is immutable.** Once the module proxy has served
 > `sdk/go/vX.Y.Z` it caches it permanently — deleting or moving the tag does not
@@ -318,7 +322,7 @@ Cutting a release:
 
 The example below requires SDK 0.6.0 or later and OpenWA 0.25.0 or later. SDK 0.5.1 does not expose this per-send key argument.
 
-Supply a unique caller-owned key for one logical send and reuse it when retrying that same call. Keys contain 1-255 visible ASCII characters; unrelated calls must use different keys. The SDK never generates a key; with `WithRetry`, the key is what lets a send answered `503` be retried (see [Retries](#retries)). On the thirteen routes below `net/http` may still send a keyed request once more after a dropped keep-alive connection; the gateway deduplicates it, so the call returns the first answer or a `409` `IDEMPOTENCY_KEY_IN_PROGRESS` to retry later with the same key.
+Supply a unique caller-owned key for one logical send and reuse it when retrying that same call. Keys contain 1-255 visible ASCII characters; unrelated calls must use different keys. The SDK never generates a key; with `WithRetry`, the key is what lets a send answered `503` be retried (see [Retries](#retries)). On the fourteen routes below `net/http` may still send a keyed request once more after a dropped keep-alive connection; the gateway deduplicates it, so the call returns the first answer or a `409` `IDEMPOTENCY_KEY_IN_PROGRESS` to retry later with the same key.
 
 ```go
 ctx := openwa.WithIdempotencyKey(context.Background(), "order-123")
