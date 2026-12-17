@@ -92,7 +92,7 @@ describe('Credential-aware HA session placement', () => {
       purgeSessionData: jest.fn().mockResolvedValue(undefined),
       hasAuthCredentials: jest.fn((id: string) => opts.hasCreds(id)),
     };
-    const watchdog = { start: jest.fn(), stop: jest.fn(), clear: jest.fn() };
+    const watchdog = { start: jest.fn(), stop: jest.fn(), clear: jest.fn(), markReady: jest.fn() };
     const presence = { clear: jest.fn(), getOwnIntent: jest.fn() };
     const eventsGateway = {
       emitSessionStatus: jest.fn(),

@@ -714,6 +714,7 @@ test('unexposedResources reads the README paragraph as written and refuses a REA
       'auth/api-keys',
       'auth/session',
       'automation',
+      'calls',
       'docker',
       'infra',
       'ingress',
