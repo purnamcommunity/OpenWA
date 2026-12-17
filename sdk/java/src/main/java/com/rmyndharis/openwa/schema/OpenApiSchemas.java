@@ -114,14 +114,6 @@ public final class OpenApiSchemas {
         String statusUrl
     ) {}
 
-    public record CallAckResponseDto(
-        Boolean success
-    ) {}
-
-    public record CallLinkResponseDto(
-        String link
-    ) {}
-
     public record CatalogDto(
         String id,
         String name,
@@ -151,6 +143,14 @@ public final class OpenApiSchemas {
         Double timestamp,
         Boolean hasMedia,
         String mediaUrl
+    ) {}
+
+    public record ChatActivityPreviewDto(
+        String kind,
+        String senderId,
+        Boolean isMe,
+        Double timestamp,
+        String parentMessageId
     ) {}
 
     public record ChatHistoryCallDto(
@@ -265,6 +265,7 @@ public final class OpenApiSchemas {
         Boolean archived,
         Boolean pinned,
         Boolean muted,
+        ChatActivityPreviewDto lastActivity,
         Double muteExpiration
     ) {}
 
@@ -284,6 +285,7 @@ public final class OpenApiSchemas {
         String id,
         String name,
         String pushName,
+        String verifiedName,
         String number,
         Boolean isMyContact,
         Boolean isBlocked,
@@ -308,11 +310,6 @@ public final class OpenApiSchemas {
         String base64,
         String mimetype,
         Double bytes
-    ) {}
-
-    public record CreateCallLinkDto(
-        String type,
-        Long startTime
     ) {}
 
     public record CreateChannelDto(
@@ -523,6 +520,16 @@ public final class OpenApiSchemas {
         Boolean success
     ) {}
 
+    public record MessageCommentDto(
+        String id,
+        String parentMessageId,
+        String authorId,
+        Double timestamp,
+        String body,
+        Boolean revoked,
+        Boolean fromMe
+    ) {}
+
     public record MessageListItemDto(
         String id,
         String sessionId,
@@ -638,6 +645,16 @@ public final class OpenApiSchemas {
         Long durationSeconds
     ) {}
 
+    public record PollVoteDto(
+        String voterId,
+        List<String> selectedOptions,
+        Double timestamp,
+        String voterName,
+        String voterPushName,
+        Boolean isMe,
+        String voterPhone
+    ) {}
+
     public record ProductDto(
         String id,
         String name,
@@ -678,7 +695,9 @@ public final class OpenApiSchemas {
 
     public record QRCodeResponseDto(
         String qrCode,
-        String status
+        String status,
+        String issuedAt,
+        String expiresAt
     ) {}
 
     public record ReactMessageDto(
@@ -797,6 +816,10 @@ public final class OpenApiSchemas {
         String quotedMessageId
     ) {}
 
+    public record SendMessageCommentDto(
+        String text
+    ) {}
+
     public record SendPollDto(
         String chatId,
         String name,
@@ -890,7 +913,16 @@ public final class OpenApiSchemas {
         String updatedAt,
         String lastError,
         AccountRestrictionDto restriction,
-        Boolean engineLoaded
+        Boolean engineLoaded,
+        SessionSyncDto sync
+    ) {}
+
+    public record SessionSyncDto(
+        String state,
+        String phase,
+        Double progress,
+        Boolean paused,
+        String updatedAt
     ) {}
 
     public record SessionsOverviewResponseDto(

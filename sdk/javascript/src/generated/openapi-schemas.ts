@@ -246,14 +246,6 @@ export interface BulkMessageResponseDto {
   statusUrl: string;
 }
 
-export interface CallAckResponseDto {
-  success: boolean;
-}
-
-export interface CallLinkResponseDto {
-  link: string;
-}
-
 export interface CatalogDto {
   id: string;
   name: string;
@@ -283,6 +275,14 @@ export interface ChannelMessageDto {
   timestamp: number;
   hasMedia: boolean;
   mediaUrl?: string;
+}
+
+export interface ChatActivityPreviewDto {
+  kind: string;
+  senderId: string;
+  isMe: boolean;
+  timestamp: number;
+  parentMessageId?: string;
 }
 
 export interface ChatHistoryCallDto {
@@ -397,6 +397,7 @@ export interface ChatSummaryDto {
   archived: boolean;
   pinned: boolean;
   muted: boolean;
+  lastActivity?: ChatActivityPreviewDto;
   muteExpiration?: number;
 }
 
@@ -416,6 +417,7 @@ export interface ContactDto {
   id: string;
   name?: string;
   pushName?: string;
+  verifiedName?: string;
   number: string;
   isMyContact: boolean;
   isBlocked: boolean;
@@ -440,11 +442,6 @@ export interface ConvertedMediaResponseDto {
   base64: string;
   mimetype: string;
   bytes: number;
-}
-
-export interface CreateCallLinkDto {
-  type: 'audio' | 'video';
-  startTime: number;
 }
 
 export interface CreateChannelDto {
@@ -655,6 +652,16 @@ export interface MessageActionResponseDto {
   success: boolean;
 }
 
+export interface MessageCommentDto {
+  id: string;
+  parentMessageId: string;
+  authorId: string;
+  timestamp: number;
+  body?: string | null;
+  revoked: boolean;
+  fromMe: boolean;
+}
+
 export interface MessageListItemDto {
   id: string;
   sessionId: string;
@@ -770,6 +777,16 @@ export interface PinMessageDto {
   durationSeconds?: 86400 | 604800 | 2592000;
 }
 
+export interface PollVoteDto {
+  voterId: string;
+  selectedOptions: string[];
+  timestamp: number;
+  voterName?: string;
+  voterPushName?: string;
+  isMe?: boolean;
+  voterPhone?: string;
+}
+
 export interface ProductDto {
   id: string;
   name: string;
@@ -811,6 +828,8 @@ export interface ProfilePicturesResponseDto {
 export interface QRCodeResponseDto {
   qrCode: string;
   status: 'created' | 'initializing' | 'qr_ready' | 'authenticating' | 'ready' | 'disconnected' | 'action_required' | 'failed';
+  issuedAt?: string;
+  expiresAt?: string;
 }
 
 export interface ReactMessageDto {
@@ -929,6 +948,10 @@ export interface SendMediaMessageDto {
   quotedMessageId?: string;
 }
 
+export interface SendMessageCommentDto {
+  text: string;
+}
+
 export interface SendPollDto {
   chatId: string;
   name: string;
@@ -1023,6 +1046,15 @@ export interface SessionResponseDto {
   lastError?: string | null;
   restriction?: AccountRestrictionDto | null;
   engineLoaded: boolean;
+  sync: SessionSyncDto | null;
+}
+
+export interface SessionSyncDto {
+  state: 'syncing' | 'synced' | 'unknown';
+  phase: 'offline' | 'history' | null;
+  progress: number | null;
+  paused: boolean;
+  updatedAt: string;
 }
 
 export interface SessionsOverviewResponseDto {

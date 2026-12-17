@@ -239,12 +239,6 @@ class BulkMessageResponseDto(TypedDict):
     estimatedCompletionTime: NotRequired[str]
     statusUrl: str
 
-class CallAckResponseDto(TypedDict):
-    success: bool
-
-class CallLinkResponseDto(TypedDict):
-    link: str
-
 class CatalogDto(TypedDict):
     id: str
     name: str
@@ -271,6 +265,13 @@ class ChannelMessageDto(TypedDict):
     timestamp: float
     hasMedia: bool
     mediaUrl: NotRequired[str]
+
+class ChatActivityPreviewDto(TypedDict):
+    kind: str
+    senderId: str
+    isMe: bool
+    timestamp: float
+    parentMessageId: NotRequired[str]
 
 class ChatHistoryCallDto(TypedDict):
     video: bool
@@ -344,6 +345,7 @@ class ChatSummaryDto(TypedDict):
     archived: bool
     pinned: bool
     muted: bool
+    lastActivity: NotRequired[ChatActivityPreviewDto]
     muteExpiration: NotRequired[float]
 
 class ClickButtonDto(TypedDict):
@@ -360,6 +362,7 @@ class ContactDto(TypedDict):
     id: str
     name: NotRequired[str]
     pushName: NotRequired[str]
+    verifiedName: NotRequired[str]
     number: str
     isMyContact: bool
     isBlocked: bool
@@ -380,10 +383,6 @@ class ConvertedMediaResponseDto(TypedDict):
     base64: str
     mimetype: str
     bytes: float
-
-class CreateCallLinkDto(TypedDict):
-    type: Literal["audio", "video"]
-    startTime: int
 
 class CreateChannelDto(TypedDict):
     name: str
@@ -558,6 +557,15 @@ class MembershipRequestActionDto(TypedDict):
 class MessageActionResponseDto(TypedDict):
     success: bool
 
+class MessageCommentDto(TypedDict):
+    id: str
+    parentMessageId: str
+    authorId: str
+    timestamp: float
+    body: NotRequired[Optional[str]]
+    revoked: bool
+    fromMe: bool
+
 class MessageListResponseDto(TypedDict):
     unknownTimestampTotal: NotRequired[float]
     messages: list[MessageListItemDto]
@@ -636,6 +644,15 @@ class PinMessageDto(TypedDict):
     messageId: str
     durationSeconds: NotRequired[Literal[86400, 604800, 2592000]]
 
+class PollVoteDto(TypedDict):
+    voterId: str
+    selectedOptions: list[str]
+    timestamp: float
+    voterName: NotRequired[str]
+    voterPushName: NotRequired[str]
+    isMe: NotRequired[bool]
+    voterPhone: NotRequired[str]
+
 class ProductDto(TypedDict):
     id: str
     name: str
@@ -671,6 +688,8 @@ class ProfilePicturesResponseDto(TypedDict):
 class QRCodeResponseDto(TypedDict):
     qrCode: str
     status: Literal["created", "initializing", "qr_ready", "authenticating", "ready", "disconnected", "action_required", "failed"]
+    issuedAt: NotRequired[str]
+    expiresAt: NotRequired[str]
 
 class ReactMessageDto(TypedDict):
     chatId: str
@@ -759,6 +778,9 @@ class SendMediaMessageDto(TypedDict):
     mentions: NotRequired[list[str]]
     quotedMessageId: NotRequired[str]
 
+class SendMessageCommentDto(TypedDict):
+    text: str
+
 class SendPollDto(TypedDict):
     chatId: str
     name: str
@@ -841,6 +863,14 @@ class SessionResponseDto(TypedDict):
     lastError: NotRequired[Optional[str]]
     restriction: NotRequired[Optional[AccountRestrictionDto]]
     engineLoaded: bool
+    sync: Optional[SessionSyncDto]
+
+class SessionSyncDto(TypedDict):
+    state: Literal["syncing", "synced", "unknown"]
+    phase: Optional[Literal["offline", "history"]]
+    progress: Optional[float]
+    paused: bool
+    updatedAt: str
 
 class SessionsOverviewResponseDto(TypedDict):
     total: float

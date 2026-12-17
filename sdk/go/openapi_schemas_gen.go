@@ -169,14 +169,6 @@ type OpenAPIBulkMessageResponseDto struct {
 	StatusURL               string  `json:"statusUrl"`
 }
 
-type OpenAPICallAckResponseDto struct {
-	Success bool `json:"success"`
-}
-
-type OpenAPICallLinkResponseDto struct {
-	Link string `json:"link"`
-}
-
 type OpenAPICatalogDto struct {
 	ID           string  `json:"id"`
 	Name         string  `json:"name"`
@@ -206,6 +198,14 @@ type OpenAPIChannelMessageDto struct {
 	Timestamp float64 `json:"timestamp"`
 	HasMedia  bool    `json:"hasMedia"`
 	MediaURL  *string `json:"mediaUrl,omitempty"`
+}
+
+type OpenAPIChatActivityPreviewDto struct {
+	Kind            string  `json:"kind"`
+	SenderID        string  `json:"senderId"`
+	IsMe            bool    `json:"isMe"`
+	Timestamp       float64 `json:"timestamp"`
+	ParentMessageID *string `json:"parentMessageId,omitempty"`
 }
 
 type OpenAPIChatHistoryCallDto struct {
@@ -308,19 +308,20 @@ type OpenAPIChatPresenceResponseDto struct {
 }
 
 type OpenAPIChatSummaryDto struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Phone           *string  `json:"phone,omitempty"`
-	IsGroup         bool     `json:"isGroup"`
-	Kind            string   `json:"kind"`
-	UnreadCount     float64  `json:"unreadCount"`
-	Timestamp       float64  `json:"timestamp"`
-	LastMessage     *string  `json:"lastMessage,omitempty"`
-	LastMessageType *string  `json:"lastMessageType,omitempty"`
-	Archived        bool     `json:"archived"`
-	Pinned          bool     `json:"pinned"`
-	Muted           bool     `json:"muted"`
-	MuteExpiration  *float64 `json:"muteExpiration,omitempty"`
+	ID              string                         `json:"id"`
+	Name            string                         `json:"name"`
+	Phone           *string                        `json:"phone,omitempty"`
+	IsGroup         bool                           `json:"isGroup"`
+	Kind            string                         `json:"kind"`
+	UnreadCount     float64                        `json:"unreadCount"`
+	Timestamp       float64                        `json:"timestamp"`
+	LastMessage     *string                        `json:"lastMessage,omitempty"`
+	LastMessageType *string                        `json:"lastMessageType,omitempty"`
+	Archived        bool                           `json:"archived"`
+	Pinned          bool                           `json:"pinned"`
+	Muted           bool                           `json:"muted"`
+	LastActivity    *OpenAPIChatActivityPreviewDto `json:"lastActivity,omitempty"`
+	MuteExpiration  *float64                       `json:"muteExpiration,omitempty"`
 }
 
 type OpenAPIClickButtonDto struct {
@@ -339,6 +340,7 @@ type OpenAPIContactDto struct {
 	ID            string  `json:"id"`
 	Name          *string `json:"name,omitempty"`
 	PushName      *string `json:"pushName,omitempty"`
+	VerifiedName  *string `json:"verifiedName,omitempty"`
 	Number        string  `json:"number"`
 	IsMyContact   bool    `json:"isMyContact"`
 	IsBlocked     bool    `json:"isBlocked"`
@@ -363,11 +365,6 @@ type OpenAPIConvertedMediaResponseDto struct {
 	Base64   string  `json:"base64"`
 	Mimetype string  `json:"mimetype"`
 	Bytes    float64 `json:"bytes"`
-}
-
-type OpenAPICreateCallLinkDto struct {
-	Type      string `json:"type"`
-	StartTime int64  `json:"startTime"`
 }
 
 type OpenAPICreateChannelDto struct {
@@ -578,6 +575,16 @@ type OpenAPIMessageActionResponseDto struct {
 	Success bool `json:"success"`
 }
 
+type OpenAPIMessageCommentDto struct {
+	ID              string                  `json:"id"`
+	ParentMessageID string                  `json:"parentMessageId"`
+	AuthorID        string                  `json:"authorId"`
+	Timestamp       float64                 `json:"timestamp"`
+	Body            OpenAPINullable[string] `json:"body,omitempty"`
+	Revoked         bool                    `json:"revoked"`
+	FromMe          bool                    `json:"fromMe"`
+}
+
 type OpenAPIMessageListItemDto struct {
 	ID            string                          `json:"id"`
 	SessionID     string                          `json:"sessionId"`
@@ -693,6 +700,16 @@ type OpenAPIPinMessageDto struct {
 	DurationSeconds *int64 `json:"durationSeconds,omitempty"`
 }
 
+type OpenAPIPollVoteDto struct {
+	VoterID         string   `json:"voterId"`
+	SelectedOptions []string `json:"selectedOptions"`
+	Timestamp       float64  `json:"timestamp"`
+	VoterName       *string  `json:"voterName,omitempty"`
+	VoterPushName   *string  `json:"voterPushName,omitempty"`
+	IsMe            *bool    `json:"isMe,omitempty"`
+	VoterPhone      *string  `json:"voterPhone,omitempty"`
+}
+
 type OpenAPIProductDto struct {
 	ID             string   `json:"id"`
 	Name           string   `json:"name"`
@@ -732,8 +749,10 @@ type OpenAPIProfilePicturesResponseDto struct {
 }
 
 type OpenAPIQRCodeResponseDto struct {
-	QRCode string `json:"qrCode"`
-	Status string `json:"status"`
+	QRCode    string  `json:"qrCode"`
+	Status    string  `json:"status"`
+	IssuedAt  *string `json:"issuedAt,omitempty"`
+	ExpiresAt *string `json:"expiresAt,omitempty"`
 }
 
 type OpenAPIReactMessageDto struct {
@@ -852,6 +871,10 @@ type OpenAPISendMediaMessageDto struct {
 	QuotedMessageID *string   `json:"quotedMessageId,omitempty"`
 }
 
+type OpenAPISendMessageCommentDto struct {
+	Text string `json:"text"`
+}
+
 type OpenAPISendPollDto struct {
 	ChatID               string   `json:"chatId"`
 	Name                 string   `json:"name"`
@@ -946,6 +969,15 @@ type OpenAPISessionResponseDto struct {
 	LastError    OpenAPINullable[string]                       `json:"lastError,omitempty"`
 	Restriction  OpenAPINullable[OpenAPIAccountRestrictionDto] `json:"restriction,omitempty"`
 	EngineLoaded bool                                          `json:"engineLoaded"`
+	Sync         *OpenAPISessionSyncDto                        `json:"sync"`
+}
+
+type OpenAPISessionSyncDto struct {
+	State     string   `json:"state"`
+	Phase     *string  `json:"phase"`
+	Progress  *float64 `json:"progress"`
+	Paused    bool     `json:"paused"`
+	UpdatedAt string   `json:"updatedAt"`
 }
 
 type OpenAPISessionsOverviewResponseDto struct {
