@@ -85,8 +85,8 @@ ENV NODE_ENV=production
 # --no-sandbox would otherwise get a chromium that can't launch. Verified on real arm64 hardware:
 # with --no-install-recommends the package is dropped, and chromium launches fine under --no-sandbox.
 ARG TARGETARCH
-# Expected Debian bookworm-security Chromium major on arm64. A build from source warns on a mismatch
-# and continues; scripts/smoke-test-engine-libs.sh fails project CI and release builds on drift,
+# Expected Debian bookworm-security Chromium major on arm64. A build from source stops on a mismatch
+# (see the arm64 install below); scripts/smoke-test-engine-libs.sh fails project CI and release builds on drift,
 # and security-scan.yml checks this pin weekly. Update alongside a CHANGELOG upgrade note when
 # Debian moves arm64 chromium to a new major.
 ARG EXPECTED_ARM64_CHROMIUM_MAJOR=156
@@ -290,18 +290,15 @@ RUN npm ci --omit=dev --ignore-scripts --fetch-retries=3 --fetch-retry-mintimeou
 # The arm64 chromium comes from Debian, whose mirrors keep only the current package, so an exact
 # version cannot be pinned without breaking the next build. Its MAJOR is pinned instead: a rebuild
 # that would bring a different major fails here rather than shipping a browser the stored session
-# profiles were not opened with. Security releases within the major pass. To move it, set
-# ARM64_CHROMIUM_MAJOR to the major Debian now ships, with the same care as a CfT bump.
-ARG ARM64_CHROMIUM_MAJOR=156
+# profiles were not opened with: a newer major can break them on start, and an older one deletes the
+# saved logins, so every linked line would need a QR re-pair. Security releases within the major pass.
+# To move it, set EXPECTED_ARM64_CHROMIUM_MAJOR (declared above) to the major Debian now ships, with
+# the same care as a CfT bump.
 RUN if [ "$TARGETARCH" = arm64 ]; then \
-        chromium_major=$(dpkg-query -W -f='${Version}' chromium | cut -d. -f1) && \
-        if [ "$chromium_major" != "$ARM64_CHROMIUM_MAJOR" ]; then \
-            echo "arm64 chromium major is $chromium_major, pinned is $ARM64_CHROMIUM_MAJOR: bump ARM64_CHROMIUM_MAJOR deliberately (see the note above)" >&2; \
-            exit 1; \
-        fi && \
         actual_major=$(dpkg-query -W -f='${Version}\n' chromium | sed -E 's/^[0-9]+://; s/\..*//') && \
         if [ "$actual_major" != "$EXPECTED_ARM64_CHROMIUM_MAJOR" ]; then \
-            echo "WARNING: arm64 chromium major is '${actual_major:-unknown}', expected '$EXPECTED_ARM64_CHROMIUM_MAJOR' (a session opened under a newer major cannot roll back to an older chromium without restoring sessions/)" >&2; \
+            echo "arm64 chromium major is '${actual_major:-unknown}', expected '$EXPECTED_ARM64_CHROMIUM_MAJOR': bump EXPECTED_ARM64_CHROMIUM_MAJOR deliberately (a different major can cost every linked session its login; see the note above)" >&2; \
+            exit 1; \
         fi && \
         ln -s /usr/bin/chromium /usr/local/bin/puppeteer-chrome; \
     else \

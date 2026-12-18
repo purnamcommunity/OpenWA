@@ -235,11 +235,20 @@ function runArm64ChromiumBlock(chromiumVersion) {
   }
 }
 
-test('an arm64 build with an unexpected chromium major warns and continues', () => {
+// This fork stops the build on a different major rather than warning: a newer major can break the
+// stored session profiles and an older one deletes their logins, so it must never ship unnoticed.
+test('an arm64 build with an unexpected chromium major stops the build', () => {
   const res = runArm64ChromiumBlock('157.0.1-1~deb12u1');
-  assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stderr}`);
-  assert.match(res.stderr, /WARNING: arm64 chromium major is '157', expected '156'/);
-  assert.deepEqual(res.lnCalls, ['-s /usr/bin/chromium /usr/local/bin/puppeteer-chrome']);
+  assert.notEqual(res.status, 0, `expected a failing exit, got ${res.status}`);
+  assert.match(res.stderr, /arm64 chromium major is '157', expected '156'/);
+  assert.deepEqual(res.lnCalls, []);
+});
+
+test('an arm64 build with an older chromium major stops the build too', () => {
+  const res = runArm64ChromiumBlock('1:155.0.7000.1-1~deb12u1');
+  assert.notEqual(res.status, 0, `expected a failing exit, got ${res.status}`);
+  assert.match(res.stderr, /arm64 chromium major is '155', expected '156'/);
+  assert.deepEqual(res.lnCalls, []);
 });
 
 test('an arm64 build with the expected chromium major symlinks quietly', () => {
