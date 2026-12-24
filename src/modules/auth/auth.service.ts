@@ -31,6 +31,7 @@ import { EventsGateway, type ApiKeyEvictionReason } from '../events/events.gatew
 import { BrowserSessionService } from './browser-session.service';
 import { isSwaggerEnabled } from '../../config/bootstrap-security';
 import { isSharedMainDatabase } from '../../database/main-connection';
+import { qualifyPgTable } from '../../database/pg-schema-ddl';
 import {
   inspectLocalMainSqliteApiKeys,
   resolveLocalMainSqlitePath,
@@ -153,9 +154,10 @@ export class AuthService implements OnModuleInit, OnApplicationBootstrap, OnModu
     const countDetail = inspected.keyCount !== undefined ? ` containing ${inspected.keyCount} API key(s)` : '';
     this.logger.warn(
       `PostgreSQL main database has no API keys while local SQLite file ${sqlitePath} exists${countDetail}. ` +
-        'Existing SQLite API keys, audit logs, and plugin state are not carried over automatically; ' +
-        'run `node --run migrate:main-to-postgres:prod` (or `node dist/database/migrate-main-sqlite-to-postgres.js`) ' +
-        'with the same API_KEY_PEPPER to migrate them.',
+        "Existing SQLite API keys, audit logs, and plugin storage values are not carried over automatically, and plugin settings only from this node's registry file; " +
+        'this boot seeds a new Default Admin Key and replaces the bootstrap key file. ' +
+        'Run `node dist/database/migrate-main-sqlite-to-postgres.js` ' +
+        'before any node boots on this database with the same API_KEY_PEPPER to migrate them.',
       {
         path: sqlitePath,
         ...(inspected.keyCount !== undefined ? { sqliteKeyCount: inspected.keyCount } : {}),
@@ -629,13 +631,14 @@ export class AuthService implements OnModuleInit, OnApplicationBootstrap, OnModu
     extendsTo?: Date,
   ): T {
     const isPg = this.isPostgres();
+    const apiKeysTable = qualifyPgTable(this.apiKeyRepository.manager?.connection?.options, 'api_keys', true);
     const extension = extendsTo ? `("expiresAt" IS NOT NULL AND "expiresAt" <= :extendsTo) OR ` : '';
     // Cast: the chained this-types collapse to the union across a generic receiver.
     return qb
       .where('"id" = :id', { id })
       .andWhere(
         `(NOT (${AuthService.usableAdminCondition('', isPg)}) OR ${extension}EXISTS (` +
-          `SELECT 1 FROM "api_keys" "other" WHERE "other"."id" <> :id AND ${AuthService.usableAdminCondition('other', isPg)} AND ` +
+          `SELECT 1 FROM ${apiKeysTable} "other" WHERE "other"."id" <> :id AND ${AuthService.usableAdminCondition('other', isPg)} AND ` +
           `${AuthService.OUTLASTS_TARGET}))`,
       )
       .setParameters({

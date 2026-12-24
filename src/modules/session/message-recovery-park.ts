@@ -1,6 +1,7 @@
 import { ConfigService } from '@nestjs/config';
-import { QueryDeepPartialEntity, Repository } from 'typeorm';
+import { Repository } from 'typeorm';
 import { Message, MessageStatus } from '../message/entities/message.entity';
+import { Session } from './entities/session.entity';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { captureSessionWrites } from '../../common/utils/session-write-scope';
 import { SessionOwnershipService, nodeOwnsOrUncontested, nodeOwnsSession } from './session-ownership.service';
@@ -14,6 +15,7 @@ import { LoggerService } from '../../common/services/logger.service';
 import { isUniqueViolation } from '../../common/utils/db-errors';
 import { ackStatusTransitionFrom } from '../message/message-status.util';
 import { handsBackInbound } from '../../engine/interfaces/inbound-redelivery';
+import { userPart } from '../../engine/identity/wa-id';
 import { IncomingMessage, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 import {
   ParkedChange,
@@ -94,11 +96,16 @@ export class MessageRecoveryPark {
 
   // How many kept history batches hold each message, by session and message id: a change of one waits for its row.
   private readonly historyRows = new Map<string, number>();
+  private readonly forgottenHistoryRecords = new WeakSet<KeptHistory>();
   private historySeq = 0;
 
   private readonly parkSteps: ParkedChangeSteps = {
     outbox: change => this.parkedOutboxSteps(change),
-    pending: change => this.rowPending(change.sessionId, change.waMessageId),
+    pending: change =>
+      this.rowPending(change.sessionId, change.waMessageId) ||
+      (change.deferred === true &&
+        !nodeOwnsSession(this.ownership, change.sessionId) &&
+        Boolean(this.ownership?.mayHoldUnderPreviousId?.(change.sessionId))),
     apply: change =>
       this.onChain(change.sessionId, change.waMessageId, async () => {
         // Right after a restart (especially with AUTO_START_SESSIONS=false) or after a voluntary
@@ -109,12 +116,16 @@ export class MessageRecoveryPark {
         const owned = nodeOwnsSession(this.ownership, change.sessionId)
           ? true
           : await nodeOwnsOrUncontested(this.ownership, change.sessionId);
+        const later = !owned && change.restored && Boolean(this.ownership?.mayHoldUnderPreviousId?.(change.sessionId));
+        if (later) change.deferred = true;
+        else delete change.deferred;
         return this.runSlots(change.sessionId, change.waMessageId, change.slots, {
           // One the journal restored announces its row whether or not the engine runs yet: the one it came from is
           // gone, and the plugins it reaches are back before it is tried.
           announce:
             change.restored || (change.engine !== undefined && this.engines.isLive(change.sessionId, change.engine)),
           owned,
+          later,
         });
       }).finally(() => this.holdCopies(change.sessionId, change.waMessageId)),
     released: (change, reason) => this.releaseParked(change, reason),
@@ -165,7 +176,12 @@ export class MessageRecoveryPark {
       // Kept until the session's engine runs here again (after a restart, or a reconnect), and behind an older change of
       // the same message still kept (one that failed for a reason of its own), so they land in the order they came in.
       if (!engine || !handsBackInbound(engine) || this.keptBefore(kept)) return false;
-      if (kept.kind === 'message') return engine.redeliverInbound(kept.raw);
+      if (kept.kind === 'message') {
+        const now = userPart(engine.getPhoneNumber?.() ?? '');
+        // Kept for the account that received it: held while the session runs another number, until its age bound.
+        if (kept.account && now && now !== kept.account) return false;
+        return engine.redeliverInbound(kept.raw);
+      }
       // A change of a copy comes after the copy and the older changes kept of it (keptBefore), so a delete wins over an
       // edit in either order: an edit finds nothing to set in a blank copy.
       if (kept.kind !== 'copy') return engine.restoreStoredChange(kept.raw);
@@ -197,10 +213,27 @@ export class MessageRecoveryPark {
     store: async kept => {
       // Stored as the sync stores it: insert-or-ignore, so a row written meanwhile stands. Nothing goes back to the
       // engine: the chat previews the sync clears are its own, and the next message of the chat refreshes them.
-      await this.runtime.storeHistory(kept.sessionId, kept.messages, () => true);
-      return true;
+      const HISTORY_CHUNK = 400;
+      const sessionRepo = this.sessionRepository;
+      const isLive = (): boolean =>
+        !this.forgottenHistoryRecords.has(kept) && this.recovery.get('history', kept.key) === kept;
+      if (kept.messages.length === 0) return true;
+      if (!isLive()) return false;
+      for (let i = 0; i < kept.messages.length; i += HISTORY_CHUNK) {
+        if (!isLive()) return false;
+        if (
+          typeof sessionRepo?.exists === 'function' &&
+          !(await sessionRepo.exists({ where: { id: kept.sessionId } }))
+        ) {
+          return true;
+        }
+        if (!isLive()) return false;
+        await this.runtime.storeHistory(kept.sessionId, kept.messages.slice(i, i + HISTORY_CHUNK), isLive);
+      }
+      return isLive();
     },
     released: (kept, reason) => {
+      this.forgottenHistoryRecords.add(kept);
       for (const message of kept.messages) {
         const key = `${kept.sessionId}:${message.id}`;
         const held = (this.historyRows.get(key) ?? 1) - 1;
@@ -235,7 +268,19 @@ export class MessageRecoveryPark {
     private readonly baileysMessageStore: BaileysMessageStoreService | undefined,
     private readonly chatStateStore: ChatStateStoreService | undefined,
     private readonly runtime: RecoveryParkRuntime,
+    private readonly sessionRepositoryArg?: Repository<Session>,
   ) {}
+
+  private get sessionRepository(): Repository<Session> | undefined {
+    if (this.sessionRepositoryArg) return this.sessionRepositoryArg;
+    const manager = this.messageRepository.manager;
+    if (!manager || typeof manager.getRepository !== 'function') return undefined;
+    try {
+      return manager.getRepository(Session);
+    } catch {
+      return undefined;
+    }
+  }
 
   /** Register recovery journal codecs and chat-state refused-write listeners after all collaborators exist. */
   registerCodecs(): void {
@@ -256,11 +301,13 @@ export class MessageRecoveryPark {
       decode: (key, value) => {
         const inbound = restoredKeptInbound(value);
         if (inbound) {
-          const { sessionId, messageId, raw, kind, targetId, since } = inbound;
+          const { sessionId, messageId, raw, kind, targetId, since, account, keptAtTeardown } = inbound;
           // Before any read of the stores: what the last process hid of an unlinked account stays hidden here.
           if (kind === 'wipe') this.hideUnlinked(sessionId, raw);
           const record = new KeptInbound(key, sessionId, messageId, raw, kind, targetId, since, this.inboundSteps);
           record.restored = true;
+          if (account) record.account = account;
+          if (keptAtTeardown) record.keptAtTeardown = true;
           return record;
         }
         const restored = restoredReceivedRow(value);
@@ -303,11 +350,14 @@ export class MessageRecoveryPark {
 
   /**
    * Keep a message the engine could not read because a stored message it needs could not be read (the database
-   * failing), to hand it back to the engine once the database answers (see KeptInbound).
+   * failing), or a message cut short by a teardown, to hand it back to the engine once ready (see KeptInbound).
    */
-  keepUnreadInbound(sessionId: string, kept: { messageId: string; raw: string; targetId?: string }): void {
+  keepUnreadInbound(
+    sessionId: string,
+    kept: { messageId: string; raw: string; targetId?: string; account?: string; teardown?: true },
+  ): void {
     const key = keptInboundKey(sessionId, kept.messageId, 'message');
-    this.keepInbound(key, sessionId, kept.messageId, kept.raw, 'message', kept.targetId);
+    this.keepInbound(key, sessionId, kept.messageId, kept.raw, 'message', kept.targetId, kept.account, kept.teardown);
   }
 
   /** Keep a batch of history messages the database refused, to store it once it answers (see KeptHistory). */
@@ -398,11 +448,13 @@ export class MessageRecoveryPark {
     raw: string,
     kind: KeptInboundKind,
     targetId: string | undefined,
+    account?: string,
+    keptAtTeardown?: boolean,
   ): void {
-    this.recovery.park(
-      key,
-      new KeptInbound(key, sessionId, messageId, raw, kind, targetId, Date.now(), this.inboundSteps),
-    );
+    const record = new KeptInbound(key, sessionId, messageId, raw, kind, targetId, Date.now(), this.inboundSteps);
+    if (account) record.account = account;
+    if (keptAtTeardown) record.keptAtTeardown = true;
+    this.recovery.park(key, record);
   }
 
   /**
@@ -468,6 +520,7 @@ export class MessageRecoveryPark {
    */
   private async storeReceivedRow(record: ReceivedRow): Promise<boolean> {
     const { sessionId, direction } = record;
+    const sessionRepo = this.sessionRepository;
     // Stamped when it arrived, as a live insert is, not when the database answers: the message list orders by it.
     const row = { ...record.row, createdAt: new Date(record.since) };
     const connection = this.messageRepository.manager?.connection;
@@ -475,8 +528,14 @@ export class MessageRecoveryPark {
     let stored: Message;
     try {
       const result = await writes
-        .write(() => this.messageRepository.insert(row as QueryDeepPartialEntity<Message>))
+        .write(async () => {
+          if (typeof sessionRepo?.exists === 'function' && !(await sessionRepo.exists({ where: { id: sessionId } }))) {
+            return null;
+          }
+          return this.messageRepository.insert(row);
+        })
         .finally(() => writes.close());
+      if (!result) return true;
       stored = Object.assign(
         this.messageRepository.create(row as Partial<Message>),
         result.identifiers[0] ?? {},
@@ -879,13 +938,13 @@ export class MessageRecoveryPark {
     sessionId: string,
     waMessageId: string,
     slots: ChangeSlots,
-    opts: { announce: boolean; owned: boolean },
+    opts: { announce: boolean; owned: boolean; later?: boolean },
   ): Promise<void> {
     if (slots.revoke) {
       await this.runtime.applyRevoke(sessionId, waMessageId, slots.revoke, opts.announce);
       delete slots.revoke;
     }
-    if (!opts.owned && (slots.edit || slots.reactions?.size)) {
+    if (!opts.owned && !opts.later && (slots.edit || slots.reactions?.size)) {
       this.logger.error('A kept change of a session this node no longer owns is dropped', undefined, {
         sessionId,
         messageId: waMessageId,
@@ -896,24 +955,34 @@ export class MessageRecoveryPark {
       delete slots.edit;
       delete slots.reactions;
     }
-    if (slots.edit) {
+    if (opts.owned && slots.edit) {
       await this.runtime.writeEdit(sessionId, waMessageId, slots.edit, opts.announce);
       delete slots.edit;
     }
     // One write for the reactions judged alike (those held for a message in flight are), one per judgement else.
-    while (slots.reactions?.size) {
+    while (opts.owned && slots.reactions?.size) {
       const [, first] = slots.reactions.entries().next().value!;
       const alike = [...slots.reactions].filter(
         ([, r]) => r.judge.chatId === first.judge.chatId && r.own?.rowId === first.own?.rowId,
       );
       const changes = Object.fromEntries(alike.map(([sender, r]) => [sender, r.value]));
       await this.runtime.storeReactions(sessionId, waMessageId, changes, first.judge, first.own);
-      for (const [sender] of alike) slots.reactions.delete(sender);
+      for (const [sender, r] of alike) {
+        if (slots.reactions.get(sender) === r) slots.reactions.delete(sender);
+      }
     }
     if (slots.reactions && !slots.reactions.size) delete slots.reactions;
     if (slots.acks) {
-      await this.runtime.advanceKeptAcks(sessionId, waMessageId, slots.acks);
-      delete slots.acks;
+      // Snapshot before awaiting the DB write: an off-chain parkChange() (for example from the ack
+      // reconcile timer or a receipt without a chat id) can merge a further status or another chat key
+      // into slot.acks while advanceKeptAcks is in flight. Delete only entries still matching the snapshot.
+      const slot = slots.acks;
+      const snapshot = new Map(slot.acks);
+      await this.runtime.advanceKeptAcks(sessionId, waMessageId, { ...slot, acks: snapshot });
+      for (const [chat, status] of snapshot) {
+        if (slot.acks.get(chat) === status) slot.acks.delete(chat);
+      }
+      if (slot.acks.size === 0 && slots.acks === slot) delete slots.acks;
     }
   }
 

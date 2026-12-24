@@ -791,6 +791,29 @@ describe('PluginStorageService async concurrency, serialization, and flush', () 
     }
   });
 
+  // Answered as "no value", a failed read had a plugin write a fresh value over the one it could not read.
+  it('rejects a get and a list the filesystem fails, and answers null for a value that does not parse', async () => {
+    const service = makeService();
+    const storage = service.createPluginStorage('failed-read');
+    await storage.set('live', { v: 1 });
+
+    const emfile = Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+    const readSpy = jest.spyOn(fs.promises, 'readFile').mockRejectedValueOnce(emfile);
+    const listSpy = jest.spyOn(fs.promises, 'readdir').mockRejectedValueOnce(emfile);
+    try {
+      await expect(storage.get('live')).rejects.toThrow('EMFILE');
+      await expect(storage.list()).rejects.toThrow('EMFILE');
+    } finally {
+      readSpy.mockRestore();
+      listSpy.mockRestore();
+    }
+    expect(await storage.get('live')).toEqual({ v: 1 });
+
+    const file = fs.readdirSync(path.join(dataDir, 'plugins', 'failed-read')).find(f => f.startsWith('key-'));
+    fs.writeFileSync(path.join(dataDir, 'plugins', 'failed-read', String(file)), '{"v":');
+    expect(await storage.get('live')).toBeNull();
+  });
+
   it('handles ENOENT per entry in scanStorageBytes when a file vanishes between readdir and stat', async () => {
     const service = makeService(1024);
     const pluginId = 'vanish-scan';
@@ -1143,5 +1166,48 @@ describe('PluginStorageService pre-stringify size and binary guards', () => {
     expect(performance.now() - start).toBeLessThan(500);
     await expect(storage.set('boxed-bigint', Object(1n))).rejects.toThrow(/BigInt/i);
     expect(stringifySpy).not.toHaveBeenCalled();
+  });
+
+  it('throws when commitEntryChange is called with mustPersist=true in PostgreSQL mode', () => {
+    const config = { get: (k: string) => (k === 'dataDir' ? dataDir : undefined) } as unknown as ConfigService;
+    const pgService = new PluginStorageService(config);
+    jest.spyOn(pgService as unknown as { isPostgresBacked: () => boolean }, 'isPostgresBacked').mockReturnValue(true);
+
+    const commit = (
+      pgService as unknown as {
+        commitEntryChange: (id: string, change: Record<string, unknown>, opts: { mustPersist?: boolean }) => void;
+      }
+    ).commitEntryChange.bind(pgService);
+    expect(() => commit('pg-plugin', { status: PluginStatus.DISABLED }, { mustPersist: true })).toThrow(
+      /commitEntryChangeDurable/,
+    );
+  });
+
+  it('schema-qualifies plugin_registry, plugin_kv, and advisory lock keys under a custom PostgreSQL schema', async () => {
+    const queries: Array<{ sql: string; params?: unknown[] }> = [];
+    const txQuery = jest.fn((sql: string, params?: unknown[]) => {
+      queries.push({ sql, params });
+      if (sql.includes('SUM("byteSize")')) return Promise.resolve([{ total: '0' }]);
+      return Promise.resolve([]);
+    });
+    const fakeMainDs = {
+      isInitialized: true,
+      options: { type: 'postgres', schema: 'tenant_main' },
+      query: txQuery,
+      transaction: jest.fn((fn: (manager: { query: typeof txQuery }) => Promise<unknown>) => fn({ query: txQuery })),
+    };
+    const config = { get: (k: string) => (k === 'dataDir' ? dataDir : undefined) } as unknown as ConfigService;
+    const pgService = new PluginStorageService(config, fakeMainDs as never);
+
+    const storage = pgService.createPluginStorage('plug-1');
+    await storage.get('k1');
+    await storage.set('k1', { ok: true });
+
+    expect(queries.some(q => q.sql.includes('"tenant_main"."plugin_kv"'))).toBe(true);
+    expect(
+      queries.some(
+        q => q.sql.includes('pg_advisory_xact_lock') && Array.isArray(q.params) && q.params[1] === 'tenant_main:plug-1',
+      ),
+    ).toBe(true);
   });
 });

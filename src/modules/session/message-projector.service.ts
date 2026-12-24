@@ -283,9 +283,12 @@ export class MessageProjector implements OnModuleDestroy {
 
   /**
    * Keep a message the engine could not read because a stored message it needs could not be read (the database
-   * failing), to hand it back to the engine once the database answers (see KeptInbound).
+   * failing), or a message cut short by a teardown, to hand it back to the engine once ready (see KeptInbound).
    */
-  keepUnreadInbound(sessionId: string, kept: { messageId: string; raw: string; targetId?: string }): void {
+  keepUnreadInbound(
+    sessionId: string,
+    kept: { messageId: string; raw: string; targetId?: string; account?: string; teardown?: true },
+  ): void {
     this.recoveryPark.keepUnreadInbound(sessionId, kept);
   }
 
@@ -322,8 +325,10 @@ export class MessageProjector implements OnModuleDestroy {
     raw: string,
     kind: KeptInboundKind,
     targetId: string | undefined,
+    account?: string,
+    keptAtTeardown?: boolean,
   ): void {
-    this.recoveryPark.keepInbound(key, sessionId, messageId, raw, kind, targetId);
+    this.recoveryPark.keepInbound(key, sessionId, messageId, raw, kind, targetId, account, keptAtTeardown);
   }
 
   /**
@@ -447,12 +452,32 @@ export class MessageProjector implements OnModuleDestroy {
     }
   }
 
+  /** Whether an accepted inbound commit of `sessionId` is still running. */
+  hasInboundCommits(sessionId: string): boolean {
+    return this.turns.hasSessionCommits(sessionId);
+  }
+
+  /** Wait up to `timeoutMs` for accepted inbound commits of `sessionId` to finish before engine retirement. */
+  drainInboundCommits(sessionId: string, timeoutMs: number): Promise<boolean> {
+    return this.turns.drainSessionCommits(sessionId, timeoutMs);
+  }
+
+  /** Wait up to `timeoutMs` for accepted inbound commits across all sessions to finish before shutdown eviction. */
+  drainAllInboundCommits(timeoutMs: number): Promise<boolean> {
+    return this.turns.drainAllCommits(timeoutMs);
+  }
+
   /**
    * The inbound message a `message:received` chain is carrying, as the chain last rewrote it, from the
    * moment the chain starts until the message's row is written; undefined otherwise.
    */
   inFlightInbound(sessionId: string, waMessageId: string): Pick<IncomingMessage, 'chatId' | 'body'> | undefined {
     return this.turns.inFlightInbound(sessionId, waMessageId);
+  }
+
+  /** Whether a message of one of these chats is still in its hook chain, or waits to be written after it. */
+  hasMessageInFlight(sessionId: string, chatIds: readonly string[]): boolean {
+    return this.turns.hasMessageInFlight(sessionId, chatIds);
   }
 
   private removeDeletedStory(id: string, statusId: string, actor?: { participant?: string }): void {

@@ -18,6 +18,7 @@ import { EngineThrottledError } from '../../common/errors/engine-throttled.error
 import { SsrfBlockedError } from '../../common/security/ssrf-guard';
 import { computeSendPacingConfig, type SendPacingConfig } from './send-pacing.config';
 import { getSendPacingRefusals, resetSendPacingRefusals } from '../../common/metrics/send-pacing-metrics';
+import { notifySessionQuietHoursChanged } from '../../common/utils/quiet-hours';
 import { MessageDirection, type Message } from './entities/message.entity';
 import type { Session } from '../session/entities/session.entity';
 import type { Repository } from 'typeorm';
@@ -40,6 +41,7 @@ interface Harness {
   findOne: jest.Mock;
   exists: jest.Mock;
   audit: { logWarn: jest.Mock; logInfo: jest.Mock };
+  sessionFind: jest.Mock;
 }
 
 const build = (
@@ -51,6 +53,7 @@ const build = (
 ): Harness => {
   const count = jest.fn().mockResolvedValue(sentToday);
   const findOne = jest.fn().mockResolvedValue(session);
+  const sessionFind = jest.fn().mockResolvedValue([]);
   // Default to a chat with history: most tests are about the overall cap, and a warm chat keeps the
   // cold rule out of their way.
   const exists = jest.fn().mockResolvedValue(chat.hasHistory ?? true);
@@ -83,13 +86,13 @@ const build = (
   };
   const service = new SendPacingService(
     { count, exists, createQueryBuilder, manager } as unknown as Repository<Message>,
-    { findOne } as unknown as Repository<Session>,
+    { findOne, find: sessionFind } as unknown as Repository<Session>,
     configService,
     audit as unknown as ConstructorParameters<typeof SendPacingService>[3],
     undefined,
     projector as ConstructorParameters<typeof SendPacingService>[5],
   );
-  return { service, count, findOne, audit, exists };
+  return { service, count, findOne, audit, exists, sessionFind };
 };
 
 /** The (action, context) pair of one audit call, typed so assertions do not fall back to `any`. */
@@ -153,6 +156,7 @@ describe('SendPacingService', () => {
 
       const body = await expectPacingRefusal(service.assertSendAllowed('s1'));
 
+      expect(body.reason).toBe('daily_cap');
       expect(body.code).toBe(SEND_PACING_LIMITED);
       expect(body.message).toContain('10');
     });
@@ -236,6 +240,140 @@ describe('SendPacingService', () => {
     });
   });
 
+  describe('quiet hours', () => {
+    const night = { startHour: 22, endHour: 7, timeZone: 'UTC' };
+    const at = (iso: string) => jest.useFakeTimers({ now: new Date(iso), doNotFake: ['nextTick', 'setImmediate'] });
+    afterEach(() => jest.useRealTimers());
+
+    it('refuses every send inside the window, before any cap query, until it ends', async () => {
+      at('2026-03-10T23:00:00Z');
+      const { service, count, audit } = build({ quietHours: night });
+
+      const body = await expectPacingRefusal(service.assertSendAllowed('s1', 'a@c.us'));
+
+      expect(body.reason).toBe('quiet_hours');
+      expect(body.code).toBe(SEND_PACING_LIMITED);
+      expect(body.retryAfterSeconds).toBe(8 * 3600);
+      expect(body.message).toContain('quiet hours');
+      expect(getSendPacingRefusals().get('quiet_hours')).toBe(1);
+      expect(auditCall(audit.logWarn)[1].metadata?.rule).toBe('quiet_hours');
+      expect(count).not.toHaveBeenCalled();
+    });
+
+    it('lets the send through outside the window', async () => {
+      at('2026-03-10T12:00:00Z');
+      const { service } = build({ quietHours: night });
+
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+    });
+
+    // Its own opt-in: an operator can keep nights quiet without turning on the daily caps.
+    it('applies with the caps off, and leaves them off', async () => {
+      at('2026-03-10T23:00:00Z');
+      const { service, count } = build({ enabled: false, quietHours: night });
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+
+      at('2026-03-10T12:00:00Z');
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+      expect(count).not.toHaveBeenCalled();
+    });
+
+    it('holds a group create or participant add too, with the caps on or off', async () => {
+      at('2026-03-10T23:00:00Z');
+      for (const enabled of [true, false]) {
+        const { service, count } = build({ enabled, quietHours: night });
+        const body = await expectPacingRefusal(service.assertReachoutAllowed('s1', ['a@c.us']));
+        expect(body.reason).toBe('quiet_hours');
+        expect(count).not.toHaveBeenCalled();
+      }
+    });
+
+    it("follows the session's own window over the environment's", async () => {
+      at('2026-03-10T12:00:00Z');
+      const { service, findOne } = build({ enabled: false, quietHours: night });
+      notifySessionQuietHoursChanged('s1', { quietHours: { start: 11, end: 13 } });
+
+      const body = await expectPacingRefusal(service.assertSendAllowed('s1'));
+      expect(body.retryAfterSeconds).toBe(3600);
+      // From memory: a send reads no row to learn it.
+      expect(findOne).not.toHaveBeenCalled();
+    });
+
+    it("reads a session window with no zone in the environment's zone", async () => {
+      // 09:00 UTC is 12:00 in Riyadh.
+      at('2026-03-10T09:00:00Z');
+      const { service } = build({ enabled: false, quietHoursTimeZone: 'Asia/Riyadh' });
+      notifySessionQuietHoursChanged('s1', { quietHours: { start: 11, end: 13 } });
+
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+    });
+
+    it('lets a session opt out of the environment window with false, and back in with null', async () => {
+      at('2026-03-10T23:00:00Z');
+      const { service } = build({ enabled: false, quietHours: night });
+      notifySessionQuietHoursChanged('s1', { quietHours: false });
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+
+      notifySessionQuietHoursChanged('s1', {});
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+    });
+
+    it('loads every stored setting on reload, keeping a change notified while it ran', async () => {
+      at('2026-03-10T12:00:00Z');
+      const { service, sessionFind } = build({ enabled: false });
+      let answer!: (rows: unknown[]) => void;
+      sessionFind.mockReturnValueOnce(new Promise(resolve => (answer = resolve)));
+
+      const reload = service.reloadQuietHoursIndex();
+      // PATCH /config lands while the reload's read is in flight; the stale row must not undo it.
+      notifySessionQuietHoursChanged('s2', { quietHours: false });
+      answer([
+        { id: 's1', config: { quietHours: { start: 11, end: 13 } } },
+        { id: 's2', config: { quietHours: { start: 11, end: 13 } } },
+        { id: 's3', config: {} },
+      ]);
+      await reload;
+
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+      await expect(service.assertSendAllowed('s2')).resolves.toBeUndefined();
+      await expect(service.assertSendAllowed('s3')).resolves.toBeUndefined();
+    });
+
+    it('applies stored settings before boot finishes, then reloads on the interval', async () => {
+      jest.useFakeTimers({ now: new Date('2026-03-10T12:00:00Z') });
+      const { service, sessionFind } = build({ enabled: false });
+      sessionFind.mockResolvedValue([{ id: 's1', config: { quietHours: { start: 11, end: 13 } } }]);
+
+      await service.onApplicationBootstrap();
+
+      await expectPacingRefusal(service.assertSendAllowed('s1'));
+      expect(sessionFind).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(60_000);
+      expect(sessionFind).toHaveBeenCalledTimes(2);
+      service.onModuleDestroy();
+      jest.useRealTimers();
+    });
+
+    it('still boots when the first load fails', async () => {
+      const { service, sessionFind } = build({ enabled: false });
+      sessionFind.mockRejectedValue(new Error('db down'));
+
+      await expect(service.onApplicationBootstrap()).resolves.toBeUndefined();
+      service.onModuleDestroy();
+    });
+
+    it('forgets the setting of a session whose row is gone', async () => {
+      at('2026-03-10T12:00:00Z');
+      let forget!: (sessionId: string) => void;
+      const projector = { onForgetSession: (fn: (sessionId: string) => void) => (forget = fn) };
+      const { service } = build({ enabled: false }, 0, sessionAged(0), {}, projector);
+      notifySessionQuietHoursChanged('s1', { quietHours: { start: 11, end: 13 } });
+
+      forget('s1');
+      await expect(service.assertSendAllowed('s1')).resolves.toBeUndefined();
+    });
+  });
+
   describe('the failure-streak breaker', () => {
     it('stays closed below the threshold', async () => {
       const { service } = build({ breakerThreshold: 3, warmupSchedule: [1000] });
@@ -252,6 +390,7 @@ describe('SendPacingService', () => {
       service.recordSendFailure('s1');
 
       const body = await expectPacingRefusal(service.assertSendAllowed('s1'));
+      expect(body.reason).toBe('breaker_open');
       expect(body.code).toBe(SEND_PACING_LIMITED);
     });
 
@@ -642,6 +781,7 @@ describe('SendPacingService cold-reachout cap', () => {
 
     const body = await expectPacingRefusal(service.assertSendAllowed('s1', 'stranger@c.us'));
 
+    expect(body.reason).toBe('cold_daily_cap');
     expect(body.code).toBe(SEND_PACING_LIMITED);
     expect(body.message).toContain('new conversation');
   });
@@ -683,6 +823,7 @@ describe('SendPacingService cold-reachout cap', () => {
 
     const body = await expectPacingRefusal(service.assertSendAllowed('s1', 'stranger@c.us'));
 
+    expect(body.reason).toBe('daily_cap');
     expect(body.message).toContain('Daily send allowance');
     expect(exists).not.toHaveBeenCalled();
   });
@@ -758,5 +899,179 @@ describe('sentNothing', () => {
   it('keeps the hand-back for a refusal WhatsApp answered and for an unmarked client fault', () => {
     expect(sentNothing(new EngineRefusedError('not allowed to send here'))).toBe(true);
     expect(sentNothing(new BadRequestException('recipients is required'))).toBe(true);
+  });
+});
+
+describe('SendPacingService dominated-prefix pruning', () => {
+  beforeEach(() => {
+    jest
+      .useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      .setSystemTime(new Date('2026-08-03T12:00:00.000Z'));
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('bounds heldAdmissions in O(1) across continuous < 10s sends without premature daily-cap refusals', async () => {
+    let persisted = 0;
+    const messageRepository = {
+      count: jest.fn(() => Promise.resolve(persisted)),
+    };
+    const sessionRepository = {
+      findOne: jest.fn(() => Promise.resolve({ id: 's1', createdAt: new Date('2026-06-01T00:00:00.000Z') })),
+    };
+    const configService = {
+      get: (key: string) =>
+        key === 'sendPacing'
+          ? {
+              enabled: true,
+              warmupSchedule: [500],
+              coldSchedule: [],
+              breakerThreshold: 5,
+              breakerCooldownMs: 300_000,
+            }
+          : undefined,
+    };
+    const service = new SendPacingService(
+      messageRepository as never,
+      sessionRepository as never,
+      configService as never,
+    );
+    const holds = (service as unknown as { holds: Map<string, { admissions: unknown[] }> }).holds;
+
+    let maxAdmissions = 0;
+    for (let i = 0; i < 500; i++) {
+      const settle = await service.assertSendAllowed('s1', 'known@c.us', { whilePreparing: true });
+      settle?.(true);
+      persisted += 1;
+      maxAdmissions = Math.max(maxAdmissions, holds.get('s1')?.admissions.length ?? 0);
+      jest.advanceTimersByTime(3_000);
+    }
+
+    expect(persisted).toBe(500);
+    // 10s window / 3s cadence holds at most 4-5 overlapping entries at any point instead of 500.
+    expect(maxAdmissions).toBeLessThanOrEqual(5);
+    expect(holds.get('s1')?.admissions.length ?? 0).toBeLessThanOrEqual(5);
+
+    const refusal = await service.assertSendAllowed('s1', 'known@c.us').catch((err: unknown) => err);
+    expect(refusal).toBeInstanceOf(HttpException);
+    expect((refusal as HttpException).getStatus()).toBe(429);
+  });
+
+  it('does not allow a late settle(false) to release an expired dominator that was already promoted', async () => {
+    const messageRepository = {
+      count: jest.fn(() => Promise.resolve(0)),
+    };
+    const sessionRepository = {
+      findOne: jest.fn(() => Promise.resolve({ id: 's1', createdAt: new Date('2026-06-01T00:00:00.000Z') })),
+    };
+    const configService = {
+      get: (key: string) =>
+        key === 'sendPacing'
+          ? {
+              enabled: true,
+              warmupSchedule: [2],
+              coldSchedule: [],
+              breakerThreshold: 5,
+              breakerCooldownMs: 300_000,
+            }
+          : undefined,
+    };
+    const service = new SendPacingService(
+      messageRepository as never,
+      sessionRepository as never,
+      configService as never,
+    );
+
+    // Admission #1 holds a settle handle (untilSettled: false) that expires after 10s.
+    const settleFirst = await service.assertSendAllowed('s1', 'known@c.us');
+    jest.advanceTimersByTime(11_000);
+
+    // Admission #2 settles as sent; pruning promotes #1 (expired) as settled before dropping it.
+    const settleSecond = await service.assertSendAllowed('s1', 'known@c.us', { whilePreparing: true });
+    settleSecond?.(true);
+
+    // Calling settleFirst(false) late must be a no-op and must not splice an unrelated hold.
+    settleFirst?.(false);
+    const holds = (service as unknown as { holds: Map<string, { admissions: unknown[] }> }).holds;
+    expect(holds.get('s1')?.admissions.length ?? 0).toBe(1);
+  });
+
+  it('schema-qualifies messages table in raw PostgreSQL pacing queries under a custom schema', async () => {
+    const clauses: string[] = [];
+    interface MockQb {
+      select: jest.Mock;
+      addSelect: jest.Mock;
+      from: jest.Mock;
+      setParameters: jest.Mock;
+      where: jest.Mock;
+      andWhere: jest.Mock;
+      groupBy: jest.Mock;
+      getQuery: jest.Mock;
+      getParameters: jest.Mock;
+      getRawMany: jest.Mock;
+    }
+    const makeQb = (): MockQb => {
+      const qb: MockQb = {
+        select: jest.fn(),
+        addSelect: jest.fn(),
+        from: jest.fn(),
+        setParameters: jest.fn(),
+        where: jest.fn((sql: string) => {
+          clauses.push(sql);
+          return qb;
+        }),
+        andWhere: jest.fn((sql: string) => {
+          clauses.push(sql);
+          return qb;
+        }),
+        groupBy: jest.fn(),
+        getQuery: jest.fn(() => 'SELECT 1'),
+        getParameters: jest.fn(() => ({})),
+        getRawMany: jest.fn().mockResolvedValue([]),
+      };
+      qb.select.mockReturnValue(qb);
+      qb.addSelect.mockReturnValue(qb);
+      qb.from.mockReturnValue(qb);
+      qb.setParameters.mockReturnValue(qb);
+      qb.groupBy.mockReturnValue(qb);
+      return qb;
+    };
+    const messageRepository = {
+      count: jest.fn().mockResolvedValue(0),
+      exists: jest.fn().mockResolvedValue(false),
+      createQueryBuilder: jest.fn(makeQb),
+      manager: {
+        connection: { options: { type: 'postgres', schema: 'tenant_data' } },
+        createQueryBuilder: jest.fn(makeQb),
+        getRepository: jest.fn(() => ({ find: jest.fn().mockResolvedValue([]) })),
+      },
+    };
+    const sessionRepository = {
+      findOne: jest.fn().mockResolvedValue({ id: 's1', createdAt: new Date('2026-06-01T00:00:00.000Z') }),
+    };
+    const configService = {
+      get: (key: string) =>
+        key === 'sendPacing'
+          ? {
+              enabled: true,
+              warmupSchedule: [5],
+              coldSchedule: [2],
+              breakerThreshold: 5,
+              breakerCooldownMs: 300_000,
+            }
+          : undefined,
+    };
+    const service = new SendPacingService(
+      messageRepository as never,
+      sessionRepository as never,
+      configService as never,
+    );
+
+    const settle = await service.assertSendAllowed('s1', 'new-contact@c.us');
+    settle?.(false);
+
+    expect(clauses.filter(c => c.includes('"tenant_data"."messages"')).length).toBeGreaterThanOrEqual(2);
   });
 });

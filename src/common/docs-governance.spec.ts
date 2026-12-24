@@ -538,6 +538,22 @@ describe('governance docs match the repository', () => {
     expect(faq).toMatch(/last seeded, which still works while that key is an active, unscoped ADMIN key/);
   });
 
+  // PostgreSQL connections use discrete MAIN_DATABASE_* / DATABASE_* settings rather than a URL env var,
+  // and on a PostgreSQL main the advisory key index refreshes every 10 seconds (or on Redis invalidation).
+  it('uses discrete PostgreSQL settings in docs/04 key recovery and reflects shared-main key index refresh', () => {
+    const security = read('docs/04-security-design.md');
+    expect(security).not.toContain('$MAIN_DATABASE_URL');
+    expect(between(security, '### Recovering a lost admin key', '\n## ')).toContain(
+      'psql -h <host> -p <port> -U <user> -d <database>',
+    );
+    expect(between(security, '**Setting or changing `API_KEY_PEPPER`', '\n\n')).toContain(
+      'psql -h <host> -p <port> -U <user> -d <database>',
+    );
+    const budget = between(security, '### In-flight request bodies', '\n### ').replace(/\s+/g, ' ');
+    expect(budget).toContain('every 10 seconds on a PostgreSQL main');
+    expect(budget).not.toContain('Keys are per node, so a change made on another node never reaches it.');
+  });
+
   // The gateway writes only 'inbound' dead letters, but the data import copies `direction` as stored.
   // Plugin manifests load in the global PluginsModule's onModuleInit, before the startup prune runs, so
   // a prune-written dead letter derives its conversation id from the current manifest route.
@@ -718,5 +734,23 @@ describe('governance docs match the repository', () => {
     expect(changeCells).toHaveLength(1);
     expect(changeCells[0]).toContain('RealMigration1792700000000');
     expect(changeCells[0]).not.toContain('ActionOnly1799900000000');
+  });
+
+  it('documents every ErrorResponse.code from swagger.config.ts in docs/06 section 6.2', () => {
+    const codeBlock = between(read('src/config/swagger.config.ts'), '\n    code: {', '\n    },');
+    const swaggerCodes = [...new Set(codeBlock.match(/\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+\b/g) ?? [])];
+
+    const table = between(read('docs/06-api-specification.md'), '### Error Response', '### General Error Codes');
+    const docCodes = new Set(
+      table
+        .split('\n')
+        .map(line => /^\|\s*`([A-Z0-9_]+)`\s*\|/.exec(line)?.[1])
+        .filter((code): code is string => Boolean(code)),
+    );
+
+    // Vacuity guards: both parsers must extract real codes before diffing.
+    expect(swaggerCodes.length).toBeGreaterThanOrEqual(25);
+    expect(docCodes.size).toBeGreaterThanOrEqual(25);
+    expect(swaggerCodes.filter(code => !docCodes.has(code))).toEqual([]);
   });
 });

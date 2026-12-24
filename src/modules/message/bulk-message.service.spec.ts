@@ -3,6 +3,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
   HttpException,
+  HttpStatus,
   PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
@@ -106,6 +107,7 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
           provide: SendPacingService,
           useValue: {
             assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+            assertOutsideQuietHours: jest.fn(),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
           },
@@ -280,6 +282,7 @@ describe('BulkMessageService.onApplicationBootstrap', () => {
             provide: SendPacingService,
             useValue: {
               assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+              assertOutsideQuietHours: jest.fn(),
               recordSendFailure: jest.fn(),
               recordSendSuccess: jest.fn(),
             },
@@ -460,6 +463,22 @@ describe('sanitizeBatchError', () => {
     const result = sanitizeBatchError(refusal);
     expect(result).toEqual({ code: 'SEND_PACING_LIMITED', message: 'Daily send allowance of 20 reached' });
   });
+
+  it('keeps the rule and the wait of a pacing refusal', () => {
+    const refusal = new HttpException(
+      { message: 'paused', code: 'SEND_PACING_LIMITED', reason: 'quiet_hours', retryAfterSeconds: 3600 },
+      429,
+    );
+    expect(sanitizeBatchError(refusal)).toMatchObject({ reason: 'quiet_hours', retryAfterSeconds: 3600 });
+  });
+
+  it('adds neither to any other error, even one whose body carries them', () => {
+    const conflict = new HttpException(
+      { message: 'reloading', code: 'ENGINE_PAGE_RELOADING', reason: 'x', retryAfterSeconds: 5 },
+      409,
+    );
+    expect(sanitizeBatchError(conflict)).toEqual({ code: 'SEND_FAILED', message: expect.any(String) as string });
+  });
 });
 
 describe('BulkMessageService.processBatch', () => {
@@ -475,7 +494,12 @@ describe('BulkMessageService.processBatch', () => {
   };
   let engines: EngineRegistry;
   let hookManager: { execute: jest.Mock };
-  let pacing: { assertSendAllowed: jest.Mock; recordSendFailure: jest.Mock; recordSendSuccess: jest.Mock };
+  let pacing: {
+    assertSendAllowed: jest.Mock;
+    assertOutsideQuietHours: jest.Mock;
+    recordSendFailure: jest.Mock;
+    recordSendSuccess: jest.Mock;
+  };
   let shutdown: ShutdownService;
 
   const makeBatch = (messageCount: number): MessageBatch =>
@@ -509,6 +533,7 @@ describe('BulkMessageService.processBatch', () => {
     };
     pacing = {
       assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+      assertOutsideQuietHours: jest.fn(),
       recordSendFailure: jest.fn(),
       recordSendSuccess: jest.fn(),
     };
@@ -870,6 +895,29 @@ describe('BulkMessageService.processBatch', () => {
     // The batchId stays taken, so the caller is told to retry under a new one.
     await expect(created).rejects.toThrow('under a new batch ID');
     expect(engine.sendTextMessage).not.toHaveBeenCalled();
+  });
+
+  it('refuses a batch started inside quiet hours whole, before persisting it', async () => {
+    repo.findOne.mockResolvedValue(null);
+    pacing.assertOutsideQuietHours.mockImplementationOnce(() => {
+      throw new HttpException({ code: SEND_PACING_LIMITED, retryAfterSeconds: 3600 }, HttpStatus.TOO_MANY_REQUESTS);
+    });
+    const dto = { messages: [{ chatId: 'c@c.us', type: 'text', content: { text: 'hi' } }] };
+
+    await expect(service.createBatch('s1', dto as never)).rejects.toMatchObject({ status: 429 });
+    expect(pacing.assertOutsideQuietHours).toHaveBeenCalledWith('s1');
+    expect(repo.save).not.toHaveBeenCalled();
+  });
+
+  // A retry whose first answer was lost has to learn that its batch exists: a 429 reads as "not accepted".
+  it('answers a taken batchId with its 400 inside quiet hours too', async () => {
+    repo.findOne.mockResolvedValue({ id: 'row-1' });
+    pacing.assertOutsideQuietHours.mockImplementation(() => {
+      throw new HttpException({ code: SEND_PACING_LIMITED, retryAfterSeconds: 3600 }, HttpStatus.TOO_MANY_REQUESTS);
+    });
+    const dto = { batchId: 'campaign-42', messages: [{ chatId: 'c@c.us', type: 'text', content: { text: 'hi' } }] };
+
+    await expect(service.createBatch('s1', dto as never)).rejects.toThrow("Batch ID 'campaign-42' already exists");
   });
 
   it('rejects a new batch (before persisting) when the concurrent in-flight cap is reached', async () => {
@@ -2738,6 +2786,7 @@ describe('BulkMessageService.cancelBatch', () => {
           provide: SendPacingService,
           useValue: {
             assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+            assertOutsideQuietHours: jest.fn(),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
           },
@@ -2856,6 +2905,7 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
           provide: SendPacingService,
           useValue: {
             assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+            assertOutsideQuietHours: jest.fn(),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
           },
@@ -3153,6 +3203,7 @@ describe('BulkMessageService.createBatch base64 media cap', () => {
       ownedHookManager as never,
       {
         assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+        assertOutsideQuietHours: jest.fn(),
         recordSendFailure: jest.fn(),
         recordSendSuccess: jest.fn(),
       } as never,
@@ -3208,6 +3259,7 @@ describe('BulkMessageService normalized message_batch_results storage', () => {
       } as unknown as HookManager,
       {
         assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+        assertOutsideQuietHours: jest.fn(),
         recordSendFailure: jest.fn(),
         recordSendSuccess: jest.fn(),
       } as unknown as SendPacingService,
@@ -3343,6 +3395,39 @@ describe('BulkMessageService normalized message_batch_results storage', () => {
       status: BatchMessageStatus.FAILED,
       error: { code: 'SEND_FAILED', message: 'hard stop' },
     });
+  });
+
+  it('returns the rule and the wait of a stored pacing refusal, and neither for a row stored without them', async () => {
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: '55555555-5555-4555-8555-555555555555',
+        batchId: 'norm-paced',
+        sessionId: 's1',
+        status: BatchStatus.FAILED,
+        messages: [],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 2, sent: 0, failed: 2, pending: 0, cancelled: 0 },
+        results: [],
+        currentIndex: 2,
+      }),
+    );
+    const older = { code: SEND_PACING_LIMITED, message: 'cap' };
+    const errors = [{ ...older, reason: 'daily_cap', retryAfterSeconds: 34521 }, older];
+    await resultRepo.insert(
+      errors.map((error, itemIndex) => ({
+        batchDbId: batch.id,
+        itemIndex,
+        chatId: `${itemIndex}@c.us`,
+        status: BatchMessageStatus.FAILED,
+        messageId: null,
+        error: JSON.stringify(error),
+        sentAt: null,
+      })),
+    );
+
+    const status = await service.getBatchStatus('s1', 'norm-paced');
+
+    expect(status.results.map(result => result.error)).toEqual(errors);
   });
 
   it('upserts idempotently if a child row already exists for (batchDbId, itemIndex)', async () => {
@@ -3696,6 +3781,7 @@ describe('BulkMessageService normalized message_batch_results storage', () => {
         } as unknown as HookManager,
         {
           assertSendAllowed: jest.fn().mockResolvedValue(undefined),
+          assertOutsideQuietHours: jest.fn(),
           recordSendFailure: jest.fn(),
           recordSendSuccess: jest.fn(),
         } as unknown as SendPacingService,
@@ -3800,5 +3886,53 @@ describe('BulkMessageService normalized message_batch_results storage', () => {
     expect(rows[1].messageId).toBe(`${'a'.repeat(254)}\u{1F600}`);
     expect(Array.from(rows[1].messageId!).length).toBe(255);
     expect(rows[2].messageId).toBe('wa-id');
+  });
+
+  it('strips inline media payload from each batch item immediately once processed while tracking committedLength', async () => {
+    const batch = await batchRepo.save(
+      batchRepo.create({
+        id: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        batchId: 'strip-per-item',
+        sessionId: 's1',
+        status: BatchStatus.PENDING,
+        messages: [
+          { chatId: 'a@c.us', type: 'image', content: { image: { base64: 'AAAA', mimetype: 'image/png' } } },
+          { chatId: 'b@c.us', type: 'image', content: { image: { base64: 'BBBB', mimetype: 'image/png' } } },
+        ],
+        options: { delayBetweenMessages: 0, randomizeDelay: false, stopOnError: false },
+        progress: { total: 2, sent: 0, failed: 0, pending: 2, cancelled: 0 },
+        results: [],
+        currentIndex: 0,
+      }),
+    );
+
+    let liveBatch: MessageBatch | null = null;
+    const origFindOne = batchRepo.findOne.bind(batchRepo);
+    const findOneSpy = jest.spyOn(batchRepo, 'findOne').mockImplementation(async opts => {
+      const found = await origFindOne(opts);
+      if (found && !liveBatch) liveBatch = found;
+      return found;
+    });
+
+    let seenSecondDuringFirst: string | undefined;
+    let seenFirstDuringSecond: string | undefined;
+    engine.sendImageMessage
+      .mockImplementationOnce(() => {
+        seenSecondDuringFirst = (liveBatch?.messages[1]?.content as { image?: { base64?: string } })?.image?.base64;
+        return Promise.resolve({ id: 'wa-1', timestamp: 100 });
+      })
+      .mockImplementationOnce(() => {
+        seenFirstDuringSecond = (liveBatch?.messages[0]?.content as { image?: { base64?: string } })?.image?.base64;
+        return Promise.resolve({ id: 'wa-2', timestamp: 101 });
+      });
+
+    try {
+      await runBatchSync(batch);
+    } finally {
+      findOneSpy.mockRestore();
+    }
+    expect(seenSecondDuringFirst).toBe('BBBB');
+    expect(seenFirstDuringSecond).toBeUndefined();
+    expect((liveBatch!.messages[1].content as { image?: { base64?: string } }).image?.base64).toBeUndefined();
   });
 });

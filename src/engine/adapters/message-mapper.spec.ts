@@ -147,6 +147,32 @@ describe('buildIncomingMessageBase', () => {
     expect(r.ephemeralDuration).toBeUndefined();
   });
 
+  it.each([
+    ['HD_IMAGE_DUAL_UPLOAD', { _serialized: 'false_123@c.us_ORIGINAL' }],
+    ['HEVC_VIDEO_DUAL_UPLOAD', { $1: 'false_123@c.us_ORIGINAL' }],
+  ])('names the message a copy of the kind %s copies', (associationType, parentMsgKey) => {
+    const r = buildIncomingMessageBase({ ...base, type: 'image', _data: { associationType, parentMsgKey } });
+    expect(r.hdCopyOf).toBe('false_123@c.us_ORIGINAL');
+  });
+
+  // The key a phone wrote can name a person by phone number where the original's own id has the lid.
+  it.each([
+    ['true_999@lid_COPY', 'true_123@c.us_ORIGINAL', 'true_999@lid_ORIGINAL'],
+    ['false_1@g.us_COPY_999@lid', 'false_1@g.us_ORIGINAL_123@c.us', 'false_1@g.us_ORIGINAL_999@lid'],
+    ['true_me@c.us_COPY_out', 'true_me@c.us_ORIGINAL', 'true_me@c.us_ORIGINAL_out'],
+  ])('names the original of %s by the id it has, not as %s', (id, $1, original) => {
+    const _data = { associationType: 'HD_IMAGE_DUAL_UPLOAD', parentMsgKey: { $1 } };
+    expect(buildIncomingMessageBase({ ...base, id: { $1: id }, type: 'image', _data }).hdCopyOf).toBe(original);
+  });
+
+  it.each([
+    ['a photo of an album', { associationType: 'MEDIA_ALBUM', parentMsgKey: { $1: 'false_123@c.us_ALBUM' } }],
+    ['a copy that does not name its original', { associationType: 'HD_IMAGE_DUAL_UPLOAD' }],
+    ['a message tied to none', {}],
+  ])('names no original for %s', (_what, _data) => {
+    expect('hdCopyOf' in buildIncomingMessageBase({ ...base, type: 'image', _data })).toBe(false);
+  });
+
   it('uses `to` as the chat for an outgoing (fromMe) message, not the account JID in `from`', () => {
     const r = buildIncomingMessageBase({ ...base, fromMe: true, from: 'me@c.us', to: 'peer@c.us' });
     expect(r.chatId).toBe('peer@c.us');
@@ -186,6 +212,12 @@ describe('buildIncomingMessageBase', () => {
     }
   });
 
+  it('maps the mentionedIds of a message read from the page, which are Wid objects', () => {
+    const wids = [{ server: 'lid', user: '222', _serialized: '222@lid' }, { $1: '333@c.us' }, {}];
+    expect(buildIncomingMessageBase({ ...base, mentionedIds: wids }).mentionedIds).toEqual(['222@lid', '333@c.us']);
+    expect(buildIncomingMessageBase({ ...base, mentionedIds: [{}] }).mentionedIds).toBeUndefined();
+  });
+
   it('omits mentionedIds when absent or empty', () => {
     expect(buildIncomingMessageBase(base).mentionedIds).toBeUndefined();
     expect(buildIncomingMessageBase({ ...base, mentionedIds: [] }).mentionedIds).toBeUndefined();
@@ -208,7 +240,7 @@ describe('buildIncomingMessageBase', () => {
       productId: '2000000000000002',
       title: 'Sample',
       description: 'A sample',
-      businessOwnerJid: '100000000000@c.us',
+      businessOwnerJid: '100000000000@s.whatsapp.net',
     });
     expect(r.product).toEqual({
       productId: '2000000000000002',
@@ -284,11 +316,17 @@ describe('mapWwebjsMessageType (engine type-token -> neutral MessageType boundar
     ['poll_creation', 'poll'],
     ['order', 'order'],
     ['product', 'product'],
-    // A tapped button, list row or template button: WA Web carries the chosen option's text in the
-    // body, and Baileys reports the same replies as text (#562).
+    // A tapped button, list row, template button or native-flow control: WA Web carries the chosen
+    // option's text in the body, and Baileys reports the same replies as text (#562).
     ['buttons_response', 'text'],
     ['list_response', 'text'],
     ['template_button_reply', 'text'],
+    ['interactive_response', 'text'],
+    ['automated_greeting_message', 'text'],
+    ['ptv', 'video'], // a round video note
+    ['instant_image', 'image'],
+    ['instant_video', 'video'],
+    ['biz_content_placeholder', 'masked'],
     ['e2e_notification', 'unknown'], // any unmapped wwebjs type
   ])('maps wwebjs type %s -> %s', (raw, expected) => {
     expect(mapWwebjsMessageType(raw)).toBe(expected);

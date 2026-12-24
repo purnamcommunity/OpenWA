@@ -14,6 +14,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PRUNE_PAUSE_MS_SQLITE, payloadRuns } from '../../common/utils/batched-prune';
 import { warmFind } from '../../database/off-thread-reads';
+import { writeAfterRestore } from '../../database/postgres-restore-lock';
 import { RecoveryQueue, isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import { RecoveryJournal } from '../../common/utils/recovery-journal';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
@@ -30,6 +31,7 @@ import {
   Repository,
   In,
   Not,
+  Or,
   IsNull,
   LessThan,
   LessThanOrEqual,
@@ -45,8 +47,10 @@ import { randomUUID } from 'node:crypto';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { ACTIVE_STATUSES, Session, SessionStatus } from './entities/session.entity';
 import { STOP_MOVES, type SessionRowWrite } from './session-row-park';
+import { notifySessionQuietHoursChanged, sessionQuietHoursError } from '../../common/utils/quiet-hours';
 import {
   CreateSessionDto,
+  QuietHoursSettingDto,
   SessionConfigResponseDto,
   UpdateSessionConfigDto,
   SessionProxyResponseDto,
@@ -65,7 +69,8 @@ import {
   resolveMaxConcurrentSessions,
   resolveReconnectConfig,
 } from './session-engine-lifecycle.service';
-import { SessionOwnershipService } from './session-ownership.service';
+import { SessionOwnershipService, normalizeNodeUrl } from './session-ownership.service';
+import { type CredentialState, type CredentialStateRow } from './session-credential-state';
 import { sessionNotFound } from './session-id.pipe';
 import { paginate, ListOptions, resolveListWindow } from '../../common/utils/paginate';
 import { ListingMemo } from '../../common/utils/listing-memo';
@@ -90,6 +95,7 @@ import {
   refuseLostDeleteClaim,
   ServerShuttingDownException,
   SessionCredentialsMissingException,
+  SessionCredentialsSupersededException,
   SessionStoppedException,
 } from './session-engine-controls';
 import { phoneKey } from './message-mutation-guard';
@@ -131,6 +137,17 @@ const LIFECYCLE_DONE = {
   'force-kill': 'killed',
 } as const;
 type LifecycleVerb = keyof typeof LIFECYCLE_DONE;
+
+/**
+ * `config.quietHours` as stored, when it is one the gateway would honour: the window object or `false`.
+ * Anything else (absent, or a value written around the validator) is reported as `null`, inheriting
+ * `SEND_QUIET_HOURS`, which is how the pacing governor reads it too (see sessionQuietHours).
+ */
+export function storedQuietHours(config: unknown): QuietHoursSettingDto | false | null {
+  const value = (config as Record<string, unknown> | null)?.quietHours;
+  if (value === undefined || value === null || sessionQuietHoursError(value)) return null;
+  return value as QuietHoursSettingDto | false;
+}
 
 /** `config.linkPreview` when it is a boolean; anything else left in the opaque blob means no default. */
 export function linkPreviewDefault(config: unknown): boolean | null {
@@ -380,6 +397,35 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         nodeId: this.ownership?.nodeId,
       });
     }
+
+    const ownership = this.ownership;
+    if (ownership?.nodeUrl) {
+      const normalizedUrl = normalizeNodeUrl(ownership.nodeUrl);
+      const nodeId = ownership.nodeId;
+      try {
+        await this.sessionRepository.update(
+          { pairedNodeId: nodeId, pairedNodeUrl: Or(IsNull(), Not(normalizedUrl)) },
+          { pairedNodeUrl: normalizedUrl },
+        );
+      } catch (error) {
+        this.logger.warn('Failed to refresh paired node URL at startup', {
+          nodeId,
+          action: 'session_paired_url_refresh_failed',
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const rawSecret = this.configService?.get<unknown>('session.proxySecret');
+      const hasSecret = typeof rawSecret === 'string' && rawSecret.trim().length > 0;
+      if (!hasSecret) {
+        this.logger.warn(
+          'SESSION_PROXY_SECRET is not set: requests forwarded to the node that runs or paired a session carry caller credentials to its stored NODE_URL without verifying the target server; set SESSION_PROXY_SECRET (16+ chars, shared across all nodes) to verify peer membership and sign forwarded hops',
+          {
+            nodeId,
+            action: 'session_proxy_secret_missing',
+          },
+        );
+      }
+    }
   }
 
   onApplicationBootstrap(): void {
@@ -542,13 +588,26 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     const sessions = await this.sessionRepository.find({ where: this.autoStartWhere() });
 
     const eligible = sessions.filter(session => {
-      if (session.phone && !this.hasLocalCredentials(session.id)) {
+      if (!session.phone) return true;
+      const credState = this.credentialState(session.id, session);
+      if (credState === 'absent') {
         this.logger.warn(
           `Auto-start skipped for session ${session.name}: stored auth credentials are not present on this node`,
           {
             sessionId: session.id,
             pairedNodeId: session.pairedNodeId ?? undefined,
             action: 'auto_start_skipped_no_credentials',
+          },
+        );
+        return false;
+      }
+      if (credState === 'superseded') {
+        this.logger.warn(
+          `Auto-start skipped for session ${session.name}: local auth credentials differ from the recorded pairing`,
+          {
+            sessionId: session.id,
+            pairedNodeId: session.pairedNodeId ?? undefined,
+            action: 'auto_start_skipped_credentials_superseded',
           },
         );
         return false;
@@ -607,6 +666,15 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
               sessionId: session.id,
               pairedNodeId: session.pairedNodeId ?? undefined,
               action: 'auto_start_skipped_no_credentials',
+            },
+          );
+        } else if (error instanceof SessionCredentialsSupersededException) {
+          this.logger.warn(
+            `Auto-start skipped for session ${session.name}: local auth credentials differ from the recorded pairing`,
+            {
+              sessionId: session.id,
+              pairedNodeId: session.pairedNodeId ?? undefined,
+              action: 'auto_start_skipped_credentials_superseded',
             },
           );
         } else if (error instanceof SessionStoppedException) {
@@ -736,6 +804,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       sessionId: saved.id,
       action: 'create',
     });
+    if (saved.config?.quietHours !== undefined) notifySessionQuietHoursChanged(saved.id, saved.config);
 
     // Execute hook after session created (outside transaction since hooks do external I/O). Plugins get
     // the session as the REST API returns it, not the entity: the entity carries proxyUrl (credentials
@@ -800,7 +869,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   /**
-   * Project the opaque `config` column onto the four keys the gateway actually reads, resolved
+   * Project the opaque `config` column onto the five keys the gateway actually reads, resolved
    * through the same clamp the engine uses — so a legacy row holding an out-of-range value reports
    * what will really happen rather than what someone once wrote.
    */
@@ -813,6 +882,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       maxReconnectAttempts: Number.isFinite(maxAttempts) ? maxAttempts : null,
       reconnectBaseDelay: baseDelay,
       linkPreview: linkPreviewDefault(config),
+      quietHours: storedQuietHours(config),
     };
   }
 
@@ -857,7 +927,13 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       const config: Record<string, unknown> =
         typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed) ? { ...parsed } : {};
 
-      for (const key of ['autoRejectCalls', 'maxReconnectAttempts', 'reconnectBaseDelay', 'linkPreview'] as const) {
+      for (const key of [
+        'autoRejectCalls',
+        'maxReconnectAttempts',
+        'reconnectBaseDelay',
+        'linkPreview',
+        'quietHours',
+      ] as const) {
         const value = dto[key];
         if (value === undefined) continue;
         if (value === null) {
@@ -874,6 +950,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         { config: config as QueryDeepPartialEntity<Record<string, unknown>> },
       );
       if (affected !== 0) {
+        // The pacing governor keeps each session's quiet hours in memory; update its copy so the change
+        // applies from the next send rather than at its next reload.
+        if (dto.quietHours !== undefined) notifySessionQuietHoursChanged(id, config);
         return this.projectConfig(config);
       }
       if (attempt >= 5) {
@@ -1272,24 +1351,40 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // Refused before the claim, the stop clear and the session:starting hook: none of them should run
     // for a start the exiting process will not keep.
     this.refuseIfShuttingDown();
-    // Refuse starting a linked session whose stored credentials belong to another node BEFORE
-    // claiming its row, so a peer pod never steals a lapsed lease or fires adoption side effects
-    // only to reject the launch. Skipped when local credentials exist (zero extra query on the
-    // normal path) or when the operator explicitly passed relink=true.
-    if (this.ownership && !relink && !this.hasLocalCredentials(id)) {
+    // Refuse starting a linked session whose stored credentials belong to another node or were
+    // superseded by a later pairing BEFORE claiming its row, so a peer pod never steals a lapsed
+    // lease or fires adoption side effects only to reject the launch. Skipped when an engine is
+    // already running or starting on this node, or when relink=true.
+    if (
+      this.ownership &&
+      !relink &&
+      (!this.hasLocalCredentials(id) || this.canFingerprintCredentials()) &&
+      !this.isActive(id) &&
+      !this.startReservations.has(id)
+    ) {
       const ownership = this.ownership;
       await this.checkedBefore('start', id, async () => {
         const row = await this.sessionRepository.findOne({
           where: { id },
-          select: { id: true, phone: true, pairedNodeId: true },
+          select: {
+            id: true,
+            phone: true,
+            pairedNodeId: true,
+            pairedCredential: true,
+            pairedCredentialAt: true,
+            connectedAt: true,
+          },
         });
         if (!row?.phone) return;
-        const foreignPaired = row.pairedNodeId != null && row.pairedNodeId !== ownership.nodeId;
-        if (!explicit || foreignPaired) {
+        const credState = this.credentialState(id, row);
+        if (credState !== 'absent' && credState !== 'superseded') return;
+        if (!explicit || !ownership.ownsPairing(row)) {
           if (await ownership.isHeldByOtherNode(id)) {
             throw new ConflictException(`Session ${id} is running on another node`);
           }
-          throw new SessionCredentialsMissingException(id, row.pairedNodeId);
+          throw credState === 'superseded'
+            ? new SessionCredentialsSupersededException(id, row.pairedNodeId)
+            : new SessionCredentialsMissingException(id, row.pairedNodeId);
         }
       });
     }
@@ -2403,7 +2498,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       let from = 0;
       for (const run of await payloadRuns(this.messageRepository, 'metadata', ids)) {
         await warmFind(this.messageRepository, { where: { id: In(run) } });
-        await this.messageRepository.delete({ id: In(run) });
+        await writeAfterRestore(this.messageRepository, target => target.delete({ id: In(run) }));
         const removed = rows.slice(from, (from += run.length)).map(row => ({
           id: row.id,
           waMessageId: row.waMessageId,
@@ -2630,6 +2725,20 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   /** Whether this node's local auth volume holds persisted credentials for `id` under the active engine. */
   hasLocalCredentials(id: string): boolean {
     return this.engineLifecycle.hasLocalCredentials(id);
+  }
+
+  /** Classify local credentials for `id` against the session row's recorded pairing fingerprint. */
+  credentialState(id: string, row: CredentialStateRow): CredentialState {
+    if (typeof this.engineLifecycle.credentialState === 'function') {
+      return this.engineLifecycle.credentialState(id, row);
+    }
+    return this.hasLocalCredentials(id) ? 'unknown' : 'absent';
+  }
+
+  private canFingerprintCredentials(): boolean {
+    return typeof this.engineLifecycle.hasCredentialFingerprint === 'function'
+      ? this.engineLifecycle.hasCredentialFingerprint()
+      : false;
   }
 
   /** Whether this node has a MAX_CONCURRENT_SESSIONS slot free, counted exactly as the engine's cap check counts it. */

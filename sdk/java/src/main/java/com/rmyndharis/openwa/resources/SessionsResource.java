@@ -46,8 +46,8 @@ public final class SessionsResource {
 
     /**
      * Update a session's configuration, in any state, without a restart or re-linking the account.
-     * {@code autoRejectCalls} and {@code linkPreview} apply immediately; {@code maxReconnectAttempts}
-     * and {@code reconnectBaseDelay} apply on the next start.
+     * {@code autoRejectCalls}, {@code linkPreview} and {@code quietHours} apply immediately;
+     * {@code maxReconnectAttempts} and {@code reconnectBaseDelay} apply on the next start.
      */
     public SessionConfig updateConfig(String id, UpdateSessionConfigRequest body) {
         return client.request(
@@ -79,7 +79,11 @@ public final class SessionsResource {
         return client.request(HttpMethod.POST, "/api/sessions", null, body, SessionResponse.class);
     }
 
-    /** Delete a session. Requires an OPERATOR-level key. */
+    /**
+     * Delete a session. Requires an OPERATOR-level key. Throws on HTTP {@code 503}, deleting
+     * nothing, while the node that holds the session's stored credentials cannot be reached; retry
+     * later, or start the session with {@code relink = true}, then delete it.
+     */
     public void delete(String id) {
         client.requestVoid(HttpMethod.DELETE, "/api/sessions/" + encodeSegment(id), null, null);
     }

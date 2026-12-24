@@ -17,6 +17,7 @@ import { Webhook } from '../webhook/entities/webhook.entity';
 import { WebhookOutboxEvent } from '../webhook/entities/webhook-outbox-event.entity';
 import { WebhookDeliveryFailure } from '../webhook/entities/webhook-delivery-failure.entity';
 import { IntegrationDeliveryFailure } from '../integration/entities/integration-delivery-failure.entity';
+import { updateMappings } from '../integration/update-mappings';
 import { Template } from '../template/entities/template.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
 import { BaileysStoredMessage } from '../../engine';
@@ -41,6 +42,7 @@ import { SessionLifecycleFences } from './session-lifecycle-fences';
 import { SessionStatusBroadcaster } from './session-status-broadcaster';
 import type { MessageProjector } from './message-projector.service';
 import { STOP_MOVES, type SessionRows } from './session-row-park';
+import { credentialState, hasCurrentCredentials } from './session-credential-state';
 import { sessionNotFound } from './session-id.pipe';
 // The two pure config resolvers stay exported from the lifecycle module (its export surface is
 // unchanged — session.service re-exports them from there), so this unit imports them back. The
@@ -145,12 +147,38 @@ export class SessionCredentialsMissingException extends ConflictException {
   }
 }
 
+/**
+ * A start refused because the session's local auth directory holds credentials that differ from the
+ * set recorded at its last READY. Prevents a peer holding an earlier pairing's credentials from
+ * connecting on a superseded device or clearing the shared phone on logout.
+ */
+export class SessionCredentialsSupersededException extends ConflictException {
+  constructor(sessionId: string, pairedNodeId?: string | null) {
+    const target = pairedNodeId
+      ? ` on node '${pairedNodeId}'; start it there`
+      : '; start it on the node that paired it';
+    super({
+      statusCode: HttpStatus.CONFLICT,
+      error: 'Conflict',
+      code: 'SESSION_CREDENTIALS_SUPERSEDED',
+      ...(pairedNodeId ? { pairedNodeId } : {}),
+      message: `Session ${sessionId}: the credentials on this node differ from the set recorded at its last READY${target}`,
+    });
+  }
+}
+
 /** A start refused because the gateway is shutting down. Retryable once it is back. */
 export class ServerShuttingDownException extends ServiceUnavailableException {
   constructor() {
     super('Server is shutting down');
   }
 }
+
+/** Bounded wait for in-flight inbound commits to settle during explicit session stop(). */
+export const INBOUND_COMMIT_DRAIN_STOP_MS = 3_000;
+
+/** Bounded wait for in-flight inbound commits during process shutdown, inside the shutdown budget. */
+export const INBOUND_COMMIT_DRAIN_SHUTDOWN_MS = 2_000;
 
 /**
  * Finished marks kept per session. A session stopped again and again must not grow its list without end; the marks of
@@ -295,12 +323,15 @@ export interface SessionEngineControlsHost {
   sessionErrors: SessionErrorStore;
   sessionRestrictions: SessionRestrictionStore;
   presence: PresenceStore;
-  projector?: Partial<Pick<MessageProjector, 'forgetSession'>>;
+  projector?: Partial<Pick<MessageProjector, 'forgetSession' | 'drainInboundCommits' | 'drainAllInboundCommits'>>;
   hookManager: HookManager;
   configService?: ConfigService;
   nodeId?: string;
+  ownsPairing?: (row: Pick<Session, 'pairedNodeId'>) => boolean;
   /** Same contract as SessionEngineWiringHost.bindingEpoch. */
   bindingEpoch(id: string): number;
+  /** Settles once an engine of the session that failed for good is evicted; undefined when none is waiting for that. */
+  failedEviction?(id: string): Promise<void> | undefined;
   forgetBindingEpoch?(id: string): void;
   /**
    * Note an engine a stop, a force-kill or a shutdown retires, the account staying linked, before it leaves the registry
@@ -515,16 +546,22 @@ export class SessionEngineControls {
         throw new SessionStoppedException(`Session ${id} was stopped`);
       }
 
-      if (session.phone && !relink && !this.engineFactory.hasAuthCredentials(id)) {
-        const foreignPairedNode =
-          this.host.nodeId !== undefined && session.pairedNodeId != null && session.pairedNodeId !== this.host.nodeId;
-        if (!explicit || foreignPairedNode) {
-          throw new SessionCredentialsMissingException(id, session.pairedNodeId);
-        }
-      }
-
+      const evicting = this.host.failedEviction?.(id);
+      if (evicting) await evicting;
       if (this.engines.has(id)) {
         throw new BadRequestException('Session is already started');
+      }
+
+      if (session.phone && !relink) {
+        const credState = credentialState(this.engineFactory, id, session);
+        if (credState === 'absent' || credState === 'superseded') {
+          const foreignPairedNode = !(this.host.ownsPairing?.(session) ?? true);
+          if (!explicit || foreignPairedNode) {
+            throw credState === 'superseded'
+              ? new SessionCredentialsSupersededException(id, session.pairedNodeId)
+              : new SessionCredentialsMissingException(id, session.pairedNodeId);
+          }
+        }
       }
       const maxConcurrentSessions = resolveMaxConcurrentSessions(this.configService);
       if (maxConcurrentSessions !== null) {
@@ -676,7 +713,12 @@ export class SessionEngineControls {
       // onto a QR session or trip alreadyPairedHere during post-init cleanup.
       if (relink) {
         const preRelink = this.host.rows?.kept(id, 'phone');
-        if (preRelink?.write.with?.pairedNodeId != null || preRelink?.write.with?.pairedNodeUrl != null) {
+        if (
+          preRelink?.write.with?.pairedNodeId != null ||
+          preRelink?.write.with?.pairedNodeUrl != null ||
+          preRelink?.write.with?.pairedCredential != null ||
+          preRelink?.write.with?.pairedCredentialAt != null
+        ) {
           this.host.rows?.pairedNodeWritten(id, preRelink);
         }
       }
@@ -699,7 +741,8 @@ export class SessionEngineControls {
         // engine.initialize() failed AFTER the engine was registered. Evict + tear it down so the
         // session doesn't wedge at "already started" with a leaked Chromium/socket permanently holding
         // a concurrency slot. Identity-checked: a replacement registered by a reconnect is left alone,
-        // and so is its status (whoever evicted this start's engine owns the teardown).
+        // and so is its status (whoever evicted this start's engine owns the teardown). So is an engine
+        // that already reported its failure and only waits for its messages to be stored.
         //
         // Use forceDestroy(), not destroy(): initialize() failing usually means the underlying
         // browser/CDP connection is already broken (e.g. a "Target closed" crash mid-injection), so
@@ -707,7 +750,7 @@ export class SessionEngineControls {
         // teardownEngineSafely's race, after which the orphaned Chromium process is never actually
         // killed. forceDestroy() SIGKILLs the OS process directly, the same recovery force-kill uses
         // for a wedged engine, which is exactly the state this catch block is handling.
-        if (mine && this.engines.deleteIfLive(id, mine)) {
+        if (mine && !this.host.failedEviction?.(id) && this.engines.deleteIfLive(id, mine)) {
           this.sessionErrors.set(id, err instanceof Error ? err.message : String(err));
           await this.fences.teardownEngineSafely(id, mine, e => e.forceDestroy(), 'force-destroy');
           // Fenced on ownership like the engine callbacks: initializeEngine can await a slow
@@ -758,7 +801,13 @@ export class SessionEngineControls {
         // engine it caught mid-start. Either way the session is not kept, so this is no success. A
         // start retired above answers as the stop or delete that retired it instead.
         throw new ServerShuttingDownException();
-      } else if (relink && (current.pairedNodeId != null || current.pairedNodeUrl != null)) {
+      } else if (
+        relink &&
+        (current.pairedNodeId != null ||
+          current.pairedNodeUrl != null ||
+          current.pairedCredential != null ||
+          current.pairedCredentialAt != null)
+      ) {
         await this.clearPairedNodeAfterRelink(id, current, mine);
       }
       try {
@@ -793,6 +842,8 @@ export class SessionEngineControls {
           : [
               { id, nodeId, pairedNodeId: Not(nodeId) },
               { id, nodeId, pairedNodeId: IsNull(), pairedNodeUrl: Not(IsNull()) },
+              { id, nodeId, pairedNodeId: IsNull(), pairedCredential: Not(IsNull()) },
+              { id, nodeId, pairedNodeId: IsNull(), pairedCredentialAt: Not(IsNull()) },
             ];
     const readyOrReplaced = (): boolean =>
       Boolean(
@@ -806,7 +857,12 @@ export class SessionEngineControls {
       if (live?.wait) await live.wait;
       try {
         if (readyOrReplaced()) return;
-        await this.sessionRepository.update(where, { pairedNodeId: null, pairedNodeUrl: null });
+        await this.sessionRepository.update(where, {
+          pairedNodeId: null,
+          pairedNodeUrl: null,
+          pairedCredential: null,
+          pairedCredentialAt: null,
+        });
       } catch (error) {
         const alreadyPairedHere =
           nodeId !== undefined && this.host.rows?.kept(id, 'phone')?.write.with?.pairedNodeId === nodeId;
@@ -817,7 +873,7 @@ export class SessionEngineControls {
             {
               field: 'phone',
               moves: [[heldPhone, heldPhone]],
-              with: { pairedNodeId: null, pairedNodeUrl: null },
+              with: { pairedNodeId: null, pairedNodeUrl: null, pairedCredential: null, pairedCredentialAt: null },
               owners: this.host.rows?.owners(),
             },
             error,
@@ -938,6 +994,7 @@ export class SessionEngineControls {
           });
           tornDown = await this.fences.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
         }
+        await this.host.projector?.drainInboundCommits?.(id, INBOUND_COMMIT_DRAIN_STOP_MS);
         // Reconciled regardless of the outcome: a wedged engine must not keep holding a concurrency
         // slot or read as "already started" to a later start().
         this.host.retireKeeping?.(id, engine);
@@ -1064,6 +1121,7 @@ export class SessionEngineControls {
         'logout',
         session.name,
       );
+      if (!unlinked) this.host.retireKeeping?.(id, engine);
       this.engines.deleteIfLive(id, engine);
       // Clear `phone` AFTER the attempt, whatever its outcome, to take the session out of the boot
       // auto-start query (phone IS NOT NULL). A completed engine-backed unlink wipes the stored
@@ -1088,7 +1146,15 @@ export class SessionEngineControls {
         const superseded = this.host.rows?.kept(id, 'phone');
         try {
           const patch =
-            nodeId !== undefined ? { phone: null, pairedNodeId: null, pairedNodeUrl: null } : { phone: null };
+            nodeId !== undefined
+              ? {
+                  phone: null,
+                  pairedNodeId: null,
+                  pairedNodeUrl: null,
+                  pairedCredential: null,
+                  pairedCredentialAt: null,
+                }
+              : { phone: null };
           const result = await this.sessionRepository.update(phoneWhere, patch);
           live?.end();
           const landed = (result as { affected?: number } | undefined)?.affected !== 0;
@@ -1097,7 +1163,9 @@ export class SessionEngineControls {
         } catch (error) {
           this.host.rows?.keepSet(id, 'phone', null, error, {
             owners: this.host.rows?.owners(true),
-            ...(nodeId !== undefined ? { with: { pairedNodeId: null, pairedNodeUrl: null } } : {}),
+            ...(nodeId !== undefined
+              ? { with: { pairedNodeId: null, pairedNodeUrl: null, pairedCredential: null, pairedCredentialAt: null } }
+              : {}),
           });
           throw error;
         } finally {
@@ -1205,6 +1273,8 @@ export class SessionEngineControls {
       // write so a delayed pre-initialize status update can never settle after the retirement.
       await this.fences.awaitInitialStatus(id, engine);
       const tornDown = await this.fences.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
+      // As in stop(): the engine is stuck, not the message it already handed over.
+      await this.host.projector?.drainInboundCommits?.(id, INBOUND_COMMIT_DRAIN_STOP_MS);
       this.host.retireKeeping?.(id, engine);
       this.engines.deleteIfLive(id, engine);
       if (!tornDown) {
@@ -1352,6 +1422,8 @@ export class SessionEngineControls {
         await manager.delete(WebhookDeliveryFailure, { sessionId: id });
         await manager.delete(IntegrationDeliveryFailure, { sessionId: id });
         await manager.delete(SendIdempotencyKey, { sessionId: id });
+        // The kept mappings are pruned by age once their session is gone, so their age starts here.
+        await updateMappings(manager, { sessionId: id }, { updatedAt: () => 'CURRENT_TIMESTAMP' });
         await manager.remove(session);
       });
       parentDeleted = true;
@@ -1384,10 +1456,9 @@ export class SessionEngineControls {
           : session.name;
       const nameIsAnId = await this.sessionRepository.exists({ where: { id: legacyId } }).catch(() => true);
       if (
-        this.host.nodeId !== undefined &&
         session.pairedNodeId != null &&
-        session.pairedNodeId !== this.host.nodeId &&
-        !this.engineFactory.hasAuthCredentials(id)
+        !(this.host.ownsPairing?.(session) ?? true) &&
+        !hasCurrentCredentials(this.engineFactory, id, session)
       ) {
         this.logger.warn(
           `Session ${session.name} was deleted on node '${this.host.nodeId}' while its auth credentials were paired on node '${session.pairedNodeId}'; local purge cannot remove credentials on that node's volume`,
@@ -1673,6 +1744,7 @@ export class SessionEngineControls {
     await Promise.allSettled(
       [...this.engines].map(([sessionId, engine]) => this.fences.destroyEngineSafely(sessionId, engine)),
     );
+    await this.host.projector?.drainAllInboundCommits?.(INBOUND_COMMIT_DRAIN_SHUTDOWN_MS);
     for (const [sessionId, engine] of this.engines) this.host.retireKeeping?.(sessionId, engine);
     this.engines.clear();
   }

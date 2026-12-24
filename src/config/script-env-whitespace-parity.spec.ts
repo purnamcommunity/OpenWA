@@ -3,8 +3,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { DataSource } from 'typeorm';
+import configuration from './configuration';
 import { loadCliEnv } from '../database/load-cli-env';
 import { BLANK_SHADOWED_ENV_KEYS } from './env-precedence';
+import { resolveRecoveryJournalPath } from '../common/utils/recovery-journal';
+import { bootstrapKeyFilePath } from '../modules/auth/bootstrap-key-file';
 
 // Each case starts bash, and a restore.sh run starts node a dozen times.
 jest.setTimeout(60_000);
@@ -55,8 +58,15 @@ const MEMBERS: Record<string, { name: string; kind: 'file' | 'dir' }> = {
 const NBSP = String.fromCodePoint(0xa0);
 const IDEOGRAPHIC_SPACE = String.fromCodePoint(0x3000);
 const BLANKS = [' ', '\t', '  \t ', NBSP, ` ${IDEOGRAPHIC_SPACE}\t`];
-/** Not blank: the app keeps such a value as written, and so must the scripts. */
+/** Non-blank values with surrounding or inner blanks. */
 const WRITTEN = ['  x  ', 'a b', 'x '];
+/** Keys the app reads raw (never trimmed). */
+const RAW_SCRIPT_KEYS = new Set([
+  'DATABASE_PASSWORD',
+  'DATABASE_URL',
+  'DATABASE_SSL',
+  'DATABASE_SSL_REJECT_UNAUTHORIZED',
+]);
 
 /** Every code point JavaScript's trim() takes, which is what clearBlankEnv drops. */
 const JS_BLANKS: string[] = [];
@@ -78,7 +88,7 @@ const BESIDE = [
   .map(codePoint => String.fromCodePoint(codePoint))
   .filter(char => char.trim() !== '');
 
-/** The value the app ends up with for `key` when the environment holds `value` and the files in `cwd` are loaded. */
+/** The value the app ends up with for `key` when the environment holds `value`. */
 function appValue(cwd: string, key: string, value: string): string | undefined {
   const saved = { ...process.env };
   try {
@@ -86,7 +96,9 @@ function appValue(cwd: string, key: string, value: string): string | undefined {
     process.env.PATH = saved.PATH;
     process.env[key] = value;
     loadCliEnv(cwd);
-    return process.env[key];
+    const resolved = process.env[key];
+    if (resolved === undefined) return undefined;
+    return RAW_SCRIPT_KEYS.has(key) ? resolved : resolved.trim();
   } finally {
     for (const name of Object.keys(process.env)) delete process.env[name];
     Object.assign(process.env, saved);
@@ -153,10 +165,10 @@ describe('scripts/lib-env.sh against the app for a blank value in the environmen
     expect(ARCHIVE_KEYS).toEqual(Object.keys(MEMBERS).sort());
   });
 
-  it('reads as written exactly the settings the app does not clear', () => {
+  it('reads as written exactly the settings the app neither clears nor trims', () => {
     const asWritten = KEYS.filter(key => scriptValues(dir, key, [' '])[0] === ' ');
 
-    expect(asWritten).toEqual(KEYS.filter(key => !BLANK_SHADOWED_ENV_KEYS.includes(key)));
+    expect(asWritten).toEqual(KEYS.filter(key => !BLANK_SHADOWED_ENV_KEYS.includes(key) && RAW_SCRIPT_KEYS.has(key)));
     expect(asWritten.length).toBeGreaterThan(0);
     expect(asWritten.length).toBeLessThan(KEYS.length);
   });
@@ -164,7 +176,7 @@ describe('scripts/lib-env.sh against the app for a blank value in the environmen
   it.each(KEYS)('%s reads as the app reads it in the environment, blank or not', key => {
     const cleared = BLANK_SHADOWED_ENV_KEYS.includes(key);
     // What the app does with the blank is the premise of every comparison: the file value when it clears the key.
-    expect(appValue(dir, key, ' ')).toBe(cleared ? OVERLAY : ' ');
+    expect(appValue(dir, key, ' ')).toBe(cleared ? OVERLAY : RAW_SCRIPT_KEYS.has(key) ? ' ' : '');
     // An empty value is in the list for every key: the app clears it for a compose-forwarded key, so the files supply
     // it, and keeps it for PLUGINS_DIR and DATABASE_URL, which then take their defaults, as the scripts must.
     const values = [...BLANKS, ...WRITTEN, ''];
@@ -410,5 +422,297 @@ describe('scripts/lib-env.sh against the app for a blank value in the environmen
     const empty = members({ PLUGINS_DIR: '' }, 'empty');
     expect(empty).toContain('./plugin-packages/default-plugin/manifest.json');
     expect(empty).not.toContain('./plugin-packages/custom-plugin/manifest.json');
+  });
+
+  describe('trimmed path parity against real application readers', () => {
+    const PATH_READERS: Record<string, () => string> = {
+      DATABASE_NAME: () => configuration().dataDatabase.database,
+      MAIN_DATABASE_NAME: () => configuration().database.database,
+      SESSION_DATA_PATH: () => configuration().engine.sessionDataPath,
+      BAILEYS_AUTH_DIR: () => configuration().engine.baileys.authDir,
+      STORAGE_LOCAL_PATH: () => configuration().storage.localPath,
+    };
+    const P = './data/zz';
+    const PADDED_SOURCES: Array<{
+      label: string;
+      env?: string;
+      dotenv?: (key: string) => string;
+      generated?: (key: string) => string;
+    }> = [
+      { label: 'env "P "', env: `${P} ` },
+      { label: 'env "P\\r"', env: `${P}\r` },
+      { label: 'env " P"', env: ` ${P}` },
+      { label: '.env KEY="P "', dotenv: key => `${key}="${P} "\n` },
+      { label: ".env KEY='P '", dotenv: key => `${key}='${P} '\n` },
+      { label: 'generated KEY="P "', generated: key => `${key}="${P} "\n` },
+    ];
+
+    const readRealApp = (cwd: string, key: string, envValue?: string): string => {
+      const saved = { ...process.env };
+      const savedCwd = process.cwd();
+      try {
+        for (const name of Object.keys(process.env)) delete process.env[name];
+        process.env.PATH = saved.PATH;
+        if (envValue !== undefined) process.env[key] = envValue;
+        process.chdir(cwd);
+        loadCliEnv(cwd);
+        return PATH_READERS[key]();
+      } finally {
+        process.chdir(savedCwd);
+        for (const name of Object.keys(process.env)) delete process.env[name];
+        Object.assign(process.env, saved);
+      }
+    };
+
+    it.each(
+      Object.keys(PATH_READERS).flatMap(key => PADDED_SOURCES.map(source => [key, source.label, source] as const)),
+    )('resolves %s in the scripts as the app reader does for %s', (key, _label, source) => {
+      const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-path-parity-')));
+      try {
+        fs.mkdirSync(path.join(cwd, 'data'));
+        if (source.dotenv) fs.writeFileSync(path.join(cwd, '.env'), source.dotenv(key));
+        if (source.generated) fs.writeFileSync(path.join(cwd, 'data', '.env.generated'), source.generated(key));
+
+        const app = readRealApp(cwd, key, source.env);
+        const script = spawnSync(
+          'bash',
+          ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} SCRIPT-DEFAULT path`],
+          {
+            cwd,
+            env: { PATH: PATH_ENV, ...(source.env !== undefined ? { [key]: source.env } : {}) },
+            encoding: 'utf8',
+            timeout: 60_000,
+          },
+        );
+        expect(script.status).toBe(0);
+        expect(script.stdout).toBe(app);
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it('backs up the plugin state of the directory the app reads when PLUGIN_STATE_DIR is padded', async () => {
+      const install = path.join(dir, 'plugin-state-padded');
+      fs.mkdirSync(path.join(install, 'data'), { recursive: true });
+      const stateRoot = path.join(install, 'state');
+      fs.mkdirSync(path.join(stateRoot, 'plugins'), { recursive: true });
+      fs.writeFileSync(path.join(stateRoot, 'plugins', 'registry.json'), '{"x":1}');
+      for (const name of ['main', 'openwa']) {
+        const db = new DataSource({ type: 'better-sqlite3', database: path.join(install, 'data', `${name}.sqlite`) });
+        await db.initialize();
+        await db.query('CREATE TABLE t (x TEXT)');
+        await db.destroy();
+      }
+      const out = path.join(dir, 'out-plugin-state');
+      const run = spawnSync('bash', [backup], {
+        cwd: install,
+        env: { PATH: PATH_ENV, BACKUP_DIR: out, PLUGIN_STATE_DIR: `${stateRoot} ` },
+        encoding: 'utf8',
+        timeout: 60_000,
+      });
+      expect(run.status).toBe(0);
+      const [archive] = fs.readdirSync(out).filter(name => name.endsWith('.tar.gz'));
+      const content = spawnSync('tar', ['-xOf', path.join(out, archive), './plugin-state/registry.json'], {
+        encoding: 'utf8',
+      });
+      expect(content.status).toBe(0);
+      expect(content.stdout).toBe('{"x":1}');
+    });
+
+    it('reads a padded PLUGINS_DIR, PLUGIN_STATE_DIR, RECOVERY_JOURNAL_PATH and BOOTSTRAP_KEY_FILE as the app does', () => {
+      const PATH_READERS: Record<string, () => string> = {
+        PLUGINS_DIR: () => configuration().plugins.dir,
+        PLUGIN_STATE_DIR: () => configuration().dataDir,
+        RECOVERY_JOURNAL_PATH: () => resolveRecoveryJournalPath(),
+        BOOTSTRAP_KEY_FILE: () => bootstrapKeyFilePath(),
+      };
+      const paddedVariants = [' ./data/zz', './data/zz ', '  ./data/zz  '];
+      for (const [key, readReader] of Object.entries(PATH_READERS)) {
+        for (const padded of paddedVariants) {
+          const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-padded-path-')));
+          try {
+            fs.mkdirSync(path.join(cwd, 'data'));
+            const resolveBoth = (env: Record<string, string>) => {
+              const saved = { ...process.env };
+              const savedCwd = process.cwd();
+              let appResolved: string;
+              try {
+                for (const name of Object.keys(process.env)) delete process.env[name];
+                process.env.PATH = saved.PATH;
+                Object.assign(process.env, env);
+                process.chdir(cwd);
+                loadCliEnv(cwd);
+                appResolved = readReader();
+              } finally {
+                process.chdir(savedCwd);
+                for (const name of Object.keys(process.env)) delete process.env[name];
+                Object.assign(process.env, saved);
+              }
+              const script = spawnSync(
+                'bash',
+                ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} DEFAULT path`],
+                { cwd, env: { PATH: PATH_ENV, ...env }, encoding: 'utf8', timeout: 60_000 },
+              );
+              expect(script.status).toBe(0);
+              return { appResolved, scriptResolved: script.stdout };
+            };
+
+            expect(resolveBoth({ [key]: padded })).toEqual({ appResolved: './data/zz', scriptResolved: './data/zz' });
+
+            fs.writeFileSync(path.join(cwd, '.env'), `${key}="${padded}"\n`);
+            expect(resolveBoth({})).toEqual({ appResolved: './data/zz', scriptResolved: './data/zz' });
+            fs.rmSync(path.join(cwd, '.env'));
+
+            fs.writeFileSync(path.join(cwd, 'data', '.env.generated'), `${key}="${padded}"\n`);
+            expect(resolveBoth({})).toEqual({ appResolved: './data/zz', scriptResolved: './data/zz' });
+          } finally {
+            fs.rmSync(cwd, { recursive: true, force: true });
+          }
+        }
+      }
+    });
+
+    it('trims runtime-trimmed env keys consistently across environment, .env, and .env.generated', () => {
+      const TRIMMED_RUNTIME_READERS: Record<string, () => string | undefined> = {
+        ENGINE_TYPE: () => configuration().engine.type,
+        DATABASE_TYPE: () => configuration().dataDatabase.type,
+        MAIN_DATABASE_TYPE: () => configuration().database.type,
+        DATABASE_HOST: () => configuration().dataDatabase.host,
+        MAIN_DATABASE_HOST: () => configuration().database.host,
+        DATABASE_USERNAME: () => configuration().dataDatabase.username,
+        POSTGRES_SCHEMA: () => configuration().dataDatabase.schema,
+        MAIN_DATABASE_SCHEMA: () => configuration().database.schema,
+      };
+      const paddedValues = [' val ', '\tval\t', '  val\r'];
+      for (const [key, readReader] of Object.entries(TRIMMED_RUNTIME_READERS)) {
+        for (const padded of paddedValues) {
+          const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-trimmed-key-')));
+          try {
+            fs.mkdirSync(path.join(cwd, 'data'));
+            const readBoth = (env: Record<string, string>) => {
+              const saved = { ...process.env };
+              const savedCwd = process.cwd();
+              let appResolved: string | undefined;
+              try {
+                for (const name of Object.keys(process.env)) delete process.env[name];
+                process.env.PATH = saved.PATH;
+                Object.assign(process.env, env);
+                process.chdir(cwd);
+                loadCliEnv(cwd);
+                appResolved = readReader();
+              } finally {
+                process.chdir(savedCwd);
+                for (const name of Object.keys(process.env)) delete process.env[name];
+                Object.assign(process.env, saved);
+              }
+              const script = spawnSync(
+                'bash',
+                ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} SCRIPT-DEFAULT`],
+                { cwd, env: { PATH: PATH_ENV, ...env }, encoding: 'utf8', timeout: 60_000 },
+              );
+              expect(script.status).toBe(0);
+              return { appResolved, scriptResolved: script.stdout };
+            };
+
+            expect(readBoth({ [key]: padded })).toEqual({ appResolved: 'val', scriptResolved: 'val' });
+
+            if (!padded.includes('\r')) {
+              fs.writeFileSync(path.join(cwd, '.env'), `${key}="${padded}"\n`);
+              expect(readBoth({})).toEqual({ appResolved: 'val', scriptResolved: 'val' });
+              fs.rmSync(path.join(cwd, '.env'));
+
+              fs.writeFileSync(path.join(cwd, 'data', '.env.generated'), `${key}="${padded}"\n`);
+              expect(readBoth({})).toEqual({ appResolved: 'val', scriptResolved: 'val' });
+            }
+          } finally {
+            fs.rmSync(cwd, { recursive: true, force: true });
+          }
+        }
+      }
+    });
+
+    it('falls back to default for a quoted whitespace-only .env session path without creating or checking blank dir', () => {
+      const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-blank-dotenv-')));
+      try {
+        fs.mkdirSync(path.join(cwd, 'data'));
+        fs.writeFileSync(path.join(cwd, '.env'), 'SESSION_DATA_PATH="   "\nBAILEYS_AUTH_DIR="  "\n');
+        for (const [key, fallback] of [
+          ['SESSION_DATA_PATH', './data/sessions'],
+          ['BAILEYS_AUTH_DIR', './data/baileys'],
+        ] as const) {
+          const run = spawnSync(
+            'bash',
+            ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} ${fallback} path`],
+            { cwd, env: { PATH: PATH_ENV }, encoding: 'utf8', timeout: 60_000 },
+          );
+          expect(run.status).toBe(0);
+          expect(run.stdout).toBe(fallback);
+          expect(run.stderr).toBe('');
+        }
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps padded SESSION_DATA_PATH and BAILEYS_AUTH_DIR on O when only O holds sessions, and warns with move-aside instructions', () => {
+      const cwd = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-r4-r6-')));
+      try {
+        const sessionsTrimmed = path.join(cwd, 'data', 'sessions');
+        const sessionsPadded = `${sessionsTrimmed} `;
+        fs.mkdirSync(path.join(sessionsTrimmed, '.wa-web-cache'), { recursive: true });
+        fs.mkdirSync(path.join(sessionsPadded, 'session-1'), { recursive: true });
+
+        const baileysTrimmed = path.join(cwd, 'data', 'baileys');
+        const baileysPadded = `${baileysTrimmed} `;
+        fs.mkdirSync(baileysTrimmed, { recursive: true });
+        fs.writeFileSync(path.join(baileysTrimmed, 'last_known_wa_version.json'), '{}');
+        fs.mkdirSync(path.join(baileysPadded, 'acct-1'), { recursive: true });
+        fs.writeFileSync(path.join(baileysPadded, 'acct-1', 'creds.json'), '{}');
+
+        fs.writeFileSync(
+          path.join(cwd, '.env'),
+          'SESSION_DATA_PATH="./data/sessions "\nBAILEYS_AUTH_DIR="./data/baileys "\n',
+        );
+
+        for (const [key, fallback, expectedO, expectedT] of [
+          ['SESSION_DATA_PATH', './data/sessions', './data/sessions ', './data/sessions'],
+          ['BAILEYS_AUTH_DIR', './data/baileys', './data/baileys ', './data/baileys'],
+        ] as const) {
+          const r4 = spawnSync(
+            'bash',
+            ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} ${fallback} path`],
+            { cwd, env: { PATH: PATH_ENV }, encoding: 'utf8', timeout: 60_000 },
+          );
+          expect(r4.status).toBe(0);
+          expect(r4.stdout).toBe(expectedO);
+          expect(r4.stderr).toContain('[config] WARN:');
+          expect(r4.stderr).toContain('Move the trimmed directory aside');
+          expect(r4.stderr).toContain(`mv "${expectedT}" "${expectedT}.0.39.2"`);
+          expect(r4.stderr).toContain(`mv "${expectedO}" "${expectedT}"`);
+        }
+
+        // Now add sessions to T -> R6: T wins, and WARN still reports O holds pre-0.39.2 sessions
+        fs.mkdirSync(path.join(sessionsTrimmed, 'session-2'), { recursive: true });
+        fs.mkdirSync(path.join(baileysTrimmed, 'acct-2'), { recursive: true });
+
+        for (const [key, fallback, expectedO, expectedT] of [
+          ['SESSION_DATA_PATH', './data/sessions', './data/sessions ', './data/sessions'],
+          ['BAILEYS_AUTH_DIR', './data/baileys', './data/baileys ', './data/baileys'],
+        ] as const) {
+          const r6 = spawnSync(
+            'bash',
+            ['-c', `. "${libEnv}"; DATA_DIR=./data; openwa_resolve ${key} ${fallback} path`],
+            { cwd, env: { PATH: PATH_ENV }, encoding: 'utf8', timeout: 60_000 },
+          );
+          expect(r6.status).toBe(0);
+          expect(r6.stdout).toBe(expectedT);
+          expect(r6.stderr).toContain('[config] WARN:');
+          expect(r6.stderr).toContain(`${expectedO}`);
+          expect(r6.stderr).toContain(`mv "${expectedT}" "${expectedT}.0.39.2"`);
+        }
+      } finally {
+        fs.rmSync(cwd, { recursive: true, force: true });
+      }
+    });
   });
 });

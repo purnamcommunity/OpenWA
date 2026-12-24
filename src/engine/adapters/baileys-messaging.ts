@@ -38,12 +38,15 @@ import {
   isBaileysAlbumHeader,
   isBaileysCatalogShare,
   mapBaileysMessageType,
+  normalizeBaileysContent,
+  UNOPENED_WRAPPERS,
   resolveBaileysButtonClick,
   setBaileysText,
   storedKeyInChatPersisted,
   withoutFastRatchetDistribution,
 } from './baileys-message-mapper';
 import { LINK_PREVIEW_THUMBNAIL_MAX_BYTES, loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
+import { filenameFromUrl } from '../../common/media/media-url';
 import {
   BadRequestException,
   InternalServerErrorException,
@@ -333,7 +336,7 @@ async function toWebpSticker(data: Buffer, mimetype: string): Promise<Buffer> {
 const GENERIC_FETCHED_TYPES = new Set(['', 'application/octet-stream', 'binary/octet-stream']);
 
 /**
- * Resolve a MediaInput's data (Buffer | base64 string | http(s) URL) to bytes + mimetype.
+ * Resolve a MediaInput's data (Buffer | base64 string | http(s) URL) to bytes + mimetype, and to the name the URL gives.
  *
  * `sessionProxyUrl` is this session's egress proxy, which the URL fetch leaves through (#1626). It
  * is required, not optional, so a new call site cannot fetch direct on a proxied session by omission.
@@ -350,7 +353,7 @@ export async function resolveMediaBuffer(
   sessionProxyUrl: string | undefined,
   fallbackType?: string,
   opts: { maxBytes?: number } = {},
-): Promise<{ data: Buffer; mimetype: string }> {
+): Promise<{ data: Buffer; mimetype: string; filename?: string }> {
   const { maxBytes } = opts;
   const refuseOver = (bytes: number) => {
     if (maxBytes !== undefined && bytes > maxBytes) {
@@ -373,7 +376,11 @@ export async function resolveMediaBuffer(
     // outbound relay).
     const callerMimetype = media.mimetype && media.mimetype !== 'application/octet-stream' ? media.mimetype : null;
     const unknown = fallbackType !== undefined && GENERIC_FETCHED_TYPES.has(fetched.mimetype.toLowerCase());
-    return { data: fetched.data, mimetype: callerMimetype ?? (unknown ? fallbackType : fetched.mimetype) };
+    return {
+      data: fetched.data,
+      mimetype: callerMimetype ?? (unknown ? fallbackType : fetched.mimetype),
+      filename: filenameFromUrl(media.data),
+    };
   }
   refuseOver(Buffer.byteLength(media.data, 'base64'));
   return { data: Buffer.from(media.data, 'base64'), mimetype: media.mimetype };
@@ -454,11 +461,12 @@ export function failureAfterSwap(error: unknown, mapped: unknown, lost: string):
 /** Baileys' message for a channel acknowledgement that carried an error: the Boom's status is WhatsApp's code. */
 export const CHANNEL_CHANGE_REJECTED = 'Server rejected the message';
 
-/** What Baileys says, before writing anything, of a channel delete that names no server id for the post. */
+/** What Baileys says, before writing anything, of a channel delete or reaction that names no server id for the post. */
 export const CHANNEL_DELETE_NEEDS_SERVER_ID = 'Channel deletes require the original server ID';
+export const CHANNEL_REACTION_NEEDS_SERVER_ID = 'Channel reactions require the original server ID';
 
 /**
- * The failure of a channel message edit or delete. Since Baileys 7.1 one waits for WhatsApp's acknowledgement AFTER
+ * The failure of a channel message edit, delete or reaction. Since Baileys 7.1 one waits for WhatsApp's acknowledgement AFTER
  * writing the change (`newsletterMutation`), so a connection that closed and an acknowledgement that never came prove
  * nothing either way. What the acknowledgement says is WhatsApp's verdict, and a refused change was not applied.
  * Baileys also turns a change away unwritten, with a 409 of its own, while an earlier change of the same message
@@ -474,11 +482,15 @@ export function mapChannelChangeFailure(error: unknown): unknown {
       'An earlier change of this channel message is still waiting for WhatsApp to confirm it',
     );
   }
-  if (status === 400 && typeof boom?.message === 'string' && boom.message.startsWith(CHANNEL_DELETE_NEEDS_SERVER_ID)) {
+  const text = typeof boom?.message === 'string' ? boom.message : '';
+  if (
+    status === 400 &&
+    (text.startsWith(CHANNEL_DELETE_NEEDS_SERVER_ID) || text.startsWith(CHANNEL_REACTION_NEEDS_SERVER_ID))
+  ) {
     return new EngineNotSentError(
-      "The gateway does not hold this channel post's server id, which a delete needs and WhatsApp sends with its " +
-        'acknowledgement of the post. Retry shortly after posting; a post made before the gateway kept the id cannot ' +
-        'be deleted from here',
+      "The gateway does not hold this channel post's server id, which a delete or a reaction needs and WhatsApp sends " +
+        'with its acknowledgement of the post. Retry shortly after posting; a post made before the gateway kept the ' +
+        'id cannot be deleted or reacted to from here',
     );
   }
   const code = refusedStatusCode(error) ?? (rejected ? status : undefined);
@@ -558,13 +570,14 @@ const FORWARD_MESSAGE_WRAPPERS = [
   'pollCreationOptionImageMessage',
   'groupStatusMessage',
   'groupStatusMessageV2',
+  'audioStickerMessage',
+  ...UNOPENED_WRAPPERS,
 ] as const;
 
 /**
- * Strip non-content protocol keys (`PROTOCOL_NOISE_KEYS`: `messageContextInfo`, sender-key
- * distributions, and history-sync notices) from a copy of `message` at top level and inside
- * standard protobuf wrappers, without mutating the stored original. Returns `message` unchanged
- * when none are present.
+ * Strip non-content protocol keys (`PROTOCOL_NOISE_KEYS`) from a copy of `message` at top level
+ * and inside standard protobuf wrappers, without mutating the stored original. Returns `message`
+ * unchanged when none are present.
  */
 function stripForwardProtocolKeys(message: WAMessage['message'], depth = 0): WAMessage['message'] {
   if (!message || typeof message !== 'object' || depth > 5) return message;
@@ -1019,13 +1032,17 @@ export class BaileysMessaging {
 
   async sendDocumentMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
-    const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), 'application/octet-stream');
+    const { data, mimetype, filename } = await resolveMediaBuffer(
+      media,
+      this.host.sessionProxyUrl(),
+      'application/octet-stream',
+    );
     return this.sendContent(
       chatId,
       {
         document: data,
         mimetype,
-        fileName: media.filename ?? 'file',
+        fileName: media.filename || filename || 'file',
         caption: media.caption,
         ...this.withMentions(media.mentions),
       },
@@ -1254,8 +1271,13 @@ export class BaileysMessaging {
     const quoted = await this.requireStored(messageId);
     await this.assertStoredInChat(quoted, chatId, messageId, socket);
 
-    const b = await this.host.loadLib();
-    const normalized = b.normalizeMessageContent(quoted.message ?? undefined) ?? quoted.message ?? {};
+    let b: Awaited<ReturnType<typeof this.host.loadLib>>;
+    try {
+      b = await this.host.loadLib();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
+    const normalized = normalizeBaileysContent(quoted.message, b.normalizeMessageContent) ?? {};
     const contentType = b.getContentType(normalized);
     const resolved = resolveBaileysButtonClick(normalized, contentType, buttonId, text);
     if (!resolved.ok) {
@@ -1284,6 +1306,10 @@ export class BaileysMessaging {
     // fails when the id is not in it). Same check the star and react paths already apply.
     await this.assertStoredInChat(stored, fromChatId, messageId, socket);
     const cleanedMessage = stripForwardProtocolKeys(stored.message);
+    const { normalizeMessageContent } = await this.host.loadLib();
+    if (!Object.keys(normalizeBaileysContent(cleanedMessage, normalizeMessageContent) ?? {}).length) {
+      throw markNothingSent(new BadRequestException(`message ${messageId} holds no content to forward`));
+    }
     const forward = cleanedMessage === stored.message ? stored : { ...stored, message: cleanedMessage };
     return this.sendContent(toChatId, { forward }, undefined, socket);
   }
@@ -1430,7 +1456,7 @@ export class BaileysMessaging {
     // edit of anything else resolved all the same, and the stored body took the new text while recipients kept
     // the original. whatsapp-web.js refuses it from the page.
     const b = await this.host.loadLib();
-    const content = b.normalizeMessageContent(target.message ?? undefined);
+    const content = normalizeBaileysContent(target.message, b.normalizeMessageContent);
     if (
       typeof content?.conversation !== 'string' &&
       !(content?.extendedTextMessage ?? content?.imageMessage ?? content?.videoMessage ?? content?.documentMessage)
@@ -1457,7 +1483,7 @@ export class BaileysMessaging {
       messageId,
       sent?.key?.id,
       stored => {
-        const content = b.normalizeMessageContent(stored.message ?? undefined);
+        const content = normalizeBaileysContent(stored.message, b.normalizeMessageContent);
         return content && setBaileysText(content, body) ? stored : null;
       },
       { kind: 'text', envelope: target.key, anyAuthor: false, body },
@@ -1675,7 +1701,7 @@ export class BaileysMessaging {
       let contentType: string | undefined;
       try {
         if (sent.message) {
-          const normalized = b.normalizeMessageContent(sent.message) ?? sent.message;
+          const normalized = normalizeBaileysContent(sent.message, b.normalizeMessageContent) ?? sent.message;
           contentType = b.getContentType(normalized);
           type = mapBaileysMessageType(
             contentType,
@@ -1806,7 +1832,7 @@ export class BaileysMessaging {
         }
       }
       const mapped =
-        jid.endsWith('@newsletter') && ('edit' in message || 'delete' in message)
+        jid.endsWith('@newsletter') && ('edit' in message || 'delete' in message || 'react' in message)
           ? mapChannelChangeFailure(error)
           : mapSendRefusal(error);
       if (this.host.getSocketOrNull() === sock) throw mapped;
@@ -1834,7 +1860,7 @@ export class BaileysMessaging {
     try {
       const b = await this.host.loadLib();
       if (!sent.message || !sent.key?.remoteJid) return;
-      const normalizedRoot = b.normalizeMessageContent(sent.message) ?? sent.message;
+      const normalizedRoot = normalizeBaileysContent(sent.message, b.normalizeMessageContent) ?? sent.message;
       const contentType = b.getContentType(normalizedRoot);
       // protocol / reaction / empty own messages carry no neutral "sent" content.
       if (!contentType || contentType === 'protocolMessage' || contentType === 'reactionMessage') return;
@@ -1879,21 +1905,27 @@ export class BaileysMessaging {
    * for it again. It holds no content, so it is not found here, as a received header, never stored, is not.
    */
   private async requireStored(messageId: string, allowDeleted = false): Promise<WAMessage> {
-    // A row an earlier version wrote may still hold a fast-ratchet distribution, which Baileys would quote and click by.
-    const found = withoutFastRatchetDistribution(await this.host.getStoredMessage(messageId));
-    const deleted = !found?.message || this.host.wasDeletedForEveryone(messageId);
-    if (!found?.key || (deleted && !allowDeleted)) {
-      // Every caller looks the message up before it writes anything, so nothing was sent.
-      throw markNothingSent(new MessageNotFoundError(messageId));
+    // Every lookup/clone below runs strictly before any WhatsApp write, so any DB/parse/loader failure
+    // proves nothing was sent.
+    try {
+      // A row an earlier version wrote may still hold a fast-ratchet distribution, which Baileys would quote and click by.
+      const found = withoutFastRatchetDistribution(await this.host.getStoredMessage(messageId));
+      const deleted = !found?.message || this.host.wasDeletedForEveryone(messageId);
+      if (!found?.key || (deleted && !allowDeleted)) {
+        // Every caller looks the message up before it writes anything, so nothing was sent.
+        throw markNothingSent(new MessageNotFoundError(messageId));
+      }
+      if (isBaileysAlbumHeader(found.message)) throw markNothingSent(new MessageNotFoundError(messageId));
+      const edited = deleted ? undefined : this.host.pendingEditOf(messageId, found.key);
+      if (edited === undefined) return found;
+      const b = await this.host.loadLib();
+      const copy = JSON.parse(JSON.stringify(found, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
+      const content = normalizeBaileysContent(copy.message, b.normalizeMessageContent);
+      if (content) setBaileysText(content, edited);
+      return copy;
+    } catch (error) {
+      throw markNothingSent(error);
     }
-    if (isBaileysAlbumHeader(found.message)) throw markNothingSent(new MessageNotFoundError(messageId));
-    const edited = deleted ? undefined : this.host.pendingEditOf(messageId, found.key);
-    if (edited === undefined) return found;
-    const b = await this.host.loadLib();
-    const copy = JSON.parse(JSON.stringify(found, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
-    const content = b.normalizeMessageContent(copy.message ?? undefined);
-    if (content) setBaileysText(content, edited);
-    return copy;
   }
 
   /**
@@ -1958,7 +1990,12 @@ export class BaileysMessaging {
       const phone = requested.kind === 'user' ? requested.userPart : stored.userPart;
       const lid = requested.kind === 'lid' ? requested.userPart : stored.userPart;
       if (typeof socket.executeUSyncQuery === 'function') {
-        const library = await this.host.loadLib();
+        let library: Awaited<ReturnType<typeof this.host.loadLib>>;
+        try {
+          library = await this.host.loadLib();
+        } catch (error) {
+          throw markNothingSent(error);
+        }
         this.sock(socket);
         let confirmed: boolean;
         try {

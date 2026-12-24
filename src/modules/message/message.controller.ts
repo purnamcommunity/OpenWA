@@ -94,7 +94,7 @@ import {
   RECIPIENT_UNREACHABLE_400,
   SEND_503,
   CHANNEL_CHANGE_503,
-  CHANNEL_DELETE_503,
+  CHANNEL_POST_ID_503,
 } from '../../common/openapi/engine-status-responses';
 import { IdempotentSend } from './idempotency/idempotent-send.decorator';
 
@@ -281,7 +281,7 @@ export class MessageController {
   }
 
   @ChatScoped('fenced')
-  @Capability(ApiKeyCapability.MESSAGES_SEND)
+  @Capability(ApiKeyCapability.MESSAGES_SEND, ApiKeyCapability.TEMPLATES_READ)
   @Post('send-template')
   @IdempotentSend()
   @RequireRole(ApiKeyRole.OPERATOR)
@@ -655,12 +655,19 @@ export class MessageController {
     status: 400,
     description: 'Session not active or invalid request',
   })
+  @ApiResponse({
+    status: 403,
+    description:
+      "On Baileys, WhatsApp refused the reaction to a channel post, which waits for WhatsApp's acknowledgement.",
+  })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({
     status: 503,
     description:
       SEND_503 +
+      ' ' +
+      CHANNEL_POST_ID_503 +
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The change may or may not have been applied; ' +
@@ -1055,7 +1062,7 @@ export class MessageController {
       ' ' +
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
       'the gateway stopped waiting for a confirmation that never came. ' +
-      CHANNEL_DELETE_503,
+      CHANNEL_POST_ID_503,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
@@ -1278,7 +1285,9 @@ export class MessageController {
   @ApiResponse({ status: 413, description: BULK_MEDIA_TOO_LARGE_413 })
   @ApiResponse({
     status: 429,
-    description: 'Too many bulk batches in progress on this node (BULK_MAX_CONCURRENT_BATCHES); retry shortly',
+    description:
+      'Too many bulk batches in progress on this node (BULK_MAX_CONCURRENT_BATCHES), retry shortly; or the session is ' +
+      'in its quiet hours (`code: SEND_PACING_LIMITED`), retry after `retryAfterSeconds`',
   })
   @ApiResponse({ status: 503, description: 'The server is shutting down; retry the batch shortly' })
   async sendBulk(

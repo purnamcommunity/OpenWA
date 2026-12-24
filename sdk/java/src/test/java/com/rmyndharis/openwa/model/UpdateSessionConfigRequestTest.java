@@ -25,6 +25,29 @@ class UpdateSessionConfigRequestTest {
             .create();
 
     @Test
+    void quietHoursAreSentDisabledAndCleared() {
+        assertEquals(
+                "{\"quietHours\":{\"start\":22,\"end\":7}}",
+                gson.toJson(UpdateSessionConfigRequest.builder()
+                        .quietHours(new QuietHoursSetting(22, 7))
+                        .build()));
+        assertEquals(
+                "{\"quietHours\":{\"start\":22,\"end\":7,\"timeZone\":\"Asia/Riyadh\"}}",
+                gson.toJson(UpdateSessionConfigRequest.builder()
+                        .quietHours(new QuietHoursSetting(22, 7, "Asia/Riyadh"))
+                        .build()));
+        assertEquals(
+                "{\"quietHours\":false}",
+                gson.toJson(UpdateSessionConfigRequest.builder().disableQuietHours().build()));
+        assertEquals(
+                "{\"quietHours\":null}",
+                gson.toJson(UpdateSessionConfigRequest.builder()
+                        .quietHours(new QuietHoursSetting(22, 7))
+                        .clearQuietHours()
+                        .build()));
+    }
+
+    @Test
     void absentFieldsAreOmitted() {
         assertEquals("{}", gson.toJson(UpdateSessionConfigRequest.builder().build()));
     }
@@ -102,6 +125,15 @@ class UpdateSessionConfigRequestTest {
                 .sessions.updateProxy("s", new UpdateSessionProxyRequest(null));
         assertEquals("http://h/api/sessions/s/proxy", tx.lastRequest().url());
         assertEquals("{\"proxyUrl\":null}", tx.lastRequest().body());
+    }
+
+    @Test
+    void quietHoursAreNullWhenTheSessionFollowsTheServer() {
+        assertEquals(null, gson.fromJson("{\"quietHours\":null}", SessionConfig.class).quietHours());
+        assertEquals(true, gson.fromJson("{\"quietHours\":false}", SessionConfig.class).quietHoursDisabled());
+        assertEquals(
+                new QuietHoursSetting(22, 7),
+                gson.fromJson("{\"quietHours\":{\"start\":22,\"end\":7}}", SessionConfig.class).quietHoursSetting());
     }
 
     @Test

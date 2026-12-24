@@ -409,6 +409,12 @@ describe('assertNoDefaultSecretsInProduction', () => {
     expect(() => assertNoDefaultSecretsInProduction({ nodeEnv: 'production', apiMasterKey: 'dev-master-key' })).toThrow(
       /API_MASTER_KEY/,
     );
+    expect(() =>
+      assertNoDefaultSecretsInProduction({
+        nodeEnv: 'production',
+        apiMasterKey: 'change-me-to-a-long-random-string',
+      }),
+    ).toThrow(/API_MASTER_KEY/);
   });
 
   it('refuses prod when ALLOW_DEV_API_KEY=true (it seeds the public dev-admin-key as ADMIN)', () => {
@@ -498,6 +504,44 @@ describe('assertNoDefaultSecretsInProduction', () => {
     }
     for (const nodeEnv of ['development', 'test', undefined]) {
       expect(() => assertNoDefaultSecretsInProduction({ nodeEnv, metricsToken: 'test' })).not.toThrow();
+    }
+  });
+
+  it('refuses prod with placeholder SESSION_PROXY_SECRET or API_KEY_PEPPER, while keeping them optional when unset', () => {
+    for (const weak of ['your-secure-password', 'changeme', 'secret', 'change-me-to-a-long-random-string']) {
+      expect(() => assertNoDefaultSecretsInProduction({ nodeEnv: 'production', sessionProxySecret: weak })).toThrow(
+        /SESSION_PROXY_SECRET/,
+      );
+      expect(() => assertNoDefaultSecretsInProduction({ nodeEnv: 'production', apiKeyPepper: weak })).toThrow(
+        /API_KEY_PEPPER/,
+      );
+    }
+
+    // Only the pepper's refusal has a cost to name: every stored key hash is keyed with it.
+    const cost = /invalidates every stored API key/;
+    expect(() => assertNoDefaultSecretsInProduction({ nodeEnv: 'production', apiKeyPepper: 'secret' })).toThrow(cost);
+    expect(() =>
+      assertNoDefaultSecretsInProduction({ nodeEnv: 'production', sessionProxySecret: 'secret' }),
+    ).not.toThrow(cost);
+
+    for (const optional of [undefined, '', '   ', 'a-strong-unique-random-secret-012345']) {
+      expect(() =>
+        assertNoDefaultSecretsInProduction({
+          nodeEnv: 'production',
+          sessionProxySecret: optional,
+          apiKeyPepper: optional,
+        }),
+      ).not.toThrow();
+    }
+
+    for (const nodeEnv of ['development', 'test', undefined]) {
+      expect(() =>
+        assertNoDefaultSecretsInProduction({
+          nodeEnv,
+          sessionProxySecret: 'changeme',
+          apiKeyPepper: 'changeme',
+        }),
+      ).not.toThrow();
     }
   });
 

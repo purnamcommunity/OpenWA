@@ -1,14 +1,30 @@
-import { BadRequestException, HttpException, HttpStatus, Injectable, Optional } from '@nestjs/common';
+import {
+  BadRequestException,
+  HttpException,
+  HttpStatus,
+  Injectable,
+  OnApplicationBootstrap,
+  OnModuleDestroy,
+  Optional,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, MoreThanOrEqual, Raw, Repository } from 'typeorm';
 import { Message, MessageDirection } from './entities/message.entity';
+import { qualifyPgTable } from '../../database/pg-schema-ddl';
 import { PacingChatSpelling } from './entities/pacing-chat-spelling.entity';
 import { Session } from '../session/entities/session.entity';
 import { phoneKey, phoneSpellings } from '../session/message-mutation-guard';
 import { resolveSendPacingConfig, type SendPacingConfig } from './send-pacing.config';
+import {
+  onSessionQuietHoursChanged,
+  secondsUntilQuietHoursEnd,
+  sessionQuietHours,
+} from '../../common/utils/quiet-hours';
+import { startGuardedInterval } from '../../common/utils/guarded-interval';
 import { incrementSendPacingRefusals, type SendPacingRefusalReason } from '../../common/metrics/send-pacing-metrics';
 import { createLogger } from '../../common/services/logger.service';
+import { SEND_PACING_LIMITED, isPacingLimitedError } from '../../common/errors/send-pacing-limited';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
@@ -28,19 +44,7 @@ import {
   type RecoveryRecord,
 } from '../../common/utils/recovery-queue';
 
-/** Body code on a pacing refusal. The throttler's own 429 carries no `code`, which is what tells the two apart. */
-export const SEND_PACING_LIMITED = 'SEND_PACING_LIMITED';
-
-/**
- * True for the 429 `assertSendAllowed` throws — a policy refusal, distinguished from any other 429
- * by the `code` on its body. Callers use it to treat a paced-out send as a refusal-to-send rather
- * than a delivery failure (no `message:failed`, no breaker increment — the engine was never asked).
- */
-export function isPacingLimitedError(error: unknown): boolean {
-  if (!(error instanceof HttpException)) return false;
-  const body = error.getResponse();
-  return typeof body === 'object' && body !== null && (body as { code?: string }).code === SEND_PACING_LIMITED;
-}
+export { SEND_PACING_LIMITED, isPacingLimitedError };
 
 /**
  * Whether a failed send says anything about the ACCOUNT's standing with WhatsApp — the only thing
@@ -129,6 +133,8 @@ interface Admission {
   until: number;
   /** An untilSettled caller still has no engine outcome to count in the persisted day. */
   unsettled: boolean;
+  /** True once settle(true) has been called (cannot be handed back via settle() anymore). */
+  settledSent: boolean;
   /** Epoch ms it stops being held, so only its row counts from then on; refreshed by heldAdmissions. */
   heldUntil: number;
   /** Reset at UTC rollover, then filled from the first current-day count. */
@@ -321,7 +327,7 @@ class SpellingRecord implements RecoveryRecord {
  * clearing it is the correct behaviour.
  */
 @Injectable()
-export class SendPacingService {
+export class SendPacingService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = createLogger('SendPacingService');
   private readonly breakers = new Map<string, BreakerState>();
   /**
@@ -337,6 +343,17 @@ export class SendPacingService {
   private readonly groupReachoutTally = new Map<string, { dayStartMs: number; count: number }>();
   private readonly holds = new Map<string, AdmissionHold>();
   private readonly refusalSamples = new Map<string, RefusalSample>();
+  /**
+   * The stored `config.quietHours` of every session that has one, so a send reads no row to learn it.
+   * Loaded at bootstrap and reloaded every QUIET_HOURS_RELOAD_MS; create and PATCH /config update it at
+   * once (onSessionQuietHoursChanged). The reload bounds how long a change made any other way (a restore,
+   * a write on another node) takes to apply.
+   */
+  private quietHoursIndex = new Map<string, unknown>();
+  /** Changes notified while a reload is in flight, laid over its result so a stale read cannot undo them. */
+  private quietHoursChangedDuringReload: Map<string, unknown> | null = null;
+  private stopQuietHoursReload?: () => void;
+  private readonly stopListeningForQuietHours: () => void;
   /** Chat spellings not stored yet, per session by written id (see saveSpelling); the cold rule reads them too. */
   private readonly unstored = new Map<string, Map<string, SpellingRecord>>();
   /** Spelling writes sends have in flight, each holding a database connection. */
@@ -361,9 +378,9 @@ export class SendPacingService {
     @Optional()
     private readonly lidMappingStore?: LidMappingStoreService,
     // @Optional for the same reason. It holds the recovery queue; without one, a chat spelling the database refuses is
-    // stored by the next send that shows it.
+    // stored by the next send that shows it. It also knows the messages still in their hooks, which have no row yet.
     @Optional()
-    messageProjector?: MessageProjector,
+    private readonly messageProjector?: MessageProjector,
   ) {
     // Registered as the service is built, before the queue's first pass: what the last process kept comes back first.
     this.recovery = messageProjector?.recoveryQueue?.();
@@ -372,20 +389,24 @@ export class SendPacingService {
       decode: (_key, value) => (isSpelling(value) ? this.holdSpelling(value) : undefined),
     });
     messageProjector?.onForgetSession?.(sessionId => this.forgetSession(sessionId));
+    this.stopListeningForQuietHours = onSessionQuietHoursChanged((sessionId, config) =>
+      this.indexQuietHours(sessionId, config),
+    );
   }
 
-  /** Drop what this process keeps for a session whose row is gone: its breaker, admission hold and group tally. */
+  /** Drop what this process keeps for a session whose row is gone: its breaker, admission hold, group tally and quiet hours. */
   private forgetSession(sessionId: string): void {
     this.breakers.delete(sessionId);
     this.holds.delete(sessionId);
     this.groupReachoutTally.delete(sessionId);
+    this.quietHoursIndex.delete(sessionId);
   }
 
   /**
    * Throw unless this session may send right now. Called at the top of every outbound send path.
    *
-   * When the feature is off this returns before doing anything at all — no query, no map lookup — so
-   * a deployment that has not opted in behaves exactly as it did before the governor existed.
+   * When the feature is off this does no query and no counting. Quiet hours are judged either way, from
+   * memory (see quietHoursIndex); with none set anywhere, they refuse nothing.
    *
    * `hold: false` judges the send without holding it in the admission window, for a gated send that
    * never writes a row (an edit): holding it would charge the caps for a message that is never sent.
@@ -410,6 +431,8 @@ export class SendPacingService {
     opts: { hold?: boolean; untilSettled?: boolean; whilePreparing?: boolean; writtenAs?: string } = {},
   ): Promise<SettleAdmission | undefined> {
     const config = resolveSendPacingConfig(this.configService);
+    // Quiet hours are their own opt-in, judged whether or not the caps are on.
+    this.assertOutsideQuietHours(sessionId, config);
     if (!config.enabled) return;
 
     this.assertBreakerClosed(sessionId, config);
@@ -480,6 +503,7 @@ export class SendPacingService {
       const admission: Admission = {
         until,
         unsettled: opts.untilSettled === true,
+        settledSent: false,
         heldUntil: until,
         sentToday,
         cold: coldAdmission,
@@ -489,10 +513,11 @@ export class SendPacingService {
       else this.holds.set(sessionId, { dayStartMs: dayStart.getTime(), admissions: [admission] });
       let settled = false;
       return (mayHaveSent = false) => {
-        if (settled) return;
+        if (settled || admission.settledSent) return;
         settled = true;
         admission.unsettled = false;
         if (mayHaveSent) {
+          admission.settledSent = true;
           admission.until = Date.now() + ADMISSION_WINDOW_MS;
           return;
         }
@@ -549,6 +574,36 @@ export class SendPacingService {
     // wrote no row counted for as long as warm sends keep arriving. Cleared rather than skipped, so a cold
     // admission taken later cannot bring them back.
     if (!hold.admissions.some(a => a.cold && a.until > now)) for (const a of hold.admissions) a.cold = null;
+    // Prune dominated prefix entries once expired, cold-cleared, and dominated by a later settled
+    // admission whose persisted count already accounts for this prefix plus all intervening entries.
+    const admissions = hold.admissions;
+    if (
+      admissions.length > 1 &&
+      admissions[0].until <= now &&
+      admissions[0].cold === null &&
+      admissions[0].sentToday !== null
+    ) {
+      let maxDominator = -Infinity;
+      const suffixDominator = new Array<number>(admissions.length);
+      for (let j = admissions.length - 1; j >= 0; j--) {
+        suffixDominator[j] = maxDominator;
+        const candidate = admissions[j];
+        if (!candidate.settledSent && !candidate.unsettled && candidate.until <= now) {
+          candidate.settledSent = true;
+        }
+        if (candidate.settledSent && candidate.sentToday !== null) {
+          maxDominator = Math.max(maxDominator, candidate.sentToday - j);
+        }
+      }
+      let pruneCount = 0;
+      while (pruneCount < admissions.length - 1) {
+        const head = admissions[pruneCount];
+        if (head.until > now || head.cold !== null || head.sentToday === null) break;
+        if (suffixDominator[pruneCount] < head.sentToday - pruneCount) break;
+        pruneCount++;
+      }
+      if (pruneCount > 0) admissions.splice(0, pruneCount);
+    }
     // Newest first: an admission stays held while the next one is. Each one taken after it may have read
     // its count before this one's row landed, and its own term counts this one and each later one once, on
     // a count read before any of their rows.
@@ -571,6 +626,8 @@ export class SendPacingService {
    * ban-associated action this product can perform. So it draws on the same cold budget a first
    * message does — a batch of twenty strangers costs twenty, not one.
    *
+   * Quiet hours hold it too, whether or not the caps are on: an invitation reaches a phone at night as a message does.
+   *
    * It does NOT consume the overall daily message allowance: no message is sent, and spending a
    * send budget on something that sends nothing would misreport both.
    *
@@ -585,6 +642,7 @@ export class SendPacingService {
    */
   async assertReachoutAllowed(sessionId: string, contactIds: string[]): Promise<GroupReachoutReservation> {
     const config = resolveSendPacingConfig(this.configService);
+    this.assertOutsideQuietHours(sessionId, config);
     if (!config.enabled) return NO_RESERVATION;
 
     this.assertBreakerClosed(sessionId, config);
@@ -756,6 +814,72 @@ export class SendPacingService {
     return created;
   }
 
+  async onApplicationBootstrap(): Promise<void> {
+    const warn = (error: unknown) =>
+      this.logger.warn(
+        `Reloading session quiet hours failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    // The first load is awaited, so the app does not take sends before each session's own window (or its
+    // false opt-out) is known: otherwise a session with its own night window could send in the first
+    // moments after a restart. A failed load is logged and the next tick retries; it never stops boot.
+    await this.reloadQuietHoursIndex().catch(warn);
+    this.stopQuietHoursReload = startGuardedInterval(() => this.reloadQuietHoursIndex(), QUIET_HOURS_RELOAD_MS, warn, {
+      runImmediately: false,
+    });
+  }
+
+  onModuleDestroy(): void {
+    this.stopQuietHoursReload?.();
+    this.stopListeningForQuietHours();
+  }
+
+  /**
+   * Refuse while the session is inside its quiet hours: its own `config.quietHours` when it has one
+   * (`false` lifts them for that session), otherwise `SEND_QUIET_HOURS`. Checked before every other rule,
+   * with no query, because the answer is the same for every send until the window ends, which is what
+   * `retryAfterSeconds` reports. Public so a bulk batch can be refused before it is accepted.
+   */
+  assertOutsideQuietHours(sessionId: string, config = resolveSendPacingConfig(this.configService)): void {
+    const own = sessionQuietHours({ quietHours: this.quietHoursIndex.get(sessionId) }, config.quietHoursTimeZone);
+    const window = own === undefined ? config.quietHours : own;
+    if (!window) return;
+    const wait = secondsUntilQuietHoursEnd(new Date(), window);
+    if (wait === 0) return;
+    const { startHour, endHour, timeZone } = window;
+    this.refuse('quiet_hours', sessionId, wait, {
+      reason: `Sends are paused during quiet hours (${startHour}:00-${endHour}:00 ${timeZone})`,
+    });
+  }
+
+  /** Read every session's stored quiet hours into the index. One query per reload, none per send. */
+  async reloadQuietHoursIndex(): Promise<void> {
+    const changed = new Map<string, unknown>();
+    this.quietHoursChangedDuringReload = changed;
+    try {
+      const rows = await this.sessionRepository.find({ select: { id: true, config: true } });
+      const index = new Map<string, unknown>();
+      for (const row of rows) {
+        const value = (row.config as Record<string, unknown> | null)?.quietHours;
+        if (value !== undefined && value !== null) index.set(row.id, value);
+      }
+      for (const [sessionId, value] of changed) {
+        if (value === undefined) index.delete(sessionId);
+        else index.set(sessionId, value);
+      }
+      this.quietHoursIndex = index;
+    } finally {
+      if (this.quietHoursChangedDuringReload === changed) this.quietHoursChangedDuringReload = null;
+    }
+  }
+
+  private indexQuietHours(sessionId: string, config: unknown): void {
+    const raw = (config as Record<string, unknown> | null | undefined)?.quietHours;
+    const value = raw === null ? undefined : raw;
+    if (value === undefined) this.quietHoursIndex.delete(sessionId);
+    else this.quietHoursIndex.set(sessionId, value);
+    this.quietHoursChangedDuringReload?.set(sessionId, value);
+  }
+
   private assertBreakerClosed(sessionId: string, config: SendPacingConfig): void {
     const breaker = this.breakers.get(sessionId);
     if (!breaker?.openedAt) return;
@@ -872,9 +996,10 @@ export class SendPacingService {
     // and this is an existing relationship rather than a reachout. Probed under both user-id dialects
     // (see dialectVariants) and every spelling of the number (see spellingsOf). The send being checked
     // has not persisted its own row yet — the gate runs before saveOutgoingMessage — so this cannot see it.
+    // Nor has a message whose hooks are answering it: it is asked for first, as it leaves there with its row written.
     const spellings = this.spellingsOf(notes, chatId);
     const variants = [...new Set(spellings.flatMap(dialectVariants))];
-    if (await this.hasRows(sessionId, variants)) return null;
+    if (this.isArriving(sessionId, variants) || (await this.hasRows(sessionId, variants))) return null;
 
     // Only on a miss: the same contact under the forms the lid table pairs with this one, as the message
     // list reads it. History stored under its lid makes a send addressed by phone a reply, and the reverse.
@@ -885,7 +1010,11 @@ export class SendPacingService {
     const formNotes = await this.readSpellings(sessionId, forms);
     const every = forms.flatMap(id => this.spellingsOf(formNotes, id)).flatMap(dialectVariants);
     const twins = [...new Set(every)].filter(id => !variants.includes(id));
-    if (twins.length > 0 && (await this.messageRepository.exists({ where: { sessionId, chatId: In(twins) } }))) {
+    if (
+      twins.length > 0 &&
+      (this.isArriving(sessionId, twins) ||
+        (await this.messageRepository.exists({ where: { sessionId, chatId: In(twins) } })))
+    ) {
       return null;
     }
 
@@ -893,6 +1022,11 @@ export class SendPacingService {
       allowance: this.allowanceForAge(config.coldSchedule, ageDays),
       coldToday: await this.countColdReachoutsToday(sessionId, dayStart),
     };
+  }
+
+  /** Whether a message of one of these chats, in either direction, is still in its hooks: its row follows. */
+  private isArriving(sessionId: string, chatIds: string[]): boolean {
+    return this.messageProjector?.hasMessageInFlight?.(sessionId, chatIds) ?? false;
   }
 
   /** Whether a row of this session sits under one of these ids, in either direction. */
@@ -944,6 +1078,9 @@ export class SendPacingService {
    * Distinct chats this session started today: it sent to them today, nothing in the chat predates
    * today, and nobody wrote to it first — a chat whose counterpart messaged earlier the same day is
    * an answered conversation, not a reachout (the "cold" rule above), however new the chat is.
+   * "First" goes by the rows, and by WhatsApp's own time where the rows say otherwise: a plugin's answer
+   * is stored before the message it answers, whose row waits for its hooks. That time is in whole seconds,
+   * so an equal one counts as theirs.
    * Expressed as NOT EXISTS probes so the outer query stays on the `(sessionId, createdAt)` index
    * and each probe seeks `(sessionId, chatId, createdAt)`; the probes use the chat's two user dialects
    * and today's first outgoing row of those. Another form of the same contact (its lid, or its phone)
@@ -960,10 +1097,12 @@ export class SendPacingService {
       .createQueryBuilder('m')
       .select(canonicalExpr, 'chatId')
       .addSelect('MIN(m."createdAt")', 'firstOut')
+      .addSelect('MIN(m."timestamp")', 'firstSent')
       .where('m.sessionId = :sessionId', { sessionId })
       .andWhere('m.direction = :direction', { direction: MessageDirection.OUTGOING })
       .andWhere('m.createdAt >= :dayStart', { dayStart: dayStartParam })
       .groupBy(canonicalExpr);
+    const messagesTable = qualifyPgTable(this.messageRepository.manager?.connection?.options, 'messages', true);
     const pair = `t."chatId", REPLACE(t."chatId", '@c.us', '@s.whatsapp.net')`;
     return this.messageRepository.manager
       .createQueryBuilder()
@@ -971,10 +1110,10 @@ export class SendPacingService {
       .from(`(${inner.getQuery()})`, 't')
       .setParameters(inner.getParameters())
       .where(
-        `NOT EXISTS (SELECT 1 FROM "messages" p WHERE p."sessionId" = :sessionId AND p."chatId" IN (${pair}) AND p."createdAt" < :dayStart)`,
+        `NOT EXISTS (SELECT 1 FROM ${messagesTable} p WHERE p."sessionId" = :sessionId AND p."chatId" IN (${pair}) AND p."createdAt" < :dayStart)`,
       )
       .andWhere(
-        `NOT EXISTS (SELECT 1 FROM "messages" i WHERE i."sessionId" = :sessionId AND i."chatId" IN (${pair}) AND i."direction" = :incoming AND i."createdAt" < t."firstOut")`,
+        `NOT EXISTS (SELECT 1 FROM ${messagesTable} i WHERE i."sessionId" = :sessionId AND i."chatId" IN (${pair}) AND i."direction" = :incoming AND (i."createdAt" < t."firstOut" OR i."timestamp" <= t."firstSent"))`,
         { incoming: MessageDirection.INCOMING },
       )
       .getRawMany<{ chatId: string }>()
@@ -1076,15 +1215,19 @@ export class SendPacingService {
   private answeredUnderOtherForm(sessionId: string, dayStart: Date, chatId: string, twins: string[]): Promise<boolean> {
     const own = dialectVariants(chatId);
     const dayStartParam = this.toBoundaryParam(dayStart);
+    const messagesTable = qualifyPgTable(this.messageRepository.manager?.connection?.options, 'messages', true);
+    const first = (column: string): string =>
+      `(SELECT MIN(o."${column}") FROM ${messagesTable} o WHERE o."sessionId" = :sessionId AND o."chatId" IN (:...own) AND o."direction" = :direction AND o."createdAt" >= :dayStart)`;
     return this.messageRepository
       .createQueryBuilder('t')
       .where('t.sessionId = :sessionId', { sessionId })
       .andWhere('t.chatId IN (:...twins)', { twins })
       .andWhere('t.direction = :incoming', { incoming: MessageDirection.INCOMING })
-      .andWhere(
-        `t."createdAt" < (SELECT MIN(o."createdAt") FROM "messages" o WHERE o."sessionId" = :sessionId AND o."chatId" IN (:...own) AND o."direction" = :direction AND o."createdAt" >= :dayStart)`,
-        { dayStart: dayStartParam, direction: MessageDirection.OUTGOING, own },
-      )
+      .andWhere(`(t."createdAt" < ${first('createdAt')} OR t."timestamp" <= ${first('timestamp')})`, {
+        dayStart: dayStartParam,
+        direction: MessageDirection.OUTGOING,
+        own,
+      })
       .getExists();
   }
 
@@ -1395,6 +1538,9 @@ export class SendPacingService {
         error: 'Too Many Requests',
         message: detail.reason,
         code: SEND_PACING_LIMITED,
+        // Which rule refused, under the same name as the metric's label: a closed quiet-hours window and a
+        // spent daily cap ask different things of a caller, and `message` is prose that may change.
+        reason,
         retryAfterSeconds,
       },
       HttpStatus.TOO_MANY_REQUESTS,
@@ -1403,6 +1549,7 @@ export class SendPacingService {
 }
 
 const DAY_MS = 86_400_000;
+const QUIET_HOURS_RELOAD_MS = 60_000;
 
 /**
  * A chat id with the other spelling of its number as a phone id beside it, where the code base treats two

@@ -129,8 +129,8 @@ const ERROR_RESPONSE: SchemaObject = {
     code: {
       type: 'string',
       description:
-        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING and ' +
-        'SESSION_CREDENTIALS_ON_OTHER_NODE (409), ' +
+        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING, ' +
+        'SESSION_CREDENTIALS_ON_OTHER_NODE and SESSION_CREDENTIALS_SUPERSEDED (409), ' +
         'SESSION_STOP_INCOMPLETE, SESSION_LOGOUT_INCOMPLETE and SESSION_FORCE_KILL_INCOMPLETE (502), ' +
         'SEND_PACING_LIMITED (429), ' +
         'ENGINE_PAGE_ERROR (500, whatsapp-web.js: WhatsApp Web threw inside the page during a send or status post), ' +
@@ -144,6 +144,12 @@ const ERROR_RESPONSE: SchemaObject = {
         'IDEMPOTENCY_KEY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN (409), ' +
         'ALBUM_PARTIALLY_SENT (409, send-album: the album failed after its header went out; do not resend it whole), ' +
         'POLL_OPTION_NOT_FOUND (400, whatsapp-web.js vote-poll).',
+    },
+    reason: {
+      type: 'string',
+      description:
+        'With SEND_PACING_LIMITED: the send pacing rule that refused the send, daily_cap, cold_daily_cap, ' +
+        'breaker_open or quiet_hours. Later releases can add rules.',
     },
     retryAfterSeconds: {
       type: 'integer',
@@ -250,15 +256,16 @@ export function createSwaggerConfig(): Omit<OpenAPIObject, 'paths'> {
           'body would be admitted on its compressed size and then inflated past the memory it is ' +
           'meant to bound. Send the body uncompressed.\n' +
           '- `413 Payload Too Large`: the declared `Content-Length` is more than the gateway could ' +
-          'hold in flight for this caller even when idle. The body is not read; retrying it unchanged ' +
-          'cannot succeed.\n' +
+          'hold in flight for this caller even when idle, exceeds `Number.MAX_SAFE_INTEGER`, or is ' +
+          'non-canonical/unparseable without `Transfer-Encoding`. The body is not read; retrying it ' +
+          'unchanged cannot succeed.\n' +
           '- `503 Service Unavailable` with `Retry-After` — the gateway already has too much ' +
           'request body data in flight (the body is not read; retry after the given delay), or, without ' +
           '`Retry-After`, shutdown teardown has begun: every route except `/api/health` and ' +
           '`/api/health/*` then answers it with `Connection: close`.\n\n' +
           'Every operation that takes an API key can also answer `429 Too Many Requests` (the per-IP ' +
-          'rate-limit windows; with send pacing on, a send can also be refused with `code: ' +
-          'SEND_PACING_LIMITED` and `retryAfterSeconds`) and `500 Internal Server Error` (an ' +
+          'rate-limit windows; with send pacing or quiet hours set, a send can also be refused with `code: ' +
+          'SEND_PACING_LIMITED`, the refusing rule in `reason`, and `retryAfterSeconds`) and `500 Internal Server Error` (an ' +
           'unexpected failure, or `code: ENGINE_PAGE_ERROR` when WhatsApp Web threw inside the page ' +
           'during a whatsapp-web.js send or status post). Error bodies follow the `ErrorResponse` schema.',
       )

@@ -22,7 +22,12 @@ import { createProxyDispatcher, hasUnauthenticatableSocks4Credentials } from '..
 import { type ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 import { type createLogger } from '../../common/services/logger.service';
 import { BaileysAdapterConfig } from '../types/baileys.types';
-import { drainAuthFolder, useAtomicMultiFileAuthState } from './baileys-auth-store';
+import {
+  createScheduledMessageCache,
+  drainAuthFolder,
+  useAtomicMultiFileAuthState,
+  type ScheduledMessageCache,
+} from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
 import { BaileysVersionResolver } from './baileys-version-resolver';
@@ -215,9 +220,9 @@ class AbortableHttpsProxyAgent extends HttpsProxyAgent<string> {
 }
 
 /**
- * Build the Node-layer agent for a session egress proxy (#859). The WhatsApp WebSocket (`agent`) and
- * media uploads (`fetchAgent`) ride it; downloads and the version lookup go through global fetch,
- * which needs {@link createProxyDispatcher} instead. Credentials stay in the URL and are
+ * Build the Node-layer agent for a session egress proxy (#859). The WhatsApp WebSocket (`agent`), media
+ * uploads and the library's own downloads (`fetchAgent`) ride it; the adapter's downloads and the version
+ * lookup go through global fetch, which needs {@link createProxyDispatcher} instead. Credentials stay in the URL and are
  * authenticated on the socket itself, so none of the Chromium CDP auth timing the wwjs engine is
  * exposed to applies here. The scheme set matches the create-session DTO validator; anything else
  * (a pre-validation DB row) throws, failing the session closed rather than silently going direct.
@@ -469,11 +474,16 @@ export class BaileysLifecycle {
    */
   readonly groupMetadata = new GroupMetadataCache(groupMetadataCacheTtlMs());
 
+  /** The scheduled messages still sealed. */
+  private readonly scheduledMessages: ScheduledMessageCache;
+
   constructor(private readonly host: BaileysLifecycleHost) {
+    this.scheduledMessages = createScheduledMessageCache(this.host.authPath, this.host.logger);
     this.versionResolver = new BaileysVersionResolver({
       authDir: this.host.config.authDir || path.dirname(this.host.authPath),
       sessionId: this.host.config.sessionId,
       logger: this.host.logger,
+      proxyUrl: this.host.config.proxyUrl,
     });
   }
 
@@ -685,7 +695,14 @@ export class BaileysLifecycle {
       if (this.intentionalClose) {
         return;
       }
-      const auth = await useAtomicMultiFileAuthState(this.host.authPath, b, this.host.logger);
+      const pairs = this.host.config.lidMappingStore;
+      const auth = await useAtomicMultiFileAuthState(
+        this.host.authPath,
+        b,
+        this.host.logger,
+        undefined,
+        pairs?.readPhonesForLids && (lids => pairs.readPhonesForLids!(lids)),
+      );
       const { state, saveCreds } = auth;
       closeAuth = typeof auth.close === 'function' ? auth.close : undefined;
       if (closeAuth) {
@@ -794,12 +811,13 @@ export class BaileysLifecycle {
         version,
         browser: BAILEYS_BROWSER,
         printQRInTerminal: false,
-        // Session egress proxy (#859): the WS and media uploads share one agent; undefined = direct.
-        // Media downloads use fetchDispatcher() instead, since Baileys fetches them with global fetch.
+        // Session egress proxy (#859): the WS, media uploads and the downloads Baileys runs itself (the
+        // history-sync payload, the app-state external blobs) share one agent; undefined = direct. The
+        // adapter's own media downloads use fetchDispatcher() instead.
         agent: proxyAgent,
         fetchAgent: proxyAgent,
-        // The same dispatcher for the fetches Baileys runs off this config itself: the history-sync
-        // payload, the app-state external blobs, and a URL handed to a send (a product card image).
+        // The same dispatcher for the fetches Baileys runs off this config itself: a URL handed to a
+        // send (a product card image) and the catalog changes.
         // Without it they leave direct from the host IP even on a proxied session. `{}` is Baileys' own
         // default for the key, and is what an unproxied session gets.
         options: (fetchDispatcher ? { dispatcher: fetchDispatcher } : {}) as RequestInit,
@@ -818,6 +836,7 @@ export class BaileysLifecycle {
         // behavior. Note this only gates the on-connect presence: the typing / chat-state API still
         // sends per-chat presence for that call regardless.
         markOnlineOnConnect: process.env.BAILEYS_MARK_ONLINE_ON_CONNECT !== 'false',
+        scheduledMessageCache: this.scheduledMessages,
         // Baileys defaults this to `async () => undefined` (Defaults/index.js). Without a real
         // implementation, WhatsApp's message-retry protocol — triggered whenever a recipient's client
         // fails to decrypt on the first attempt — has nothing to resend, so the recipient is stuck on
@@ -992,7 +1011,7 @@ export class BaileysLifecycle {
           const now: Partial<Chat>[] = [];
           for (const update of updates ?? []) {
             if (mayHoldOnlyNonContent(update, this.loadedLib)) this.hold(update, false);
-            else now.push(update);
+            else now.push(this.withRevealedCount(update));
           }
           this.applyChatUpdates(now, update => withoutNonContentMessage(update, this.loadedLib));
         });
@@ -1172,6 +1191,17 @@ export class BaileysLifecycle {
         return noContent > 0 ? withoutNonContentOnlyFlush(update, lib, noContent) : update;
       },
     );
+  }
+
+  /**
+   * The update of a scheduled message whose content just came, counting it as the unread message it is. Baileys counted
+   * it when it came sealed, and that count was taken out with the placeholder. A count the update carries stands: it is
+   * the placeholder's own, or that of another message of the flush, and it is an increment, not a total.
+   */
+  private withRevealedCount(update: Partial<Chat>): Partial<Chat> {
+    const id = update.messages?.[0]?.message?.key?.id;
+    if (!id || Object.hasOwn(update, 'unreadCount') || !this.scheduledMessages.revealing(id)) return update;
+    return { ...update, unreadCount: 1 };
   }
 
   /** Hold a chat that may hold only messages of no content until the messages of its flush have been seen. */
@@ -1399,7 +1429,8 @@ export class BaileysLifecycle {
         // Another live instance took over this account. Reconnecting
         // would fight it — two instances endlessly replacing each other — so this is terminal:
         // the operator stops the other instance, then starts this session again (onError = terminal
-        // + evict in the session service). Auth state is NOT cleared: the link itself is still valid.
+        // + evict in the session service). Auth state is NOT cleared: the link itself is still valid,
+        // and teardownTerminalClose hands on any buffered events before fencing and detaching.
         this.teardownTerminalClose();
         this.host.getOnError()?.(
           `${CONNECTION_REPLACED_REASON} — stop the other instance, then start this session again`,
@@ -1412,7 +1443,8 @@ export class BaileysLifecycle {
         // refusal that must not be retried). Retrying forever is pointless and risks worsening
         // the account's standing, so this is terminal like 440. Auth state is NOT cleared (unlike
         // 401): this is an account-level refusal, not dead credentials — the operator keeps the auth
-        // files for inspection and can retry manually once the account issue is resolved.
+        // files for inspection and can retry manually once the account issue is resolved, and
+        // teardownTerminalClose hands on any buffered events before fencing and detaching.
         this.teardownTerminalClose();
         this.host.getOnError()?.(
           `${ACCOUNT_REJECTED_REASON} — the number is likely banned or blocked; reconnecting will not help`,
@@ -1420,23 +1452,17 @@ export class BaileysLifecycle {
         return;
       }
 
+      if (verdictCode === 405) {
+        this.versionResolver.invalidateCache(this.dispatcher);
+      }
+
       // Every other close (408/411/428/500/503/515/undefined) is transient: reconnect with capped
       // backoff and NO attempt ceiling, because a long network outage must not kill the session.
       // Baileys end() (used under autoConnect: true) emits connection.update('close') and then calls
       // ev.destroy() without flushing buffered events, unlike closeConnection(). Release any events
       // buffered during post-connect catch-up before ev.destroy() discards them and before status leaves READY.
-      if (sock.ev.isBuffering?.()) {
-        try {
-          sock.ev.flush?.();
-        } catch (error) {
-          this.host.logger.warn('Failed to flush buffered Baileys events on transient close', {
-            sessionId: this.host.config.sessionId,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        if (this.intentionalClose || this.sock !== sock) {
-          return;
-        }
+      if (this.releaseBufferedEvents(sock, 'transient close') && (this.intentionalClose || this.sock !== sock)) {
+        return;
       }
 
       // The counter resets on a scan, when a QR window runs out, and via the stability window below.
@@ -1654,7 +1680,22 @@ export class BaileysLifecycle {
     this.resetHeldChats();
   }
 
-  disconnect(): Promise<void> {
+  /** Hand on what the socket's event buffer holds while this lifecycle still listens: end() destroys it unheard. */
+  private releaseBufferedEvents(sock: WASocket | null | undefined, on: 'transient close' | 'teardown'): boolean {
+    if (!sock?.ev?.isBuffering?.()) return false;
+    try {
+      sock.ev.flush?.();
+    } catch (error) {
+      this.host.logger.warn(`Failed to flush buffered Baileys events on ${on}`, {
+        sessionId: this.host.config.sessionId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return true;
+  }
+
+  private teardownConnection(): Promise<void> {
+    this.releaseBufferedEvents(this.sock, 'teardown');
     this.teardown.abort();
     this.fenceAuthStates();
     this.host.fenceStoredWrites?.();
@@ -1672,11 +1713,15 @@ export class BaileysLifecycle {
     void sock?.end(undefined);
     this.destroyProxyAgent();
     this.closeFetchDispatcher();
-    // Cached call handles die with the socket — drop them so a later rejectCall() reports
+    // Cached call handles die with the socket: drop them so a later rejectCall() reports
     // not-found instead of acting on a closed connection.
     this.dropConnectionState();
     this.setStatus(EngineStatus.DISCONNECTED);
     return this.drainAuthStates();
+  }
+
+  disconnect(): Promise<void> {
+    return this.teardownConnection();
   }
 
   async logout(options: { refusedLink?: boolean } = {}): Promise<void> {
@@ -1705,6 +1750,7 @@ export class BaileysLifecycle {
       this.setStatus(EngineStatus.DISCONNECTED);
     }
 
+    let acknowledged = false;
     try {
       // Completion of an engine-native unlink requires a tagged IQ result from WhatsApp — Baileys'
       // own sock.logout() resolves on a WebSocket write flush (NOT an IQ ack) and transmits nothing
@@ -1742,6 +1788,7 @@ export class BaileysLifecycle {
         // query(), a timeout rejects instead and reaches the catch below; this guards any other empty answer.
         throw new Error('WhatsApp did not acknowledge the unlink request');
       }
+      acknowledged = true;
 
       // Acknowledged. Fence pending inbound work, end/null the captured socket, clear live call
       // handles, and drop to DISCONNECTED before the awaited cleanup so no send/path observes a
@@ -1759,8 +1806,8 @@ export class BaileysLifecycle {
       // auth removal failure) still stops sourceSock locally so no engine/socket orphan is left in
       // the service map after it evicts the engine on 502. Failure before acknowledgement must NOT
       // remove auth state — the link may still be valid server-side, and the creds are needed to
-      // retry. localSocketShutdown is identity-safe: it only nulls this.sock if it still points at
-      // sourceSock (a concurrent reconnect may have already swapped in a fresh socket).
+      // retry. Hand on any buffered events before fencing when WhatsApp did not acknowledge the unlink.
+      if (!acknowledged && !options.refusedLink) this.releaseBufferedEvents(sourceSock, 'teardown');
       this.localSocketShutdown(sourceSock, { settle: !options.refusedLink });
       // Not a refused link's credentials: kept, they would link that account again at the next start, and an unlink
       // WhatsApp sent it later would clear the session's stores, which are the bound account's. That phone may list the
@@ -1828,11 +1875,12 @@ export class BaileysLifecycle {
 
   /**
    * Synchronous teardown for terminal non-logout closes (440 connectionReplaced, 403 forbidden):
-   * aborts any in-flight connect, clears pending timers, detaches socket listeners before ending
-   * the dead socket, tears down proxy/dispatcher resources, drops connection-scoped caches, and
-   * transitions to FAILED before onError is emitted.
+   * hands on any buffered events first, aborts any in-flight connect, clears pending timers, detaches
+   * socket listeners before ending the dead socket, tears down proxy/dispatcher resources, drops
+   * connection-scoped caches, and transitions to FAILED before onError is emitted.
    */
   private teardownTerminalClose(): void {
+    this.releaseBufferedEvents(this.sock, 'teardown');
     this.teardown.abort();
     this.fenceAuthStates();
     this.host.fenceStoredWrites?.();
@@ -2087,26 +2135,7 @@ export class BaileysLifecycle {
   }
 
   destroy(): Promise<void> {
-    this.teardown.abort();
-    this.fenceAuthStates();
-    this.host.fenceStoredWrites?.();
-    this.host.inboundLimiter?.close();
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = undefined;
-    }
-    clearTimeout(this.connectingTimer);
-    this.cancelAddressbookRestore();
-    this.cancelPairingWindow();
-    const sock = this.sock;
-    this.sock = null;
-    this.detachSocketListeners(sock);
-    void sock?.end(undefined);
-    this.destroyProxyAgent();
-    this.closeFetchDispatcher();
-    this.dropConnectionState();
-    this.setStatus(EngineStatus.DISCONNECTED);
-    return this.drainAuthStates();
+    return this.teardownConnection();
   }
 
   // Baileys has no separate Chromium process to SIGKILL (destroy() already ends the socket

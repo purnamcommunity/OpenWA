@@ -1,4 +1,5 @@
 import { createDecipheriv, hkdfSync } from 'node:crypto';
+import { UNOPENED_WRAPPERS } from './baileys-message-mapper';
 
 /**
  * WhatsApp sends a contact's message edit, and a reaction in some chats, encrypted under the secret the
@@ -114,6 +115,8 @@ const WRAPPERS = [
   'groupStatusMessage',
   'groupStatusMessageV2',
   'pollCreationMessageV4',
+  'audioStickerMessage',
+  ...UNOPENED_WRAPPERS,
 ] as const;
 
 /** The secret a message carries, at the top level or inside the wrappers a disappearing chat adds. */

@@ -128,6 +128,25 @@ class HttpTest {
         assertEquals(Map.of("Content-Type", "application/json", "X-API-Key", "owa_k1_secret"), out);
     }
 
+    @Test
+    void mergeHeadersFoldsCustomHeadersCaseInsensitively() {
+        Map<String, String> customOut = Http.mergeHeaders(
+            Map.of("x-custom", "1", "X-Keep", "a"),
+            Map.of("X-Custom", "2"),
+            "owa_k1_secret");
+        assertEquals(
+            Map.of("X-Custom", "2", "X-Keep", "a", "Content-Type", "application/json", "X-API-Key", "owa_k1_secret"),
+            customOut);
+
+        Map<String, String> idemOut = Http.mergeHeaders(
+            Map.of("idempotency-key", "old"),
+            Map.of("Idempotency-Key", "new"),
+            "owa_k1_secret");
+        assertEquals(
+            Map.of("Idempotency-Key", "new", "Content-Type", "application/json", "X-API-Key", "owa_k1_secret"),
+            idemOut);
+    }
+
     private record Query(String chatId, Integer limit, String cursor) {}
 
     @Test
@@ -271,7 +290,7 @@ class HttpTest {
     }
 
     @Test
-    void redactMessageUrlsHandlesSchemeLessProtoRelMultiSlashSubDelimsC0AndLinearRawUrl() {
+    void redactMessageUrlsHandlesSchemeLessProtoRelMultiSlashSubDelimsC0AndRepeatedRawUrl() {
         String[][] messageCases = {
             {"err ://user:SECRET@host/a?token=1", "err ://host/a"},
             {"err 123://user:SECRET@host/a?token=1", "err 123://host/a"},
@@ -315,7 +334,7 @@ class HttpTest {
             "err /a(1)/sub\u0001other?keep=1",
             Http.redactMessageUrls("err /a(1)/sub\u0001other?keep=1", "/a(1)"));
 
-        // Repeated scheme-less delimiter rawUrl stays linear and strips trailing query.
+        // Repeated scheme-less delimiter rawUrl strips trailing query (step-count scaling is checked in RedactionVectorsTest.java).
         String base = "/a(1)".repeat(4000);
         String gotRep = Http.redactMessageUrls(base + "?token=SECRET", "/a(1)");
         assertFalse(gotRep.contains("SECRET"));

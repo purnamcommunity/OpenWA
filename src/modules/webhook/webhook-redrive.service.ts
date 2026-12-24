@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, IsNull, MoreThan, Not, Repository } from 'typeorm';
@@ -23,6 +23,8 @@ export const MAX_WEBHOOK_REDRIVE_LIMIT = 500;
  */
 const REDRIVE_CONCURRENCY = 4;
 const MAX_HELD_SKIPS = MAX_WEBHOOK_REDRIVE_LIMIT;
+export const MAX_CONCURRENT_WEBHOOK_REDRIVES = 4;
+export const MAX_QUEUED_WEBHOOK_REDRIVES = 16;
 
 /**
  * PostgreSQL 12-18 portable POSIX ARE matching a JSON array of plain event-name strings with exact
@@ -49,11 +51,17 @@ export interface WebhookRedriveResult {
   /** The replay failed again; the row stays, with its attempt count raised. */
   failed: number;
   /**
-   * Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the call. Rows
-   * of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
+   * Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the call. Also a
+   * row whose message has a delete or an edit still waiting to be stored: left as it is and not counted in `remaining`.
+   * Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
    */
   skipped: number;
-  /** Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook. */
+  /**
+   * Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook. Not
+   * counting rows skipped because their message has a change still waiting to be stored; once it is stored, an
+   * announced revoke (`message.revoked`) leaves such a row with no event data, while a delete through the API or an
+   * edit may keep a changed copy (`replayable: true`).
+   */
   remaining: number;
 }
 
@@ -83,11 +91,17 @@ export const emptyWebhookRedriveResult = (): WebhookRedriveResult => ({
 export class WebhookRedriveService implements OnModuleDestroy {
   private readonly logger = createLogger('WebhookRedrive');
   /**
-   * One redrive at a time on this node, so two overlapping calls (a double click, a retrying script)
-   * do not replay the same rows side by side. Across nodes a duplicate replay carries the same
-   * idempotency key, which the receiver dedups on.
+   * Overlapping calls on disjoint sessions run concurrently up to MAX_CONCURRENT_WEBHOOK_REDRIVES,
+   * while overlapping session scopes serialize via per-session locks and unscoped calls
+   * (sessionScope === null) act as an exclusive barrier across all sessions. Across nodes a
+   * duplicate replay carries the same idempotency key, which the receiver dedups on.
    */
-  private running: Promise<unknown> = Promise.resolve();
+  private readonly inFlight = new Set<Promise<unknown>>();
+  private readonly sessionTails = new Map<string, Promise<unknown>>();
+  private barrierTail: Promise<unknown> | null = null;
+  private activeCount = 0;
+  private waitingCount = 0;
+  private readonly slotWaiters: Array<() => void> = [];
   // Aborted on destroy: a batch in progress takes no further row.
   private readonly stop = new AbortController();
 
@@ -112,6 +126,7 @@ export class WebhookRedriveService implements OnModuleDestroy {
    */
   async onModuleDestroy(): Promise<void> {
     this.stop.abort();
+    if (this.inFlight.size === 0) return;
     // Above MAX_TIMER_MS a Node timer fires after 1 ms; the delivery drain honours such a value in full.
     const waitMs = Math.min(
       this.configService.get<number>('webhook.shutdownDrainMs', DEFAULT_WEBHOOK_SHUTDOWN_DRAIN_MS),
@@ -119,7 +134,7 @@ export class WebhookRedriveService implements OnModuleDestroy {
     );
     let timer: NodeJS.Timeout | undefined;
     const settled = await Promise.race([
-      this.running.then(() => true),
+      Promise.allSettled([...this.inFlight]).then(() => true),
       new Promise<false>(resolve => (timer = setTimeout(resolve, waitMs, false))),
     ]);
     clearTimeout(timer);
@@ -137,19 +152,96 @@ export class WebhookRedriveService implements OnModuleDestroy {
     allowedSessions?: string[] | null,
     result: WebhookRedriveResult = emptyWebhookRedriveResult(),
   ): Promise<WebhookRedriveResult> {
-    const run = this.running.then(() => this.redriveBatch(request, allowedSessions, result));
-    // The chain must survive a failed batch, or every later call would inherit its rejection.
-    this.running = run.catch(() => undefined);
+    // The calling key's allowedSessions is authoritative; the body's sessionId may only narrow it.
+    const sessionScope = resolveSessionScope(allowedSessions, request.sessionId);
+    if (sessionScope !== null && sessionScope.length === 0) {
+      return Promise.resolve(result);
+    }
+
+    const sessions = sessionScope === null ? null : [...new Set(sessionScope)].sort();
+    const deps: Promise<unknown>[] = [];
+    if (this.barrierTail) deps.push(this.barrierTail);
+    if (sessions === null) {
+      for (const tail of this.sessionTails.values()) deps.push(tail);
+    } else {
+      for (const sessionId of sessions) {
+        const tail = this.sessionTails.get(sessionId);
+        if (tail) deps.push(tail);
+      }
+    }
+
+    const mustWait = deps.length > 0 || this.activeCount >= MAX_CONCURRENT_WEBHOOK_REDRIVES;
+    if (mustWait && this.waitingCount >= MAX_QUEUED_WEBHOOK_REDRIVES) {
+      return Promise.reject(new ServiceUnavailableException('Webhook redrive queue is saturated; try again later'));
+    }
+
+    let releaseLock!: () => void;
+    const lockDone = new Promise<void>(resolve => {
+      releaseLock = resolve;
+    });
+    if (sessions === null) {
+      this.barrierTail = lockDone;
+    } else {
+      for (const sessionId of sessions) {
+        this.sessionTails.set(sessionId, lockDone);
+      }
+    }
+
+    let waiting = mustWait;
+    if (waiting) {
+      this.waitingCount++;
+    } else {
+      this.activeCount++;
+    }
+
+    const run = (async () => {
+      let holdsSlot = !mustWait;
+      try {
+        if (deps.length > 0) {
+          await Promise.allSettled(deps);
+        }
+        if (!holdsSlot) {
+          while (this.activeCount >= MAX_CONCURRENT_WEBHOOK_REDRIVES) {
+            await new Promise<void>(resolve => this.slotWaiters.push(resolve));
+          }
+          this.waitingCount--;
+          waiting = false;
+          this.activeCount++;
+          holdsSlot = true;
+        }
+        return await this.redriveBatch(request, sessionScope, result);
+      } finally {
+        if (waiting) {
+          this.waitingCount--;
+        }
+        if (holdsSlot) {
+          this.activeCount--;
+          this.slotWaiters.shift()?.();
+        }
+        if (sessions === null) {
+          if (this.barrierTail === lockDone) this.barrierTail = null;
+        } else {
+          for (const sessionId of sessions) {
+            if (this.sessionTails.get(sessionId) === lockDone) {
+              this.sessionTails.delete(sessionId);
+            }
+          }
+        }
+        releaseLock();
+      }
+    })();
+
+    this.inFlight.add(run);
+    const forget = () => void this.inFlight.delete(run);
+    run.then(forget, forget);
     return run;
   }
 
   private async redriveBatch(
     request: WebhookRedriveRequest,
-    allowedSessions: string[] | null | undefined,
+    sessionScope: string[] | null,
     result: WebhookRedriveResult,
   ): Promise<WebhookRedriveResult> {
-    // The calling key's allowedSessions is authoritative; the body's sessionId may only narrow it.
-    const sessionScope = resolveSessionScope(allowedSessions, request.sessionId);
     if (sessionScope !== null && sessionScope.length === 0) return result;
     const retentionHours = this.configService.get<number>('webhook.failurePayloadRetentionHours', 0);
     if (retentionHours <= 0 || request.ids?.length === 0) return result;
@@ -192,34 +284,14 @@ export class WebhookRedriveService implements OnModuleDestroy {
       );
     const limit = Math.min(Math.max(1, request.limit ?? DEFAULT_WEBHOOK_REDRIVE_LIMIT), MAX_WEBHOOK_REDRIVE_LIMIT);
     let budget = limit;
-    let cursor: { id: string; attempts: number; createdAtRaw: unknown } | undefined;
     const skippedHeldIds = new Set<string>();
     const nonHeldVisitedIds = new Set<string>();
-    const createdAtCol = this.failureRepository.metadata?.findColumnWithPropertyName('createdAt');
-    const prepareCreatedAt = (value: Date): unknown =>
-      createdAtCol && typeof this.failureRepository.manager?.connection?.driver?.preparePersistentValue === 'function'
-        ? this.failureRepository.manager.connection.driver.preparePersistentValue(value, createdAtCol)
-        : value;
 
-    // Walk past held rows using a bounded keyset cursor on the immutable (attempts, createdAt, id) snapshot
-    // captured when the page was read, so concurrent deletes or attempt bumps on the cursor row never skip
-    // unheld rows behind it. A call still queued when shutdown starts reads no rows.
+    // Walk past held rows: every row a page read is excluded from the next one, held or not, so a page never repeats a
+    // row and the walk ends. A call still queued when shutdown starts reads no rows.
     while (!this.stop.signal.aborted && budget > 0 && skippedHeldIds.size < MAX_HELD_SKIPS) {
       const pageTake = budget;
       const pageQuery = query.clone();
-      if (cursor) {
-        const cursorCreatedAtExpr = isPostgres ? 'CAST(:cursorCreatedAt AS timestamp)' : ':cursorCreatedAt';
-        pageQuery.andWhere(
-          `(failure.attempts > :cursorAttempts` +
-            ` OR (failure.attempts = :cursorAttempts AND failure.createdAt > ${cursorCreatedAtExpr})` +
-            ` OR (failure.attempts = :cursorAttempts AND failure.createdAt = ${cursorCreatedAtExpr} AND failure.id > :cursorId))`,
-          {
-            cursorId: cursor.id,
-            cursorAttempts: cursor.attempts,
-            cursorCreatedAt: cursor.createdAtRaw,
-          },
-        );
-      }
       const excludedIds = [...skippedHeldIds, ...nonHeldVisitedIds];
       if (excludedIds.length > 0) {
         pageQuery.andWhere('failure.id NOT IN (:...excludedIds)', { excludedIds });
@@ -232,27 +304,7 @@ export class WebhookRedriveService implements OnModuleDestroy {
         .addOrderBy('failure.createdAt', 'ASC')
         .addOrderBy('failure.id', 'ASC')
         .take(pageTake);
-      let rows: WebhookDeliveryFailure[];
-      const createdAtRawById = new Map<string, unknown>();
-      if (typeof orderedQuery.getRawAndEntities === 'function') {
-        if (isPostgres) {
-          orderedQuery.addSelect(`to_char(failure."createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.US')`, 'cursor_created_at');
-        }
-        const { entities, raw } = await orderedQuery.getRawAndEntities<Record<string, unknown>>();
-        rows = entities;
-        for (let i = 0; i < raw.length; i++) {
-          const rawRow = raw[i];
-          if (!rawRow) continue;
-          const id = typeof rawRow.failure_id === 'string' ? rawRow.failure_id : entities[i]?.id;
-          if (id === undefined) continue;
-          const snapshot = isPostgres ? rawRow.cursor_created_at : rawRow.failure_createdAt;
-          if (snapshot !== undefined && snapshot !== null) {
-            createdAtRawById.set(id, snapshot);
-          }
-        }
-      } else {
-        rows = await orderedQuery.getMany();
-      }
+      const rows = await orderedQuery.getMany();
       if (rows.length === 0) break;
 
       const webhookIds = [...new Set(rows.map(r => r.webhookId))];
@@ -276,15 +328,6 @@ export class WebhookRedriveService implements OnModuleDestroy {
       await Promise.all(Array.from({ length: Math.min(REDRIVE_CONCURRENCY, rows.length) }, worker));
 
       if (pageHeldIds.size === 0 || rows.length < pageTake || budget <= 0) break;
-      for (const row of rows) {
-        if (pageHeldIds.has(row.id)) {
-          cursor = {
-            id: row.id,
-            attempts: row.attempts,
-            createdAtRaw: createdAtRawById.get(row.id) ?? prepareCreatedAt(row.createdAt),
-          };
-        }
-      }
     }
 
     result.redriven = result.delivered + result.enqueued;

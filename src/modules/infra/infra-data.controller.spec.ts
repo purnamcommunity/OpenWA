@@ -188,6 +188,7 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     await seedSession('unpaired');
 
     const leaseExpiresAt = new Date(Date.now() + 60_000);
+    const credAt = new Date('2026-08-06T10:00:00.000Z');
     await ds.getRepository(Session).update(
       { id: 'live-paired' },
       {
@@ -197,6 +198,8 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
         nodeUrl: 'http://10.0.0.5:2785',
         pairedNodeId: 'pod-a',
         pairedNodeUrl: 'http://10.0.0.5:2785',
+        pairedCredential: 'a'.repeat(64),
+        pairedCredentialAt: credAt,
       },
     );
     await ds.getRepository(Session).update(
@@ -208,6 +211,8 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
         nodeUrl: null,
         pairedNodeId: 'pod-b',
         pairedNodeUrl: 'http://10.0.0.6:2785',
+        pairedCredential: 'b'.repeat(64),
+        pairedCredentialAt: credAt,
       },
     );
 
@@ -219,12 +224,16 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
       expect(exported).not.toHaveProperty('nodeUrl');
       expect(exported).not.toHaveProperty('pairedNodeId');
       expect(exported).not.toHaveProperty('pairedNodeUrl');
+      expect(exported).not.toHaveProperty('pairedCredential');
+      expect(exported).not.toHaveProperty('pairedCredentialAt');
     }
 
     // Inject foreign cluster affinity into the archive payload to prove import ignores it.
     for (const row of dump.tables.sessions as unknown as Record<string, unknown>[]) {
       row.pairedNodeId = 'foreign-cluster-pod';
       row.pairedNodeUrl = 'http://198.51.100.77:2785';
+      row.pairedCredential = 'c'.repeat(64);
+      row.pairedCredentialAt = '2026-08-06T09:00:00.000Z';
     }
 
     const res = await controller.importData({ tables: dump.tables });
@@ -235,15 +244,21 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     expect(liveRestored.nodeId).toBe('pod-a');
     expect(liveRestored.pairedNodeId).toBe('pod-a');
     expect(liveRestored.pairedNodeUrl).toBe('http://10.0.0.5:2785');
+    expect(liveRestored.pairedCredential).toBe('a'.repeat(64));
+    expect(liveRestored.pairedCredentialAt?.getTime()).toBe(credAt.getTime());
 
     const stoppedRestored = await ds.getRepository(Session).findOneByOrFail({ id: 'stopped-paired' });
     expect(stoppedRestored.nodeId).toBeNull();
     expect(stoppedRestored.pairedNodeId).toBe('pod-b');
     expect(stoppedRestored.pairedNodeUrl).toBe('http://10.0.0.6:2785');
+    expect(stoppedRestored.pairedCredential).toBe('b'.repeat(64));
+    expect(stoppedRestored.pairedCredentialAt?.getTime()).toBe(credAt.getTime());
 
     const unpairedRestored = await ds.getRepository(Session).findOneByOrFail({ id: 'unpaired' });
     expect(unpairedRestored.pairedNodeId).toBeNull();
     expect(unpairedRestored.pairedNodeUrl).toBeNull();
+    expect(unpairedRestored.pairedCredential).toBeNull();
+    expect(unpairedRestored.pairedCredentialAt).toBeNull();
   });
 
   it('keeps a stopped session stopped across an export and import', async () => {
@@ -754,7 +769,7 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
           return Promise.resolve([]);
         }
         // No session is being deleted.
-        if (sql.startsWith('SELECT id FROM sessions WHERE "desiredState"')) return Promise.resolve([]);
+        if (/^SELECT id FROM (?:"[^"]+"\.)?"?sessions"? WHERE "desiredState"/.test(sql)) return Promise.resolve([]);
         if (aborted && sql !== 'ROLLBACK') {
           return Promise.reject(
             new Error('current transaction is aborted, commands ignored until end of transaction block'),
@@ -787,11 +802,17 @@ describe('InfraDataController.importData round-trips export-data (no silent mess
     // transaction (a lock wait keeps its bound).
     expect(sessionSettings).toEqual(['SET LOCAL statement_timeout = 0', 'SET LOCAL lock_timeout = 30000']);
     // An instance written between the import's read of the rows and its delete would be dropped unread, and a session
-    // delete or a chat spelling a send stores meanwhile could deadlock the restore.
+    // delete, or a write of any of the other tables meanwhile, could deadlock the restore.
     expect(locks).toEqual([
       'SELECT pg_advisory_xact_lock($1, hashtext($2))',
       'LOCK TABLE pacing_chat_spellings IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE templates IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE baileys_stored_messages IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE lid_mappings IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE chat_states IN SHARE ROW EXCLUSIVE MODE',
       'LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE',
+      'LOCK TABLE conversation_mappings IN EXCLUSIVE MODE',
+      'LOCK TABLE sessions IN SHARE ROW EXCLUSIVE MODE',
     ]);
   });
 
@@ -1942,7 +1963,8 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
     expect((await lidRepo.findOneByOrFail({ lid: '222' })).isReported).toBe(false);
 
     const mappings = (dump.tables as unknown as { lidMappings: { isReported?: boolean | number }[] }).lidMappings;
-    for (const mapping of mappings) delete mapping.isReported;
+    for (const mapping of mappings)
+      Object.assign(mapping, { isReported: undefined, updatedAt: '2026-10-01 00:00:00.000' });
     const legacy = await controller.importData({ tables: dump.tables });
     expect(legacy.warnings).toEqual([]);
     expect((await lidRepo.findOneByOrFail({ lid: '111' })).isReported).toBe(false);
@@ -2781,11 +2803,23 @@ describe('InfraDataController.exportData optional-table strictness', () => {
     expect(dump.omittedInlineMedia).toEqual({ messages: 1, messageBatches: 0 });
   });
 
-  it('keeps a payload of no bytes whatever the budget, without holding its row', async () => {
+  it('short-circuits planning when budget is 0 while still keeping 0-byte payloads in streaming reads', async () => {
     const rows = [photoRow('m0', 1_700_000_000, ''), photoRow('m1', 1_700_000_001, 'QUJD')];
     const query = messagesTable(rows);
 
     const dump = await withExportBudget(0, () => build(query).exportData().then(readExport));
+
+    // Planning skips reading chunks when budget is 0; only the streaming read reads the rows.
+    expect(chunkReads(query).map(([, ids]) => ids)).toEqual([['m0', 'm1']]);
+    expect(dump.tables.messages.map(row => mediaData(row as never))).toEqual(['', undefined]);
+    expect(dump.omittedInlineMedia).toEqual({ messages: 1, messageBatches: 0 });
+  });
+
+  it('keeps a payload of no bytes when budget has headroom, without holding its row', async () => {
+    const rows = [photoRow('m0', 1_700_000_000, ''), photoRow('m1', 1_700_000_001, 'QUJD')];
+    const query = messagesTable(rows);
+
+    const dump = await withExportBudget(1, () => build(query).exportData().then(readExport));
 
     // Both rows are read twice: neither kept a payload the budget had to pay for.
     expect(chunkReads(query).map(([, ids]) => ids)).toEqual([
@@ -2978,7 +3012,7 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
 
   // The revoked-content and lid-mapping scrubs have already run on the target too, so rows restored
   // from an archive taken before them are cleaned by the import itself.
-  it('clears restored revoked messages and drops restored lid mappings whose phone is not a number', async () => {
+  it('clears restored revoked messages and drops restored lid mappings that name no number or were only looked up', async () => {
     await seedSession('s1');
     const dump = await build().exportData().then(readExport);
     const at = dump.tables.sessions[0].updatedAt;
@@ -3001,13 +3035,19 @@ describe('InfraDataController.importData status_updates + runtime reconciliation
       mediaPath: `media/s1/${id}.jpg`,
       mediaMimetype: 'image/jpeg',
     });
-    const lid = (id: string, phone: string) => ({ lid: id, phone, sessionId: 's1', updatedAt: at });
+    const lid = (id: string, phone: string, isReported = true) => ({
+      lid: id,
+      phone,
+      sessionId: 's1',
+      updatedAt: at,
+      isReported,
+    });
 
     const res = await build().importData({
       tables: {
         ...dump.tables,
         messages: [message('revoked', 'c@c.us', 'revoked'), message('kept', '120363@broadcast', 'image')],
-        lidMappings: [lid('1', 'status'), lid('2', '120363'), lid('3', '628123')],
+        lidMappings: [lid('1', 'status'), lid('2', '120363'), lid('3', '628123'), lid('4', '628444', false)],
       },
     });
 
@@ -3685,6 +3725,8 @@ describe('restoreSessionOwnership', () => {
           nodeUrl: null,
           pairedNodeId: 'pod-a',
           pairedNodeUrl: 'http://10.0.0.5:2785',
+          pairedCredential: 'a'.repeat(64),
+          pairedCredentialAt: '2026-08-06T10:00:00.000Z',
         },
       ],
       insert,
@@ -3693,7 +3735,11 @@ describe('restoreSessionOwnership', () => {
 
     expect(statements[0]).toContain('"pairedNodeId" = $5');
     expect(statements[0]).toContain('"pairedNodeUrl" = $6');
-    expect(bound).toEqual([[null, null, null, null, 'pod-a', 'http://10.0.0.5:2785', 's1']]);
+    expect(statements[0]).toContain('"pairedCredential" = $7');
+    expect(statements[0]).toContain('"pairedCredentialAt" = $8');
+    expect(bound).toEqual([
+      [null, null, null, null, 'pod-a', 'http://10.0.0.5:2785', 'a'.repeat(64), '2026-08-06T10:00:00.000Z', 's1'],
+    ]);
   });
 });
 
@@ -4134,5 +4180,163 @@ describe('InfraDataService.exportData PostgreSQL snapshot isolation', () => {
     expect(runner.commitTransaction).toHaveBeenCalledTimes(1);
     expect(runner.release).toHaveBeenCalledTimes(1);
     expect(pgDs.query).not.toHaveBeenCalled();
+  });
+
+  it('schema-qualifies raw PostgreSQL queries in exportData() under a custom schema', async () => {
+    const runnerQueries: string[] = [];
+    const runner = {
+      connect: jest.fn().mockResolvedValue(undefined),
+      startTransaction: jest.fn().mockResolvedValue(undefined),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      rollbackTransaction: jest.fn().mockResolvedValue(undefined),
+      release: jest.fn().mockResolvedValue(undefined),
+      query: jest.fn((sql: string) => {
+        runnerQueries.push(sql);
+        return Promise.resolve([]);
+      }),
+      isTransactionActive: true,
+    };
+    const entityMetadatas = EXPORT_TABLES.map(e => ({ tableName: e.table }));
+    const pgDs = {
+      options: { type: 'postgres', schema: 'tenant_data' },
+      entityMetadatas,
+      createQueryRunner: jest.fn().mockReturnValue(runner),
+      query: jest.fn().mockResolvedValue([]),
+    };
+    const svc = new InfraDataService(
+      { get: (k: string, d?: unknown) => (k === 'dataDatabase.type' ? 'postgres' : d) } as never,
+      pgDs as never,
+    );
+
+    await readExport(svc.exportData());
+
+    expect(runnerQueries.some(q => q.includes('"tenant_data"."sessions"'))).toBe(true);
+    expect(runnerQueries.some(q => q.includes('"tenant_data"."messages"'))).toBe(true);
+  });
+
+  it('schema-qualifies the sessionsBeingDeleted pre-flight query during importData() on a custom PostgreSQL schema', async () => {
+    const queries: string[] = [];
+    const pgDs = {
+      options: { type: 'postgres', schema: 'tenant_data' },
+      query: jest.fn((sql: string) => {
+        queries.push(sql);
+        if (sql.includes('"desiredState"')) return Promise.resolve([{ id: 's-deleting' }]);
+        return Promise.resolve([]);
+      }),
+    };
+    const svc = new InfraDataService(
+      { get: (k: string, d?: unknown) => (k === 'dataDatabase.type' ? 'postgres' : d) } as never,
+      pgDs as never,
+    );
+
+    await expect(
+      svc.importData({ tables: { sessions: [{ id: 's1', name: 's1', status: 'disconnected' } as never] } }),
+    ).rejects.toThrow(/being deleted/);
+    expect(queries.some(q => q.includes('SELECT id FROM "tenant_data"."sessions" WHERE "desiredState"'))).toBe(true);
+  });
+
+  it('preserves the root error when rollbackTransaction and release throw after a PostgreSQL replace failure', async () => {
+    const runner = {
+      isTransactionActive: false,
+      connect: jest.fn().mockResolvedValue(undefined),
+      startTransaction: jest.fn(() => {
+        runner.isTransactionActive = true;
+        return Promise.resolve();
+      }),
+      commitTransaction: jest.fn().mockResolvedValue(undefined),
+      rollbackTransaction: jest.fn().mockRejectedValue(new Error('client not queryable during rollback')),
+      release: jest.fn().mockRejectedValue(new Error('client release failed')),
+      hasTable: jest.fn().mockResolvedValue(false),
+      hasColumn: jest.fn().mockResolvedValue(false),
+      query: jest.fn((sql: string) => {
+        if (sql.includes('DELETE FROM')) return Promise.reject(new Error('connection terminated unexpectedly'));
+        return Promise.resolve([]);
+      }),
+    };
+    const pgDs = {
+      options: { type: 'postgres' },
+      query: jest.fn().mockResolvedValue([]),
+      createQueryRunner: jest.fn(() => runner),
+    };
+    const svc = new InfraDataService(
+      { get: (k: string, d?: unknown) => (k === 'dataDatabase.type' ? 'postgres' : d) } as never,
+      pgDs as never,
+    );
+
+    await expect(
+      svc.importData({
+        tables: {
+          sessions: [{ id: 's1', name: 's1', status: 'disconnected', config: '{}' } as never],
+        },
+      }),
+    ).rejects.toThrow('connection terminated unexpectedly');
+    expect(runner.rollbackTransaction).toHaveBeenCalledTimes(1);
+    expect(runner.release).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops and forgets a session created and started between the pre-transaction read and DELETE FROM sessions', async () => {
+    const stopped: string[][] = [];
+    const forgotten: string[] = [];
+    const activeIds = new Set<string>();
+    const runner = {
+      isTransactionActive: false,
+      connect: jest.fn().mockResolvedValue(undefined),
+      startTransaction: jest.fn(() => {
+        runner.isTransactionActive = true;
+        return Promise.resolve();
+      }),
+      commitTransaction: jest.fn(() => {
+        runner.isTransactionActive = false;
+        return Promise.resolve();
+      }),
+      rollbackTransaction: jest.fn(() => {
+        runner.isTransactionActive = false;
+        return Promise.resolve();
+      }),
+      release: jest.fn().mockResolvedValue(undefined),
+      hasTable: jest.fn().mockResolvedValue(false),
+      hasColumn: jest.fn().mockResolvedValue(false),
+      manager: {
+        getRepository: jest.fn(() => ({ update: jest.fn().mockResolvedValue({ affected: 0 }) })),
+      },
+      query: jest.fn((sql: string) => {
+        // Simulates s-late created and started after the pre-tx SELECT id FROM sessions ran.
+        if (sql === 'SELECT "id" FROM sessions') {
+          activeIds.add('s-late');
+          return Promise.resolve([{ id: 's-late' }]);
+        }
+        return Promise.resolve([]);
+      }),
+    };
+    const pgDs = {
+      options: { type: 'postgres' },
+      query: jest.fn().mockResolvedValue([]),
+      createQueryRunner: jest.fn(() => runner),
+    };
+    const sessionService = {
+      getActiveSessionIds: jest.fn(() => [...activeIds]),
+      stopOrphanEngines: jest.fn((ids: string[]) => {
+        stopped.push(ids);
+        for (const id of ids) activeIds.delete(id);
+        return Promise.resolve({ stopped: ids, notRunning: [], failed: [] });
+      }),
+      forgetSession: jest.fn((id: string) => forgotten.push(id)),
+      forgetRestoredRows: jest.fn(),
+    };
+    const svc = new InfraDataService(
+      { get: (k: string, d?: unknown) => (k === 'dataDatabase.type' ? 'postgres' : d) } as never,
+      pgDs as never,
+      undefined,
+      sessionService as never,
+    );
+
+    const res = await svc.importData({
+      tables: {
+        sessions: [{ id: 's-restored', name: 's-restored', status: 'disconnected', config: '{}' } as never],
+      },
+    });
+    expect(res.imported).toBe(true);
+    expect(stopped).toEqual([['s-late']]);
+    expect(forgotten).toContain('s-late');
   });
 });

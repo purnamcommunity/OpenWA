@@ -32,6 +32,7 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   // the empty value shadows .env / data/.env.generated — which is why the gate above requires an
   // entry for each one.
   'MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES',
+  'STATUS_COLLECT_MEDIA_BUDGET_BYTES',
   'MEDIA_DOWNLOAD_ENABLED',
   'MEDIA_DOWNLOAD_MAX_BYTES',
   'MEDIA_DOWNLOAD_TIMEOUT_MS',
@@ -80,6 +81,8 @@ export const BLANK_SHADOWED_ENV_KEYS: string[] = [
   'SEND_PACING_COLD_DAILY_CAP',
   'SEND_PACING_BREAKER_THRESHOLD',
   'SEND_PACING_BREAKER_COOLDOWN_MS',
+  'SEND_QUIET_HOURS',
+  'SEND_QUIET_HOURS_TZ',
   // Server-side media conversion, same arrangement.
   'MEDIA_CONVERSION_ENABLED',
   'FFMPEG_PATH',

@@ -268,6 +268,22 @@ export interface SessionConfig {
   reconnectBaseDelay: number;
   /** Link preview of a `send-text` or `send-template` that sets none; `null` keeps the engine's default. */
   linkPreview: boolean | null;
+  /**
+   * This session's own quiet hours: a window, `false` for none even when `SEND_QUIET_HOURS` sets one, or
+   * `null` when it follows `SEND_QUIET_HOURS`.
+   */
+  quietHours: QuietHoursSetting | false | null;
+}
+
+/**
+ * A quiet-hours window in whole local hours: `start` inclusive, `end` exclusive (0-23, not equal), wrapping
+ * midnight when `start > end`. Sends inside it are refused with `429 SEND_PACING_LIMITED`.
+ */
+export interface QuietHoursSetting {
+  start: number;
+  end: number;
+  /** IANA zone; defaults to `SEND_QUIET_HOURS_TZ`, or UTC. */
+  timeZone?: string;
 }
 
 /**
@@ -285,6 +301,8 @@ export interface UpdateSessionConfigRequest {
    * `null` restores the engine's default.
    */
   linkPreview?: boolean | null;
+  /** Quiet hours of this session: a window, `false` to opt out of `SEND_QUIET_HOURS`, `null` to follow it again. */
+  quietHours?: QuietHoursSetting | false | null;
 }
 
 /** Masked per-session proxy configuration — credentials are never returned. */
@@ -419,8 +437,8 @@ export interface SendMediaRequest {
   base64?: string;
   mimetype?: string;
   /**
-   * Shown only on document sends; defaults to `file` when omitted (whatsapp-web.js first tries the URL basename).
-   * Max 255 chars.
+   * Shown only on document sends. When omitted, a document sent by URL is named after the last part of the URL
+   * path, any other one `file`. Max 255 chars.
    */
   filename?: string;
   /** Max 4096 chars. */
@@ -748,6 +766,8 @@ export interface ChatHistoryMessage {
   isForwarded?: boolean;
   /** How many times the message has been forwarded. Set with `isForwarded`. */
   forwardingScore?: number;
+  /** On a copy sent beside a photo or video (in HD, for instance): the id of the message it copies. */
+  hdCopyOf?: string;
   /** For group messages, the participant who sent it (`from` is the group JID). */
   author?: Jid;
   mentionedIds?: Jid[];
@@ -927,7 +947,8 @@ export interface BatchMessageResult {
   status: BatchMessageStatus;
   messageId?: string;
   sentAt?: string;
-  error?: { code: string; message: string };
+  /** With `SEND_PACING_LIMITED`, `reason` is the rule that refused and `retryAfterSeconds` the wait from then on. */
+  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number };
 }
 
 /** Lifecycle of one recipient's send inside a batch — the `status` of {@link BatchMessageResult}. */
@@ -1360,10 +1381,16 @@ export interface WebhookRedriveResult {
   failed: number;
   /**
    * Selected rows not replayed: a hook cancelled the replay, or the row or its webhook changed during the call.
-   * Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
+   * Also a row whose message has a delete or an edit still waiting to be stored: left as it is and not counted in
+   * `remaining`. Rows of a removed, disabled or unsubscribed webhook are left out before the batch and not counted.
    */
   skipped: number;
-  /** Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook. */
+  /**
+   * Rows the redrive would still take after this call: replayable, in scope, with an active subscribed webhook.
+   * Not counting rows skipped because their message has a change still waiting to be stored; once it is stored, an
+   * announced revoke (`message.revoked`) leaves such a row with no event data, while a delete through the API or an
+   * edit may keep a changed copy (`replayable: true`).
+   */
   remaining: number;
 }
 

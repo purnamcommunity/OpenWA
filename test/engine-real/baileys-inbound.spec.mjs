@@ -273,6 +273,24 @@ for (const [label, message] of [
   });
 }
 
+test('a scheduled message that is still sealed does not reach onMessage', async () => {
+  const hold = setTimeout(() => undefined, 3000);
+  const { kind } = await deliver(
+    inbound('SCHED-1', {
+      conditionalRevealMessage: {
+        revealKeyId: 'rk1',
+        encIv: Buffer.alloc(12, 2),
+        encPayload: Buffer.alloc(16, 1),
+        conditionalRevealMessageType:
+          lib.proto.Message.ConditionalRevealMessage.ConditionalRevealMessageType.SCHEDULED_MESSAGE,
+      },
+    }),
+    { wire: true },
+  );
+  clearTimeout(hold);
+  assert.equal(kind, 'none');
+});
+
 test('a poll vote does not reach onMessage', async () => {
   // deliver's settle timer is unref'd, so hold the event loop open until it fires.
   const hold = setTimeout(() => undefined, 3000);
@@ -288,6 +306,42 @@ test('a poll vote does not reach onMessage', async () => {
   );
   clearTimeout(hold);
   assert.equal(kind, 'none');
+});
+
+test('an audioStickerMessage unwraps to a sticker with context metadata from wire bytes', async () => {
+  const sticker = {
+    url: 'https://mmg.whatsapp.net/m1/v/t24/audio-sticker',
+    directPath: '/m1/v/t24/audio-sticker',
+    mimetype: 'image/webp',
+    fileLength: 612242,
+    isAnimated: true,
+    contextInfo: { isForwarded: true, forwardingScore: 2 },
+  };
+  const { kind, payload } = await deliver(
+    inbound(
+      'AS1',
+      { audioStickerMessage: { message: { stickerMessage: sticker } } },
+      { remoteJid: '120363251588904778@newsletter' },
+    ),
+    { wire: true },
+  );
+  assert.equal(kind, 'message');
+  assert.equal(payload.type, 'sticker');
+  assert.equal(payload.media?.omitted, true);
+  assert.equal(payload.media?.mimetype, 'image/webp');
+  assert.equal(payload.media?.sizeBytes, 612242);
+  assert.equal(payload.isForwarded, true);
+  assert.equal(payload.forwardingScore, 2);
+
+  const nested = await deliver(
+    inbound('AS2', {
+      ephemeralMessage: { message: { audioStickerMessage: { message: { stickerMessage: sticker } } } },
+    }),
+    { wire: true },
+  );
+  assert.equal(nested.kind, 'message');
+  assert.equal(nested.payload.type, 'sticker');
+  assert.equal(nested.payload.media?.mimetype, 'image/webp');
 });
 
 test('a group message from an @lid participant names its author and flags the lid sender', async () => {

@@ -18,6 +18,25 @@ export interface ExportReadContext {
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 
+const NAIVE_UTC_TIMESTAMP = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/;
+
+/**
+ * Parses a raw `created_at` column value to epoch ms in UTC across both dialects:
+ * PostgreSQL returns a `Date` (whose millisecond precision `Date.parse(String(d))` would truncate),
+ * while SQLite stores naive UTC strings `'YYYY-MM-DD HH:MM:SS(.SSS)'` without a zone suffix.
+ */
+export function parseUtcTimestampMs(value: unknown): number {
+  if (value instanceof Date) return value.getTime();
+  if (typeof value === 'number') return value;
+  if (typeof value !== 'string') return Number.NaN;
+  const trimmed = value.trim();
+  if (!trimmed) return Number.NaN;
+  if (NAIVE_UTC_TIMESTAMP.test(trimmed)) {
+    return Date.parse(`${trimmed.replace(' ', 'T')}Z`);
+  }
+  return Date.parse(trimmed);
+}
+
 function stripSecretConfigValue(value: unknown, field: PluginConfigField): unknown {
   if (field.type === 'object' && field.properties && isPlainObject(value)) {
     return stripSecretConfigObject(value, field.properties);
@@ -160,8 +179,9 @@ function redactSessionProxyCredentials(rows: SessionRow[]): void {
 
 /**
  * Strip cluster runtime ownership (`nodeId`, `claimedAt`, `leaseExpiresAt`, `nodeUrl`) and
- * per-node credential affinity (`pairedNodeId`, `pairedNodeUrl`) from exported session rows so
- * backups never leak internal pod URLs or carry stale node affinity to another cluster.
+ * per-node credential affinity (`pairedNodeId`, `pairedNodeUrl`, `pairedCredential`,
+ * `pairedCredentialAt`) from exported session rows so backups never leak internal pod URLs or
+ * carry stale node/credential affinity to another cluster.
  */
 function stripSessionClusterState(rows: SessionRow[]): void {
   for (const row of rows) {
@@ -172,6 +192,8 @@ function stripSessionClusterState(rows: SessionRow[]): void {
     delete mutable.nodeUrl;
     delete mutable.pairedNodeId;
     delete mutable.pairedNodeUrl;
+    delete mutable.pairedCredential;
+    delete mutable.pairedCredentialAt;
   }
 }
 
@@ -421,7 +443,7 @@ export const EXPORT_TABLES: AnyExportTable[] = [
       bucket: 'messageBatches',
       recencyColumn: 'created_at',
       payloadColumn: 'messages',
-      newestFirst: (row: MessageBatchRow) => Date.parse(row.created_at),
+      newestFirst: (row: MessageBatchRow) => parseUtcTimestampMs(row.created_at),
       strip: stripBatchInlineMedia,
     },
   }),
@@ -465,7 +487,12 @@ export const EXPORT_TABLES: AnyExportTable[] = [
     afterRead: redactPluginInstanceSecrets,
   }),
   defineExportTable({ key: 'conversationMappings', table: 'conversation_mappings', optional: true }),
-  defineExportTable({ key: 'ingressEvents', table: 'ingress_events', optional: true }),
+  defineExportTable({
+    key: 'ingressEvents',
+    table: 'ingress_events',
+    optional: true,
+    chunkByPayloadColumn: 'payload',
+  }),
   defineExportTable({
     key: 'webhookDeliveryFailures',
     table: 'webhook_delivery_failures',
@@ -495,6 +522,7 @@ export const EXPORT_TABLES: AnyExportTable[] = [
     key: 'integrationDeliveryFailures',
     table: 'integration_delivery_failures',
     optional: true,
+    chunkByPayloadColumn: 'payload',
   }),
 
   // status_updates has no FK to sessions (plain columns), so the sessions DELETE never clears it —

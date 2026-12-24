@@ -6,7 +6,7 @@ import { ModuleRef } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
 import { In, Not, QueryDeepPartialEntity, Repository } from 'typeorm';
 import { PluginInstance } from './entities/plugin-instance.entity';
-import { ConversationMapping } from './entities/conversation-mapping.entity';
+import { updateMappings } from './update-mappings';
 import { isUniqueViolation } from '../../common/utils/db-errors';
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import { awaitNoOpenTransaction } from '../../common/utils/shared-connection';
@@ -26,6 +26,7 @@ import type { PluginInstancePort } from '../../core/plugins/plugin-host-ports';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { createLogger } from '../../common/services/logger.service';
 import { SessionOwnershipService } from '../session/session-ownership.service';
+import { qualifyPgTable } from '../../database/pg-schema-ddl';
 
 // A supplied ingress secret must be a real, guessing-resistant value; an empty/short one would make the
 // public HMAC forgeable. Absent => auto-generate. Trimmed so pasted whitespace can't slip a weak secret in.
@@ -51,7 +52,9 @@ const INSTANCE_SANITIZATION_DRAIN_MS = 5000;
 const LEASE_RECHECK_MARGIN_MS = 5_000;
 
 // The mode a data import's restore takes: it conflicts with itself and with every row write.
-const LOCK_INSTANCES = 'LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE';
+function lockInstancesSql(options: { type?: string; schema?: string }): string {
+  return `LOCK TABLE ${qualifyPgTable(options, 'plugin_instances')} IN SHARE ROW EXCLUSIVE MODE`;
+}
 
 interface SanitizationBarrier {
   promise: Promise<void>;
@@ -212,7 +215,7 @@ export class PluginInstanceService implements PluginInstancePort, OnModuleDestro
       throw new ServiceUnavailableException('Another database transaction stayed open. Retry the change.');
     }
     return this.repo.manager.transaction(async manager => {
-      if (postgres) await manager.query(LOCK_INSTANCES);
+      if (postgres) await manager.query(lockInstancesSql(dataSource.options));
       return work(manager.withRepository(this.repo));
     });
   }
@@ -388,18 +391,16 @@ export class PluginInstanceService implements PluginInstancePort, OnModuleDestro
   // updatedAt the write left. `sessions`, the allowedSessions of a restricted key, must hold the
   // row they write: the caller checked them on its own read, which another gateway's change or a data
   // import can have replaced by then. Either answers null for a row it does not write.
-  async regenerateSecret(
-    pluginId: string,
-    instanceId: string,
-    sessions?: string[] | null,
-  ): Promise<PluginInstance | null> {
-    await this.awaitPendingSanitization(pluginId);
-    const id = `${pluginId}:${instanceId}`;
-    return this.exclusive(async rows => {
-      const inst = await rows.findOneBy({ id });
-      if (!inst || !sessionScopeVisible(sessions, inst.sessionScope)) return null;
-      const { affected } = await rows.update({ id }, { secret: randomBytes(32).toString('hex') });
-      return affected ? rows.findOneBy({ id }) : null;
+  regenerateSecret(pluginId: string, instanceId: string, sessions?: string[] | null): Promise<PluginInstance | null> {
+    return this.serializeMutation(pluginId, async () => {
+      await this.awaitPendingSanitization(pluginId);
+      const id = `${pluginId}:${instanceId}`;
+      return this.exclusive(async rows => {
+        const inst = await rows.findOneBy({ id });
+        if (!inst || !sessionScopeVisible(sessions, inst.sessionScope)) return null;
+        const { affected } = await rows.update({ id }, { secret: randomBytes(32).toString('hex') });
+        return affected ? rows.findOneBy({ id }) : null;
+      });
     });
   }
 
@@ -463,11 +464,15 @@ export class PluginInstanceService implements PluginInstancePort, OnModuleDestro
       }
       return this.repo.manager.transaction(async manager => {
         // See exclusive(): this transaction also writes the conversation mappings, so it takes the table itself.
-        if (this.repo.manager.dataSource.options.type === 'postgres') await manager.query(LOCK_INSTANCES);
+        if (this.repo.manager.dataSource.options.type === 'postgres') {
+          await manager.query(lockInstancesSql(this.repo.manager.dataSource.options));
+        }
         const id = `${pluginId}:${instanceId}`;
         const inst = await manager.findOneBy(PluginInstance, { id });
         if (!inst || !sessionScopeVisible(sessions, inst.sessionScope)) return null;
         const result = await manager.delete(PluginInstance, { id });
+        // They are pruned by age once the instance is gone, so their age starts here.
+        await updateMappings(manager, { pluginId, instanceId }, { updatedAt: () => 'CURRENT_TIMESTAMP' });
         // Its conversation mappings stay, so the same instance provisioned again keeps its provider
         // conversations. A takeover they hold does not: it is scoped to the chat, not to the plugin, and
         // with the instance gone nothing can hand the chat back, so it would keep every other plugin
@@ -483,8 +488,8 @@ export class PluginInstanceService implements PluginInstancePort, OnModuleDestro
               !(await manager.existsBy(PluginInstance, { pluginId, sessionScope: instanceId }))));
         const reach = sessions?.filter(s => served || s !== instanceId);
         if (reach?.length !== 0) {
-          await manager.update(
-            ConversationMapping,
+          await updateMappings(
+            manager,
             {
               pluginId,
               instanceId,
@@ -558,13 +563,15 @@ export class PluginInstanceService implements PluginInstancePort, OnModuleDestro
     const elsewhere = (await ownership?.heldByOtherNodes()) ?? [];
     const bound = new Set([...now, ...instances.flatMap(i => i.sessionScope ?? [])]);
     const served = new Set([...bound, ...elsewhere]);
-    await this.repo.manager.update(
-      ConversationMapping,
+    await updateMappings(
+      this.repo.manager,
       {
         pluginId,
         // An all-sessions activation left every session but the ones still served.
         sessionId: left ? In(left.filter(s => !served.has(s))) : Not(In([...served])),
-        handoverState: In(['human', 'closed']),
+        // A change also writes the rows no takeover holds, whose age for the retention prune starts here. The boot
+        // pass, which repeats, must not restart it.
+        ...(before ? {} : { handoverState: In(['human', 'closed']) }),
       },
       { handoverState: 'bot' },
     );

@@ -892,6 +892,59 @@ describe('BaileysMessaging.forwardMessage strips messageContextInfo', () => {
     expect(origLeaf?.messageContextInfo).toBeDefined();
   });
 
+  it('strips protocol noise keys inside audioStickerMessage on forward without mutating the stored copy', async () => {
+    const sock = makeFakeSock();
+    const stored = {
+      key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'AUDIO-STICKER-FWD-1' },
+      message: {
+        audioStickerMessage: {
+          message: {
+            stickerMessage: { mimetype: 'image/webp' },
+            messageContextInfo: { messageSecret: Buffer.alloc(32, 3) },
+          },
+        },
+      },
+    } as unknown as WAMessage;
+
+    const host: BaileysMessagingHost = {
+      ...makeHost(() => sock),
+      getStoredMessage: () => Promise.resolve(stored),
+    };
+    const messaging = new BaileysMessaging(host);
+
+    await messaging.forwardMessage('628111@c.us', '628222@c.us', 'AUDIO-STICKER-FWD-1');
+
+    const [, payload] = sock.sendMessage.mock.calls[0] as [string, { forward: WAMessage }];
+    const leaf = payload.forward.message?.audioStickerMessage?.message ?? {};
+    expect('messageContextInfo' in leaf).toBe(false);
+    expect(leaf.stickerMessage).toEqual({ mimetype: 'image/webp' });
+    expect(stored.message?.audioStickerMessage?.message?.messageContextInfo).toBeDefined();
+  });
+
+  it.each([
+    ['this version cannot read', { messageContextInfo: { messageSecret: Buffer.alloc(32, 3) } }],
+    [
+      'this version cannot read, in a disappearing chat',
+      { ephemeralMessage: { message: { messageContextInfo: { messageSecret: Buffer.alloc(32, 3) } } } },
+    ],
+    ['an earlier version stored for a group call', { call: { callKey: Buffer.from('CALL1') } }],
+  ])('refuses to forward a message %s, which holds nothing to send', async (_what, message) => {
+    const sock = makeFakeSock();
+    const stored = { key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'EMPTY-1' }, message };
+    const normalizeMessageContent = (content: WAMessage['message']) => content?.ephemeralMessage?.message ?? content;
+    const messaging = new BaileysMessaging({
+      ...makeHost(() => sock),
+      loadLib: () => Promise.resolve({ normalizeMessageContent } as never),
+      getStoredMessage: () => Promise.resolve(stored as unknown as WAMessage),
+    });
+
+    const refused = await messaging.forwardMessage('628111@c.us', '628222@c.us', 'EMPTY-1').catch((e: unknown) => e);
+
+    expect(refused).toBeInstanceOf(BadRequestException);
+    expect(provesNothingSent(refused)).toBe(true);
+    expect(sock.sendMessage).not.toHaveBeenCalled();
+  });
+
   it('strips senderKeyDistributionMessage and other protocol noise keys for conversation and non-conversation messages without mutating stored copies', async () => {
     const sock = makeFakeSock();
     const senderKeyDist = {

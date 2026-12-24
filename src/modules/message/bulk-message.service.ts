@@ -23,6 +23,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import {
   MessageBatch,
   BatchStatus,
+  BatchMessageError,
   BatchMessageStatus,
   BatchProgress,
   BatchMessageResult,
@@ -113,16 +114,33 @@ export function resolveFinalBatchStatus(
  * Build the error stored on a batch result. An SSRF block names the internal host/IP it refused, so
  * it must never be persisted/returned verbatim — it would be readable via GET batch status. Map it to
  * a generic, code-tagged message; a pacing refusal keeps its own code so batch results distinguish
- * policy 429s from engine refusals; ordinary errors keep their (non-sensitive) message.
+ * policy 429s from engine refusals, with the rule and the wait its 429 names, since a batch has no other
+ * answer to read them from; ordinary errors keep their (non-sensitive) message.
  */
-export function sanitizeBatchError(error: unknown): { code: string; message: string } {
+export function sanitizeBatchError(error: unknown): BatchMessageError {
   if (error instanceof SsrfBlockedError) {
     return { code: 'SEND_BLOCKED', message: SSRF_BLOCKED_CLIENT_MESSAGE };
   }
   if (isPacingLimitedError(error)) {
-    return { code: SEND_PACING_LIMITED, message: error instanceof Error ? error.message : String(error) };
+    return {
+      code: SEND_PACING_LIMITED,
+      message: error instanceof Error ? error.message : String(error),
+      ...pacingRefusalDetail(error instanceof HttpException ? error.getResponse() : undefined),
+    };
   }
   return { code: 'SEND_FAILED', message: error instanceof Error ? error.message : String(error) };
+}
+
+/**
+ * The `reason` and `retryAfterSeconds` of a pacing refusal, read from its 429 body or from a stored batch
+ * result. Each is left out when absent: a result stored before they existed has neither.
+ */
+function pacingRefusalDetail(body: unknown): Pick<BatchMessageError, 'reason' | 'retryAfterSeconds'> {
+  const { reason, retryAfterSeconds } = (body ?? {}) as Record<string, unknown>;
+  return {
+    ...(typeof reason === 'string' ? { reason } : {}),
+    ...(typeof retryAfterSeconds === 'number' ? { retryAfterSeconds } : {}),
+  };
 }
 
 /**
@@ -223,7 +241,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
   private readonly batchAborts = new Map<string, AbortController>();
   private readonly runningBatches = new Map<string, Promise<void>>();
   private readonly activeBatchContext = new AsyncLocalStorage<string>();
-  private readonly activeResults = new Map<string, BatchMessageResult[]>();
+  private readonly activeResults = new Map<string, { results: BatchMessageResult[]; committedLength: number }>();
   private inFlightBatches = 0; // count of batches currently in processBatch (memory bound, see cap above)
   /** Set at the top of onModuleDestroy: no batch may start sending once the shutdown fail has run. */
   private shuttingDown = false;
@@ -439,6 +457,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
           item.error = {
             code: (parsed as { code: string }).code,
             message: (parsed as { message: string }).message,
+            ...pacingRefusalDetail(parsed),
           };
         } else {
           item.error = { code: 'SEND_FAILED', message: row.error };
@@ -466,9 +485,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
 
   private async loadMergedBatchResults(batch: Pick<MessageBatch, 'id' | 'results'>): Promise<BatchMessageResult[]> {
     const persisted = await this.loadBatchResults(batch);
-    const liveResults = this.activeResults.get(batch.id);
-    if (liveResults && liveResults.length > persisted.length) {
-      return [...liveResults];
+    const live = this.activeResults.get(batch.id);
+    if (live && live.committedLength > persisted.length) {
+      return live.results.slice(0, live.committedLength);
     }
     return persisted;
   }
@@ -641,6 +660,12 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       if (existing) {
         throw new BadRequestException(`Batch ID '${batchId}' already exists`);
       }
+
+      // A batch started inside quiet hours is refused whole, with the wait until they end: accepting it
+      // would only fail every item. One that runs into them fails its items one by one (see executeBatch),
+      // honouring stopOnError, like every other pacing refusal. After the lookup, so a caller retrying a
+      // batch that was accepted learns that it exists.
+      this.pacing.assertOutsideQuietHours(sessionId);
 
       // Refused from the start of the drain: a batch accepted then would be failed part-sent when the
       // teardown runs. Checked in the same turn as the registration below: a create that passes here is
@@ -1203,6 +1228,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       this.logger.warn(`Batch ${batch.batchId}: Failed message ${i + 1} to ${chatId}: ${sanitized.message}${cause}`);
 
       if (batch.options.stopOnError) {
+        stripBatchMediaPayloads([msg]);
         batch.status = BatchStatus.FAILED;
         state.stoppedOnError = true;
         results.push(result);
@@ -1213,6 +1239,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       }
     }
 
+    // Release this item's base64 media payload immediately once sent/failed instead of pinning
+    // every completed item's payload on the heap across the remaining batch items and sleeps.
+    stripBatchMediaPayloads([msg]);
     lifetime.assertCurrent();
     results.push(result);
     batch.currentIndex = i + 1;
@@ -1222,7 +1251,6 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     // (avoiding O(N^2) JSON rewrites of message_batches.results) so a crash between the two writes
     // never leaves progress.sent ahead of message_batch_results. Honor a cancellation issued by any
     // process or a reap that failed the batch after another node took the session over.
-    const resultsSnapshot = [...results];
     if (this.batchResultRepository) {
       state.unpersistedResults.push({ index: i, result });
       await lifetime.write(() => this.flushUnpersistedResults(batch.id, state.unpersistedResults, true));
@@ -1232,14 +1260,14 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
         { id: batch.id, status: BatchStatus.PROCESSING },
         this.batchResultRepository
           ? { progress: batch.progress, currentIndex: batch.currentIndex }
-          : { progress: batch.progress, results: resultsSnapshot, currentIndex: batch.currentIndex },
+          : { progress: batch.progress, results: [...results], currentIndex: batch.currentIndex },
       ),
     );
     if (!progressSaved.affected) {
       await this.noteRowLeftProcessing(batch, state, `at index ${i}`);
       return false;
     }
-    this.activeResults.set(batch.id, resultsSnapshot);
+    this.activeResults.set(batch.id, { results, committedLength: results.length });
 
     // Delay before next message (except for last)
     if (i < batch.messages.length - 1 && this.processingBatches.get(batch.id)) {

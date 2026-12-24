@@ -3,7 +3,6 @@ import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { Chat, Contact as BaileysContact, WAMessage, WAMessageKey, WASocket } from '@whiskeysockets/baileys';
 import { EngineEventCallbacks, IncomingMessage, MessageType } from '../interfaces/whatsapp-engine.interface';
 import {
-  BAILEYS_NON_CONTENT_TYPES,
   buildIncomingMessageFromBaileys,
   contentTypeOf,
   extractBaileysBody,
@@ -14,8 +13,10 @@ import {
   extractBaileysHdCopy,
   extractBaileysContext,
   extractBaileysPoll,
+  hasNoContentOfItsOwn,
   isBaileysCatalogShare,
   keyParticipant,
+  normalizeBaileysContent,
 } from './baileys-message-mapper';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
 import { isDroppedEphemeral } from './inbound-media-cap';
@@ -188,7 +189,7 @@ export class BaileysHistory {
         mapped.push(incoming);
         sources.set(incoming, msg);
       } else if (msg.key?.remoteJid) {
-        const content = b.normalizeMessageContent(msg.message) ?? msg.message;
+        const content = normalizeBaileysContent(msg.message, b.normalizeMessageContent);
         const protocol = content?.protocolMessage;
         if (protocol && protocol.type === b.proto.Message.ProtocolMessage.Type.REVOKE && protocol.key?.id) {
           revokes.push({ message: msg, target: protocol.key });
@@ -403,7 +404,7 @@ export class BaileysHistory {
    * Media-free WAMessage -> IncomingMessage map for bulk history (downloading media for thousands of
    * messages would be ruinous; the type is kept, the payload dropped). Returns null for protocol /
    * reaction / empty messages, for a message of protocol noise alone (sender-key distributions) and for
-   * BAILEYS_NON_CONTENT_TYPES, which carry nothing for the chat view.
+   * one that has no content of its own ({@link hasNoContentOfItsOwn}).
    */
   private mapHistoryMessage(b: typeof BaileysLib, msg: WAMessage): IncomingMessage | null {
     const raw = msg.message;
@@ -414,13 +415,13 @@ export class BaileysHistory {
     // else a disappearing-chat message maps to type 'unknown' with an empty body. Identity no-op when
     // already unwrapped. Derive ONE contentType from the normalized content for both the skip-filter and
     // the type mapping, and reuse extractBaileysBody (the same body extraction the live path uses).
-    const content = b.normalizeMessageContent(raw) ?? raw;
+    const content = normalizeBaileysContent(raw, b.normalizeMessageContent) ?? raw;
     const contentType = contentTypeOf(content, b.getContentType);
     if (
       !contentType ||
       contentType === 'protocolMessage' ||
       contentType === 'reactionMessage' ||
-      BAILEYS_NON_CONTENT_TYPES.has(contentType)
+      hasNoContentOfItsOwn(content, contentType)
     ) {
       return null;
     }

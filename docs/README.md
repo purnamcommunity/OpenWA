@@ -32,7 +32,7 @@
 
 | No  | Document                                                                 | Description                                                                        |
 | --- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
-| 01  | [Project Overview](./01-project-overview.md)                             | Vision, goals, scope, current status                                               |
+| 01  | [Project Overview](./01-project-overview.md)                             | Vision, goals, scope                                                               |
 | 02  | [Requirements Specification](./02-requirements-specification.md)         | Functional and non-functional requirements                                         |
 | 03  | [System Architecture](./03-system-architecture.md)                       | Architecture, modules, and runtime flows                                           |
 | 04  | [Security Design](./04-security-design.md)                               | Auth, rate limiting, and security controls                                         |
@@ -134,6 +134,10 @@ random `owa_k1_...` admin key is generated on first run in all environments; set
 development only. Use an admin key to create additional keys with
 `POST /api/auth/api-keys` (see
 [API Specification](./06-api-specification.md#649-api-keys)).
+
+### Storage & Retention
+
+By default `MESSAGE_RETENTION_DAYS=0` (keep forever) and `MESSAGE_INLINE_MEDIA=inline` (media stored as base64 in the `messages` table, ~4/3 of file size up to `MEDIA_DOWNLOAD_MAX_BYTES` = 50 MiB, vs ~1 KB per text-only message). For media-heavy workloads, configure `MESSAGE_RETENTION_DAYS`, enable archive offloading (`MESSAGE_INLINE_MEDIA=archive` with `CHAT_MEDIA_ARCHIVE_ENABLED=true`, noting the 25 MiB `CHAT_MEDIA_ARCHIVE_MAX_BYTES` default and `CHAT_MEDIA_ARCHIVE_OUTBOUND=false` default), or set `MEDIA_DOWNLOAD_ENABLED=false`. SQLite does not run automatic `VACUUM` after pruning. See the [Storage section](../README.md#-storage) and [Disk Space Low runbook](./11-operational-runbooks.md#runbook-disk-space-low).
 
 ## API Example
 
@@ -247,6 +251,6 @@ MIT License.
 
 **Start Reading: [01 - Project Overview](./01-project-overview.md)**
 
-_OpenWA Documentation · Last updated: 2026-07-28_
+_OpenWA Documentation_
 
 </div>

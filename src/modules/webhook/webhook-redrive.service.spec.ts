@@ -5,7 +5,13 @@ import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from './entities/webhook.entity';
 import { WebhookDeliveryFailure } from './entities/webhook-delivery-failure.entity';
 import { WebhookDeliveryService } from './webhook-delivery.service';
-import { MAX_WEBHOOK_REDRIVE_LIMIT, WebhookRedriveService } from './webhook-redrive.service';
+import { ServiceUnavailableException } from '@nestjs/common';
+import {
+  MAX_CONCURRENT_WEBHOOK_REDRIVES,
+  MAX_QUEUED_WEBHOOK_REDRIVES,
+  MAX_WEBHOOK_REDRIVE_LIMIT,
+  WebhookRedriveService,
+} from './webhook-redrive.service';
 import { MAX_TIMER_MS } from '../../common/services/shutdown-budget';
 import * as offThreadReads from '../../database/off-thread-reads';
 import { recordWebhookDeliveryFailure } from './utils/record-delivery-failure';
@@ -305,7 +311,7 @@ describe('WebhookRedriveService', () => {
     }
   });
 
-  it('breaks keyset ties on (attempts, createdAt, id) across held and unheld rows and handles concurrent cursor deletion', async () => {
+  it('breaks ties on (attempts, createdAt, id) across held and unheld rows and handles a held row deleted mid-call', async () => {
     const sameTime = new Date(Date.now() - 90_000);
     const held1Key = `msg_${primary.sessionId}_tie-1_${primary.id}`;
     const held2Key = `msg_${primary.sessionId}_tie-2_${primary.id}`;
@@ -331,7 +337,7 @@ describe('WebhookRedriveService', () => {
     });
     delivery.isMessageHeld.mockImplementation(key => {
       if (key === held1Key) {
-        // Delete the cursor row concurrently right after it is skipped to exercise the NOT EXISTS fallback.
+        // Delete the held row concurrently right after it is skipped.
         void failures.delete({ id: held1.id });
         return true;
       }
@@ -353,7 +359,7 @@ describe('WebhookRedriveService', () => {
     expect((await failures.findOneByOrFail({ id: held2.id })).attempts).toBe(2);
   });
 
-  it('finds same-second rows stored with SQLite default datetime format after the held cursor row is deleted', async () => {
+  it('finds same-second rows stored with SQLite default datetime format after the held row is deleted', async () => {
     const heldId = '00000000-0000-4000-8000-000000000011';
     const unheldId = '00000000-0000-4000-8000-000000000012';
     const heldKey = `msg_${primary.sessionId}_sqlite-sec-1_${primary.id}`;
@@ -438,7 +444,7 @@ describe('WebhookRedriveService', () => {
     expect(delivery.redeliver.mock.calls[0][3]).toBe(unheldKey);
   });
 
-  it('does not skip remaining attempts=1 rows when a held cursor row has its attempts bumped concurrently', async () => {
+  it('does not skip remaining attempts=1 rows when a held row has its attempts bumped concurrently', async () => {
     const baseTime = Date.now() - 90_000;
     const held1Key = `msg_${primary.sessionId}_bump-1_${primary.id}`;
     const held2Key = `msg_${primary.sessionId}_bump-2_${primary.id}`;
@@ -507,6 +513,128 @@ describe('WebhookRedriveService', () => {
     ]);
     expect((await failures.findOneByOrFail({ id: held2.id })).attempts).toBe(2);
   });
+
+  it('replays a failed row once per call when a held row forces a second page', async () => {
+    const t = Date.now() - 60_000;
+    const heldKey = `msg_${primary.sessionId}_m-held-page_${primary.id}`;
+    await addFailure({
+      idempotencyKey: heldKey,
+      attempts: 1,
+      createdAt: new Date(t),
+      payload: { id: 'm-held-page' },
+    });
+    const failed = await addFailure({
+      attempts: 1,
+      createdAt: new Date(t + 1000),
+      payload: { id: 'm-failed-page', fail: true },
+    });
+    delivery.isMessageHeld.mockImplementation(key => key === heldKey);
+
+    const res = await service.redrive({ limit: 2 });
+
+    expect(delivery.redeliver).toHaveBeenCalledTimes(1);
+    expect(delivery.redeliver.mock.calls[0][3]).toBe(failed.idempotencyKey);
+    expect(res).toMatchObject({ failed: 1, skipped: 1, remaining: 1 });
+  });
+
+  it('pages past held rows when earlier rows fast-fail without skipping valid rows or looping', async () => {
+    const baseTime = Date.now() - 120_000;
+    const heldKeys = new Set<string>();
+    const heldIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const key = `msg_${primary.sessionId}_fast-held-${i}_${primary.id}`;
+      heldKeys.add(key);
+      const row = await addFailure({
+        idempotencyKey: key,
+        attempts: 1,
+        createdAt: new Date(baseTime + i * 1000),
+        payload: { id: `fast-held-${i}`, body: 'held' },
+      });
+      heldIds.push(row.id);
+    }
+    const refused = await addFailure({
+      attempts: 1,
+      createdAt: new Date(baseTime + 3_000),
+      payload: { id: 'fast-refused', refuse: true },
+    });
+    const failed = await addFailure({
+      attempts: 1,
+      createdAt: new Date(baseTime + 4_000),
+      payload: { id: 'fast-failed', fail: true },
+    });
+    const validRows = [
+      await addFailure({
+        attempts: 1,
+        createdAt: new Date(baseTime + 5_000),
+        payload: { id: 'valid-1', body: 'ok-1' },
+      }),
+      await addFailure({
+        attempts: 1,
+        createdAt: new Date(baseTime + 6_000),
+        payload: { id: 'valid-2', body: 'ok-2' },
+      }),
+    ];
+    delivery.isMessageHeld.mockImplementation(key => heldKeys.has(key));
+
+    let pageSelects = 0;
+    const origCreateQb = failures.createQueryBuilder.bind(failures);
+    const qbSpy = jest.spyOn(failures, 'createQueryBuilder').mockImplementation((...args) => {
+      const qb = origCreateQb(...args);
+      const origClone = qb.clone.bind(qb);
+      jest.spyOn(qb, 'clone').mockImplementation(() => {
+        const cloned = origClone();
+        const origGetMany = cloned.getMany.bind(cloned);
+        jest.spyOn(cloned, 'getMany').mockImplementation(async () => {
+          pageSelects++;
+          if (pageSelects > 6) {
+            void service.onModuleDestroy();
+            throw new Error(`Redrive paged ${pageSelects} times without terminating`);
+          }
+          return origGetMany();
+        });
+        return cloned;
+      });
+      return qb;
+    });
+
+    try {
+      // First batch (limit: 2): skips all 3 held rows and processes the 2 fast-failing rows across bounded pages.
+      const first = await service.redrive({ limit: 2 });
+      expect(first).toEqual({
+        redriven: 0,
+        delivered: 0,
+        enqueued: 0,
+        failed: 2,
+        skipped: 3,
+        remaining: 4,
+      });
+      expect((await failures.findOneByOrFail({ id: refused.id })).attempts).toBe(2);
+      expect((await failures.findOneByOrFail({ id: failed.id })).attempts).toBe(2);
+
+      // Second batch (limit: 2): skips the 3 held rows again and delivers both valid rows behind them.
+      const second = await service.redrive({ limit: 2 });
+      expect(second).toEqual({
+        redriven: 2,
+        delivered: 2,
+        enqueued: 0,
+        failed: 0,
+        skipped: 3,
+        remaining: 2,
+      });
+      expect(delivery.redeliver.mock.calls.map(call => call[3])).toEqual([
+        refused.idempotencyKey,
+        failed.idempotencyKey,
+        validRows[0].idempotencyKey,
+        validRows[1].idempotencyKey,
+      ]);
+      for (const id of heldIds) {
+        expect((await failures.findOneByOrFail({ id })).attempts).toBe(1);
+      }
+      expect(pageSelects).toBe(6);
+    } finally {
+      qbSpy.mockRestore();
+    }
+  }, 2000);
 
   it('selects eligible subscriptions before the batch limit, past more than 100 old unavailable rows', async () => {
     const disabled = await webhooks.save(webhooks.create({ ...primary, id: randomUUID(), active: false }));
@@ -700,88 +828,6 @@ describe('WebhookRedriveService', () => {
     expect(re.test('\u00a0["message.received"]')).toBe(false);
     expect(re.test('["bad\\escape"]')).toBe(false);
     expect(re.test('["bad\nctrl"]')).toBe(false);
-  });
-
-  it('uses an immutable microsecond to_char snapshot cursor on PostgreSQL without a live subquery', async () => {
-    const heldId = '00000000-0000-4000-8000-000000000031';
-    const heldKey = `msg_${primary.sessionId}_pg-cursor-1_${primary.id}`;
-    const heldRow = failures.create({
-      id: heldId,
-      webhookId: primary.id,
-      sessionId: primary.sessionId,
-      event: 'message.received',
-      url: primary.url,
-      idempotencyKey: heldKey,
-      deliveryId: randomUUID(),
-      attempts: 1,
-      lastStatusCode: 503,
-      lastError: 'HTTP 503',
-      createdAt: new Date('2026-12-15T06:44:02.123Z'),
-    });
-    const addSelectCalls: Array<[string, string | undefined]> = [];
-    const andWhereCalls: Array<{ sql: string; params?: Record<string, unknown> }> = [];
-    let pageCalls = 0;
-    const qb: Record<string, jest.Mock> = {
-      innerJoin: jest.fn().mockReturnThis(),
-      select: jest.fn().mockReturnThis(),
-      addSelect: jest.fn((selection: string, alias?: string) => {
-        addSelectCalls.push([selection, alias]);
-        return qb;
-      }),
-      where: jest.fn().mockReturnThis(),
-      andWhere: jest.fn((sql: string, params?: Record<string, unknown>) => {
-        andWhereCalls.push({ sql, params });
-        return qb;
-      }),
-      clone: jest.fn().mockReturnThis(),
-      orderBy: jest.fn().mockReturnThis(),
-      addOrderBy: jest.fn().mockReturnThis(),
-      take: jest.fn().mockReturnThis(),
-      getRawAndEntities: jest.fn(() => {
-        pageCalls++;
-        if (pageCalls === 1) {
-          return Promise.resolve({
-            entities: [heldRow],
-            raw: [{ failure_id: heldId, cursor_created_at: '2026-12-15T06:44:02.123456' }],
-          });
-        }
-        return Promise.resolve({ entities: [], raw: [] });
-      }),
-      getOne: jest.fn().mockResolvedValue({ id: heldId, payload: { id: 'pg-cursor-1' } }),
-      getCount: jest.fn().mockResolvedValue(0),
-    };
-    const pgFailures = {
-      manager: { connection: { options: { type: 'postgres' } } },
-      createQueryBuilder: jest.fn(() => qb),
-    } as unknown as Repository<WebhookDeliveryFailure>;
-    delivery.isMessageHeld.mockImplementation(key => key === heldKey);
-    const pgService = new WebhookRedriveService(
-      webhooks,
-      pgFailures,
-      delivery as unknown as WebhookDeliveryService,
-      {
-        get: (key: string) => (key === 'webhook.shutdownDrainMs' ? drainMs : retentionHours),
-      } as unknown as ConfigService,
-    );
-
-    const res = await pgService.redrive({ limit: 1 });
-
-    expect(res).toMatchObject({ delivered: 0, skipped: 1, remaining: 0 });
-    expect(pageCalls).toBe(2);
-    expect(addSelectCalls).toContainEqual([
-      `to_char(failure."createdAt", 'YYYY-MM-DD"T"HH24:MI:SS.US')`,
-      'cursor_created_at',
-    ]);
-    const cursorCall = andWhereCalls.find(({ params }) => params?.cursorId === heldId);
-    expect(cursorCall).toBeDefined();
-    expect(cursorCall?.sql).toContain('CAST(:cursorCreatedAt AS timestamp)');
-    expect(cursorCall?.sql).not.toContain('NOT EXISTS');
-    expect(cursorCall?.sql).not.toContain('SELECT');
-    expect(cursorCall?.params).toEqual({
-      cursorId: heldId,
-      cursorAttempts: 1,
-      cursorCreatedAt: '2026-12-15T06:44:02.123456',
-    });
   });
 
   it('supports unrestricted redrive with more than 1000 active webhooks', async () => {
@@ -1037,6 +1083,159 @@ describe('WebhookRedriveService', () => {
       await destroy;
 
       expect(warn).not.toHaveBeenCalled();
+    });
+
+    it('waits for all concurrent in-flight session batches during destroy', async () => {
+      await addFailure({ sessionId: primary.sessionId, webhookId: primary.id });
+      await addFailure({ sessionId: otherSession.sessionId, webhookId: otherSession.id });
+      const deliver = delivery.redeliver.getMockImplementation()!;
+      const releases = new Map<string, () => void>();
+      const gates = new Map<string, Promise<void>>();
+      for (const sid of [primary.sessionId, otherSession.sessionId]) {
+        gates.set(sid, new Promise<void>(resolve => releases.set(sid, resolve)));
+      }
+      delivery.redeliver.mockImplementation(async (webhook, sessionId, ...rest) => {
+        await gates.get(sessionId);
+        return deliver(webhook, sessionId, ...rest);
+      });
+
+      const p1 = service.redrive({ sessionId: primary.sessionId }, [primary.sessionId]);
+      const p2 = service.redrive({ sessionId: otherSession.sessionId }, [otherSession.sessionId]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(delivery.redeliver).toHaveBeenCalledTimes(2);
+
+      let destroyed = false;
+      const destroy = service.onModuleDestroy().then(() => {
+        destroyed = true;
+      });
+      releases.get(primary.sessionId)!();
+      await p1;
+      for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve));
+      expect(destroyed).toBe(false);
+
+      releases.get(otherSession.sessionId)!();
+      await destroy;
+      expect(destroyed).toBe(true);
+      await p2;
+    });
+  });
+
+  describe('per-session locking, unscoped barriers, and saturation caps', () => {
+    it('runs disjoint session scopes concurrently while serializing overlapping sessions', async () => {
+      await addFailure({ sessionId: primary.sessionId, webhookId: primary.id });
+      await addFailure({ sessionId: otherSession.sessionId, webhookId: otherSession.id });
+      const deliver = delivery.redeliver.getMockImplementation()!;
+      const order: string[] = [];
+      let release1!: () => void;
+      let release2!: () => void;
+      const gate1 = new Promise<void>(r => (release1 = r));
+      const gate2 = new Promise<void>(r => (release2 = r));
+      delivery.redeliver.mockImplementation(async (webhook, sessionId, ...rest) => {
+        order.push(`start:${sessionId}`);
+        if (sessionId === primary.sessionId && order.filter(x => x === `start:${primary.sessionId}`).length === 1) {
+          await gate1;
+        } else if (sessionId === otherSession.sessionId) {
+          await gate2;
+        }
+        const out = await deliver(webhook, sessionId, ...rest);
+        order.push(`end:${sessionId}`);
+        return out;
+      });
+
+      const r1 = service.redrive({ sessionId: primary.sessionId }, [primary.sessionId]);
+      const r2 = service.redrive({ sessionId: otherSession.sessionId }, [otherSession.sessionId]);
+      await new Promise(resolve => setImmediate(resolve));
+      // Both disjoint sessions entered redeliver concurrently.
+      expect(order).toEqual([`start:${primary.sessionId}`, `start:${otherSession.sessionId}`]);
+
+      // Overlapping multi-session scope waits on both active sessions without deadlocking.
+      const rOverlap = service.redrive({}, [otherSession.sessionId, primary.sessionId]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(delivery.redeliver).toHaveBeenCalledTimes(2);
+
+      release1();
+      release2();
+      await Promise.all([r1, r2, rOverlap]);
+    });
+
+    it('treats an unscoped call as an exclusive barrier across all sessions', async () => {
+      await addFailure({ sessionId: primary.sessionId, webhookId: primary.id });
+      await addFailure({ sessionId: otherSession.sessionId, webhookId: otherSession.id });
+      const deliver = delivery.redeliver.getMockImplementation()!;
+      const events: string[] = [];
+      let releaseScoped!: () => void;
+      const scopedGate = new Promise<void>(r => (releaseScoped = r));
+      delivery.redeliver.mockImplementation(async (webhook, sessionId, ...rest) => {
+        events.push(`deliver:${sessionId}`);
+        if (events.length === 1) await scopedGate;
+        return deliver(webhook, sessionId, ...rest);
+      });
+
+      const scoped = service.redrive({ sessionId: primary.sessionId }, [primary.sessionId]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(events).toEqual([`deliver:${primary.sessionId}`]);
+
+      let barrierEntered = false;
+      const origQb = failures.createQueryBuilder.bind(failures);
+      jest.spyOn(failures, 'createQueryBuilder').mockImplementation((...args) => {
+        barrierEntered = true;
+        return origQb(...args);
+      });
+
+      const barrier = service.redrive({});
+      const afterBarrier = service.redrive({ sessionId: otherSession.sessionId }, [otherSession.sessionId]);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(barrierEntered).toBe(false);
+
+      releaseScoped();
+      const [rScoped, rBarrier, rAfter] = await Promise.all([scoped, barrier, afterBarrier]);
+      expect(rScoped).toMatchObject({ delivered: 1 });
+      expect(rBarrier).toMatchObject({ delivered: 1 });
+      expect(rAfter).toMatchObject({ delivered: 0, remaining: 0 });
+    });
+
+    it('rejects excess queued requests with 503 ServiceUnavailableException when saturated', async () => {
+      for (let i = 0; i < MAX_CONCURRENT_WEBHOOK_REDRIVES; i++) {
+        const sid = `sat-${i}`;
+        await ds.getRepository(Session).save({ id: sid, name: sid, status: SessionStatus.READY, config: {} });
+        const wh = await webhooks.save(
+          webhooks.create({
+            sessionId: sid,
+            url: `https://${sid}.example/h`,
+            events: ['message.received'],
+            active: true,
+            retryCount: 3,
+          }),
+        );
+        await addFailure({ sessionId: sid, webhookId: wh.id });
+      }
+      const deliver = delivery.redeliver.getMockImplementation()!;
+      let releaseAll!: () => void;
+      const gate = new Promise<void>(r => (releaseAll = r));
+      delivery.redeliver.mockImplementation(async (...args) => {
+        await gate;
+        return deliver(...args);
+      });
+
+      const active = Array.from({ length: MAX_CONCURRENT_WEBHOOK_REDRIVES }, (_, i) =>
+        service.redrive({ sessionId: `sat-${i}` }, [`sat-${i}`]),
+      );
+      await new Promise(resolve => setImmediate(resolve));
+      expect(delivery.redeliver).toHaveBeenCalledTimes(MAX_CONCURRENT_WEBHOOK_REDRIVES);
+
+      const queued = Array.from({ length: MAX_QUEUED_WEBHOOK_REDRIVES }, () =>
+        service.redrive({ sessionId: 'sat-0' }, ['sat-0']),
+      );
+      await expect(service.redrive({ sessionId: 'sat-0' }, ['sat-0'])).rejects.toBeInstanceOf(
+        ServiceUnavailableException,
+      );
+
+      releaseAll();
+      await Promise.all([...active, ...queued]);
+      await expect(service.redrive({ sessionId: 'sat-0' }, ['sat-0'])).resolves.toMatchObject({
+        delivered: 0,
+        remaining: 0,
+      });
     });
   });
 });

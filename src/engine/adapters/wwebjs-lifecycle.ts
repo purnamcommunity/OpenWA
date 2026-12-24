@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import * as qrcode from 'qrcode';
 import * as fs from 'fs';
 import { nextQrTiming, type QrTiming } from '../qr-timing';
@@ -794,7 +795,12 @@ export class WwebjsLifecycle {
     // Puppeteer exit hook never ran, leaving an orphaned browser holding the profile). Safe here:
     // this runs before this attempt's browser exists, so the only thing it can kill is an orphan —
     // including attempt 1's browser when the bounded inter-attempt destroy did not finish it.
-    await killOrphanedChromiumProcesses(this.host.config.sessionId, this.host.logger);
+    await killOrphanedChromiumProcesses(
+      this.host.config.sessionId,
+      this.host.logger,
+      undefined,
+      this.host.config.sessionDataPath,
+    );
     // Clear stale Chromium Singleton* files left by a hard kill before launching — see
     // removeStaleSingletonFiles. This runs after the orphan kill above and before this attempt's
     // browser exists, so it cannot pull the files out from under a running Chromium.
@@ -1748,8 +1754,17 @@ export class WwebjsLifecycle {
     } catch {
       return;
     }
+    const markerPath = path.join(dir, OPENWA_WWEBJS_PAIRED_MARKER);
     try {
-      fs.writeFileSync(path.join(dir, OPENWA_WWEBJS_PAIRED_MARKER), '', { mode: 0o600 });
+      let token = '';
+      try {
+        token = fs.readFileSync(markerPath, 'utf8').trim();
+      } catch {
+        // Marker absent or unreadable; mint a fresh token below.
+      }
+      if (!token) {
+        fs.writeFileSync(markerPath, randomUUID(), { mode: 0o600 });
+      }
     } catch {
       // Best-effort: profile directory may be unavailable or already being removed.
     }

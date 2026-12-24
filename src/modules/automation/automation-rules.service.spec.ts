@@ -4,13 +4,14 @@
 // cooldown window, and no failure may escape into the receive path. These run against a real
 // in-memory DB so scoping and ordering are exercised end-to-end, not asserted on a mock's WHERE.
 import { DataSource } from 'typeorm';
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, HttpException, NotFoundException } from '@nestjs/common';
 import { AutomationRulesService } from './automation-rules.service';
 import { AutomationRule } from './entities/automation-rule.entity';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import type { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import type { MessageService } from '../message/message.service';
+import { SEND_PACING_LIMITED } from '../../common/errors/send-pacing-limited';
 import type { WebhookFilters } from '../webhook/filters/filter-types';
 import type { ModuleRef } from '@nestjs/core';
 import type { ConfigService } from '@nestjs/config';
@@ -389,6 +390,9 @@ describe('AutomationRulesService', () => {
       ['an object as the conditions value', { conditions: {} }, inbound()],
       ['a string as the conditions object', 'x', inbound()],
       ['an array as the conditions object', [], inbound()],
+      ['an empty conditions object without a conditions array', {}, inbound()],
+      ['a null conditions array property', { conditions: null }, inbound()],
+      ['a typoed condition key without a conditions array', { condition: [] }, inbound()],
     ])('a rule with %s is skipped on its own; later rules still answer', async (_label, conditions, message) => {
       const broken = await service.create('sessA', { name: 'broken', replyText: 'broken-reply', cooldownSeconds: 0 });
       // Stored the way a restore writes it: the DTO would refuse this value.
@@ -500,6 +504,19 @@ describe('AutomationRulesService', () => {
       expect(sends).toHaveLength(0);
     });
 
+    it('a reply send pacing refused starts no cooldown, so the next message is answered', async () => {
+      await service.create('sessA', { name: 'all', replyText: 'ack', cooldownSeconds: 300 });
+      const answer = sendImpl;
+      sendImpl = () => Promise.reject(new HttpException({ code: SEND_PACING_LIMITED, reason: 'quiet_hours' }, 429));
+
+      await service.evaluateInbound('sessA', inbound());
+      sendImpl = answer;
+      await service.evaluateInbound('sessA', inbound({ id: 'wamid.2' }));
+      await service.evaluateInbound('sessA', inbound({ id: 'wamid.3' }));
+
+      expect(sends).toHaveLength(1);
+    });
+
     it('refuses a rule for a session that does not exist with 404, not a driver error', async () => {
       // The sessionId FK would otherwise surface as a 500 from the save, with an unknown-exception
       // stack in the logs, for what is simply a wrong id in the path.
@@ -547,6 +564,20 @@ describe('AutomationRulesService', () => {
       await service.evaluateInbound('sessA', inbound({ id: 'wamid.2' }));
 
       expect(sends).toHaveLength(2);
+    });
+
+    it('evaluates messages at the exact 300s age boundary and skips messages older than 300s', async () => {
+      await service.create('sessA', { name: 'all', replyText: 'ack', cooldownSeconds: 0 });
+      const nowSec = 1_700_000_000;
+      const now = jest.spyOn(Date, 'now').mockReturnValue(nowSec * 1000);
+      try {
+        await service.evaluateInbound('sessA', inbound({ id: 'wamid.at-300', timestamp: nowSec - 300 }));
+        await service.evaluateInbound('sessA', inbound({ id: 'wamid.at-301', timestamp: nowSec - 301 }));
+      } finally {
+        now.mockRestore();
+      }
+
+      expect(sends).toHaveLength(1);
     });
 
     it('ignores messages without a chatId', async () => {
@@ -1037,6 +1068,18 @@ describe('AutomationRulesService', () => {
       expect(sends).toHaveLength(1);
     });
 
+    it('answers a captioned photo once, not its copy in HD as well', async () => {
+      await service.create('sessA', { name: 'catch-all', replyText: 'ack', cooldownSeconds: 0 });
+
+      await service.evaluateInbound('sessA', inbound({ id: 'wamid.photo', type: 'image', body: 'menu' }));
+      await service.evaluateInbound(
+        'sessA',
+        inbound({ id: 'wamid.hd', type: 'image', body: 'menu', hdCopyOf: 'wamid.photo' }),
+      );
+
+      expect(sends).toHaveLength(1);
+    });
+
     it('shares cooldown state across @c.us, @s.whatsapp.net, and mapped @lid forms of the same chat', async () => {
       const lidStore = {
         resolveLid: jest.fn((jid: string) => (jid.startsWith('999888') ? '628111' : null)),
@@ -1057,6 +1100,86 @@ describe('AutomationRulesService', () => {
 
       expect(sends).toHaveLength(1);
       expect(sends[0].chatId).toBe('628111@s.whatsapp.net');
+    });
+
+    it('suppresses autoreply and avoids consuming cooldown while a chat is handed over, then resumes on bot state', async () => {
+      let handoverState: 'bot' | 'human' | 'closed' | null = 'human';
+      const findHandoverForChat = jest.fn((_s: string, _c: string, isHolderInstalled?: (h: string) => boolean) =>
+        Promise.resolve().then(() => {
+          if (isHolderInstalled && !isHolderInstalled('chatwoot')) return null;
+          return handoverState ? { pluginId: 'chatwoot', handoverState } : null;
+        }),
+      );
+      const wired = new AutomationRulesService(
+        ds.getRepository(AutomationRule),
+        ds.getRepository(Session),
+        { get: () => ({ sendText: (s: string, d: { chatId: string; text: string }) => sendImpl(s, d) }) } as never,
+        undefined,
+        undefined,
+        undefined,
+        { findHandoverForChat } as never,
+        { getPlugin: (id: string) => (id === 'chatwoot' ? {} : undefined) } as never,
+      );
+      await wired.create('sessA', { name: 'greet', replyText: 'hello', cooldownSeconds: 300 });
+
+      // Human state suppresses reply without arming cooldown.
+      await wired.evaluateInbound('sessA', inbound({ id: 'm1' }));
+      expect(sends).toHaveLength(0);
+
+      // Closed state also suppresses reply.
+      handoverState = 'closed';
+      await wired.evaluateInbound('sessA', inbound({ id: 'm2' }));
+      expect(sends).toHaveLength(0);
+
+      // Returning to bot state fires immediately because cooldown was not consumed during handover.
+      handoverState = 'bot';
+      await wired.evaluateInbound('sessA', inbound({ id: 'm3' }));
+      expect(sends).toHaveLength(1);
+    });
+
+    it('fails open and still sends autoreply when handover lookup rejects', async () => {
+      const wired = new AutomationRulesService(
+        ds.getRepository(AutomationRule),
+        ds.getRepository(Session),
+        { get: () => ({ sendText: (s: string, d: { chatId: string; text: string }) => sendImpl(s, d) }) } as never,
+        undefined,
+        undefined,
+        undefined,
+        { findHandoverForChat: jest.fn().mockRejectedValue(new Error('db timeout')) } as never,
+      );
+      await wired.create('sessA', { name: 'greet', replyText: 'hello', cooldownSeconds: 0 });
+
+      await wired.evaluateInbound('sessA', inbound({ id: 'm1' }));
+      expect(sends).toHaveLength(1);
+    });
+
+    it('re-checks cooldown after awaiting handover lookup so concurrent burst messages send only one autoreply', async () => {
+      let releaseHandover!: () => void;
+      const handoverGate = new Promise<void>(resolve => {
+        releaseHandover = resolve;
+      });
+      const findHandoverForChat = jest.fn(async () => {
+        await handoverGate;
+        return null;
+      });
+      const wired = new AutomationRulesService(
+        ds.getRepository(AutomationRule),
+        ds.getRepository(Session),
+        { get: () => ({ sendText: (s: string, d: { chatId: string; text: string }) => sendImpl(s, d) }) } as never,
+        undefined,
+        undefined,
+        undefined,
+        { findHandoverForChat } as never,
+      );
+      await wired.create('sessA', { name: 'greet', replyText: 'hello', cooldownSeconds: 60 });
+
+      const first = wired.evaluateInbound('sessA', inbound({ id: 'm-burst-1' }));
+      const second = wired.evaluateInbound('sessA', inbound({ id: 'm-burst-2' }));
+      await new Promise<void>(resolve => setImmediate(resolve));
+      releaseHandover();
+      await Promise.all([first, second]);
+
+      expect(sends).toHaveLength(1);
     });
   });
 });

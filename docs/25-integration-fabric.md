@@ -168,7 +168,8 @@ Four tables live on the data connection, each created by a hand-authored dual-di
 - **`conversation_mappings`** — the WhatsApp-chat ↔ external-conversation identity map, indexed in both
   directions, plus a `handoverState` column (`bot | human | closed`) the core reads before dispatching so
   a human-handled conversation deterministically stops the bot. `sessionId` is non-foreign-key provenance
-  because a mapping outlives a session. Uninstalling the plugin deletes its rows.
+  because a mapping outlives a session: a row whose session or instance was deleted, or whose plugin was
+  taken off the session, is pruned `INGRESS_RETENTION_DAYS` (default 90) later. Uninstalling the plugin deletes its rows.
 - **`ingress_events`** — the persist-before-acknowledge row and the inbound deduplication oracle
   (`UNIQUE(pluginId, instanceId, providerDeliveryId)`, insert-or-skip). It also carries the dispatch-lifecycle
   markers the reconciler sweeps on: `dispatchState` (`pending | dispatched | failed`, `NULL` on rows
@@ -281,8 +282,9 @@ Persist-before-acknowledge; best-effort de-duplication keyed by a stable provide
 job id; per-instance fairness via a token bucket; and a dead-letter record with bounded redrive. On the
 queued worker path, an **in-process** per-conversation lock prevents concurrent starts for the same lane;
 strict FIFO is not preserved across retry/redrive, nor on a busy key: a delivery whose key is already
-running goes back to the delayed set for 250 ms, so another delivery for that key arriving in between can
-run first. The lock is single-node state rather than Redis or PostgreSQL state. When the queue is
+running goes back to the delayed set starting at 250 ms and backing off exponentially with jitter on
+repeated bounces (up to a 16 s base / 32 s with jitter), so another delivery for that key arriving in
+between can run first. The lock is single-node state rather than Redis or PostgreSQL state. When the queue is
 disabled, ingress dispatches inline after persisting and does not serialize concurrent same-conversation
 deliveries. A queued delivery falls back to the same inline
 dispatch when Redis is unreachable. Before Redis has ever connected, queue calls wait for it at most
@@ -421,7 +423,8 @@ and, with no worker to run it, files a dead letter that an operator can redrive.
 Table growth is bounded by construction rather than by operator hygiene: the per-instance ingress
 throttle caps the row-creation rate, dispatched rows slim to a marker + hash, and the two retention
 windows prune what remains — `INGRESS_DEDUP_RETENTION_DAYS` (default 7) for the dedup oracle and
-`INGRESS_RETENTION_DAYS` (default 90, `<= 0` disables) for the DLQ. A `pending` row that still
+`INGRESS_RETENTION_DAYS` (default 90, `<= 0` disables) for the DLQ and for conversation mappings whose
+session or instance was deleted, or whose plugin was taken off the session. A `pending` row that still
 carries its payload is settled before the age prune deletes it: the prune first writes its
 dead-letter row (unless an open one exists) and marks it `failed`. A delivery stranded across
 downtime longer than the dedup window, or held by an instance disabled for that long, is therefore
@@ -432,10 +435,10 @@ row), and a row whose instance or bound session was deleted is dropped, since re
 deleted instance and a session delete purges its dead letters. A delivery whose completed job was
 already removed from the queue, or whose job lookup failed while Redis was down (or, for a Redis
 slow to start at boot, not yet connected within that first-connect wait), is dead-lettered anyway and
-may already have been delivered: check before redriving it. The check that avoids a second open
-dead-letter row for one delivery reads before it writes, so two nodes pruning the same row at the same
-moment (replicas started together) can leave two, and redriving both delivers it twice. A dead-letter
-row the prune writes takes
+may already have been delivered: check before redriving it. The partial unique index
+`UQ_integration_delivery_failures_open_delivery` prevents duplicate open unclaimed dead-letter rows for
+the same delivery across concurrent replicas: a colliding write refreshes the existing open row's attempt
+count and error instead of leaving two rows. A dead-letter row the prune writes takes
 its conversation id from the plugin's current manifest route, as the live path does, so a row whose
 plugin package or route is gone, whose route declares no `conversationId` pointer, or whose pointer
 does not resolve in that delivery carries none and its redrive takes the per-instance lane. There is

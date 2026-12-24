@@ -4,7 +4,7 @@ import type { Dispatcher } from 'undici';
 import type { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
 import { type createLogger } from '../../common/services/logger.service';
 import { Contact, EngineEventCallbacks, MessageType, PresenceState } from '../interfaces/whatsapp-engine.interface';
-import { keyParticipant } from './baileys-message-mapper';
+import { keyParticipant, normalizeBaileysContent } from './baileys-message-mapper';
 import { parseBaileysNumber, toUnixSeconds, type BaileysTimestamp } from './baileys-history';
 import { senderForms, withoutDevice } from './baileys-secret-payload';
 import { parseWaId, userPart } from '../identity/wa-id';
@@ -109,9 +109,17 @@ export interface OutcomeHoldEntry {
   timers: Set<ReturnType<typeof setTimeout>>;
 }
 
+/** Tracks whether an inbound message went out or was handed elsewhere before a teardown fenced it. */
+export interface InboundOutcome {
+  done?: boolean;
+}
+
 /** Changes queued to be announced right after an in-flight message is emitted. */
 export interface AwaitingEmitEntry {
-  announce: Array<() => void>;
+  announce: Array<{
+    announce: () => void;
+    change?: { msg: WAMessage; clears?: number; out?: InboundOutcome };
+  }>;
   timer: ReturnType<typeof setTimeout>;
   generation: number;
 }
@@ -173,10 +181,11 @@ export interface BaileysEventsHost {
   /** A message this session already delivered or sent, from the persistent store; undefined without a store. */
   getStoredMessage(messageId: string): Promise<WAMessage | null> | undefined;
   /**
-   * Keep a message whose stored target could not be read (the store failed, not answered that it holds none), for the
-   * session to hand back once the store answers (see BaileysEvents.redeliverInbound); undefined without a session.
+   * Keep a message whose stored target could not be read (the store failed, not answered that it holds none), or a
+   * message cut short by a teardown, for the session to hand back once ready (see BaileysEvents.redeliverInbound);
+   * undefined without a session.
    */
-  keepUnreadInbound?(msg: WAMessage, targetId?: string): void;
+  keepUnreadInbound?(msg: WAMessage, targetId?: string, teardown?: boolean): void;
   /** Whether the session keeps a message that changes `targetId` (see keepUnreadInbound); undefined without a session. */
   isChangeKept?(targetId: string): boolean;
   /** Whether the session keeps the copy of `messageId` the store refused, to write it once it answers. */
@@ -230,6 +239,8 @@ export interface BaileysEventsHost {
   peekGroupMembers?(groupId: string): GroupMember[] | null;
   /** The phone user part the session knows for a lid, or null; no network read. */
   resolvePhone?(jid: string): string | null;
+  /** The same from pairs WhatsApp reported alone, without the numbers that were only looked up. */
+  resolveConfirmedPhone?(jid: string): string | null;
   /** The lid jid the session knows for a phone jid or lid, or null; no network read. */
   lidOf?(jid: string): string | null;
   /** The currently-registered onGroupEvent callback, if any (assigned at initialize()). */
@@ -380,14 +391,17 @@ export function decryptionSenderFormsFor(host: BaileysEventsHost, key: WAMessage
 export function keepUnreadFor(
   host: BaileysEventsHost,
   msg: WAMessage,
-  opts: { redelivery?: Redelivery },
+  opts: { redelivery?: Redelivery; out?: InboundOutcome },
   error: unknown,
   targetId: string | undefined,
 ): void {
   if (opts.redelivery) {
     opts.redelivery.unread = error;
+    if (opts.out) opts.out.done = true;
     return;
   }
+  if (opts.out?.done) return;
+  if (opts.out) opts.out.done = true;
   host.logger.warn('Keeping a message whose stored target could not be read, to read it once the store answers', {
     msgId: msg.key.id ?? 'unknown',
     targetId: targetId ?? 'unknown',
@@ -407,10 +421,11 @@ export function keptBehindFor(
   host: BaileysEventsHost,
   msg: WAMessage,
   targetId: string | null | undefined,
-  opts: { redelivery?: unknown },
+  opts: { redelivery?: unknown; out?: InboundOutcome },
   held = false,
 ): boolean {
   if (opts.redelivery || !targetId || (!held && host.isChangeKept?.(targetId) !== true)) return false;
+  if (opts.out) opts.out.done = true;
   host.logger.warn('Keeping a change of a message behind one of it that is kept, to land after it', {
     msgId: msg.key.id ?? 'unknown',
     targetId,
@@ -418,4 +433,37 @@ export function keptBehindFor(
   });
   host.keepUnreadInbound?.(msg, targetId);
   return true;
+}
+
+/** The message a kept message waits behind once handed back: the one it changes, else its own. */
+export function keptTargetId(b: typeof BaileysLib | undefined, msg: WAMessage): string | undefined {
+  const content = normalizeBaileysContent(msg.message, b?.normalizeMessageContent);
+  return (
+    content?.protocolMessage?.key?.id ??
+    content?.reactionMessage?.key?.id ??
+    content?.secretEncryptedMessage?.targetMessageKey?.id ??
+    content?.encReactionMessage?.targetMessageKey?.id ??
+    content?.pollUpdateMessage?.pollCreationMessageKey?.id ??
+    content?.encEventResponseMessage?.eventCreationMessageKey?.id ??
+    msg.key.id ??
+    undefined
+  );
+}
+
+/** A message a teardown cut before it went out: kept for the session's next engine, read then as on arrival. */
+export function keepCutFor(
+  host: BaileysEventsHost,
+  msg: WAMessage,
+  opts: { redelivery?: Redelivery; clears?: number; out?: InboundOutcome },
+): void {
+  if (opts.redelivery) return;
+  if (opts.clears !== host.accountClears?.()) return;
+  if (opts.out) opts.out.done = true;
+  const targetId = keptTargetId(host.getLoadedLib?.(), msg);
+  host.logger.debug("Keeping a message a teardown cut short, for the session's next engine", {
+    msgId: msg.key.id ?? 'unknown',
+    ...(targetId ? { targetId } : {}),
+    action: 'baileys_inbound_kept_at_teardown',
+  });
+  host.keepUnreadInbound?.(msg, targetId, true);
 }

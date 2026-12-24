@@ -683,6 +683,68 @@ describe('BaileysSessionStore', () => {
       expect(store.getEphemeralExpiration('628111@c.us')).toBe(604800);
     });
 
+    it('keeps a timer turned off when the chat update of an older message carries the old one', () => {
+      // Baileys copies the timer of a 1:1 message onto the update of its chat, without a setting time when the
+      // message names none. A message that had to be sent again to be read can arrive after the change.
+      const older = {
+        key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'M1' },
+        message: { extendedTextMessage: { text: 'hi', contextInfo: { expiration: 86400 } } },
+        messageTimestamp: 100,
+      };
+      store.upsertChats([{ id: '628111@s.whatsapp.net', ephemeralSettingTimestamp: 200, ephemeralExpiration: null }]);
+      store.upsertChats([
+        {
+          id: '628111@s.whatsapp.net',
+          conversationTimestamp: 100,
+          messages: [{ message: older }],
+          ephemeralExpiration: 86400,
+        },
+      ]);
+      store.recordMessage(older);
+      expect(store.getEphemeralExpiration('628111@c.us')).toBeUndefined();
+    });
+
+    it('takes a timer turned off after one a contact dated in the future', () => {
+      const now = Math.floor(Date.now() / 1000);
+      store.upsertChats([
+        { id: '628111@s.whatsapp.net', ephemeralSettingTimestamp: now + 315360000, ephemeralExpiration: 86400 },
+      ]);
+      store.upsertChats([
+        { id: '628111@s.whatsapp.net', ephemeralSettingTimestamp: now + 60, ephemeralExpiration: null },
+      ]);
+      expect(store.getEphemeralExpiration('628111@c.us')).toBeUndefined();
+    });
+
+    it('takes a timer turned off after a message whose sender dated it later than the message', () => {
+      // A backlog: both are older than now, and so is the time the sender's clock, minutes ahead, gave the setting.
+      const now = Math.floor(Date.now() / 1000);
+      const id = '628111@s.whatsapp.net';
+      store.upsertChats([
+        { id, conversationTimestamp: now - 600, ephemeralSettingTimestamp: now - 300, ephemeralExpiration: 86400 },
+      ]);
+      store.upsertChats([{ id, ephemeralSettingTimestamp: now - 500, ephemeralExpiration: null }]);
+      expect(store.getEphemeralExpiration('628111@c.us')).toBeUndefined();
+    });
+
+    it.each([
+      ['an older setting', 150, undefined],
+      ['a newer setting', 250, 86400],
+    ])('reads a message sent after the timer was turned off by %s it names', (_name, setting, expected) => {
+      // Its sender may not have received the change yet, so the time of the message alone does not tell.
+      store.upsertChats([{ id: '628111@s.whatsapp.net', ephemeralSettingTimestamp: 200, ephemeralExpiration: null }]);
+      store.recordMessage({
+        key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'M1' },
+        message: {
+          extendedTextMessage: {
+            text: 'hi',
+            contextInfo: { expiration: 86400, ephemeralSettingTimestamp: setting as never },
+          },
+        },
+        messageTimestamp: 300,
+      });
+      expect(store.getEphemeralExpiration('628111@c.us')).toBe(expected);
+    });
+
     it('takes a changed timer from chats.update over the one learned from messages', () => {
       store.recordMessage({
         key: { remoteJid: '628111@s.whatsapp.net', fromMe: false, id: 'M1' },
@@ -3506,5 +3568,130 @@ describe('BaileysSessionStore.toEngineJid', () => {
     ['status@BROADCAST', 'status@broadcast'],
   ])('hands Baileys %j as %j', (jid, engine) => {
     expect(new BaileysSessionStore().toEngineJid(jid)).toBe(engine);
+  });
+});
+
+describe('BaileysSessionStore LID persistence coalescing and batching', () => {
+  it('coalesces concurrent identical persistLidMapping writes without masking subsequent updates after settlement', async () => {
+    let resolveFirst!: (ok: boolean) => void;
+    const remember = jest
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<boolean>(resolve => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValue(true);
+    const lidStore = {
+      getCached: () => undefined,
+      resolveLid: () => null,
+      lidsForPhone: () => [],
+      remember,
+    };
+    const store = new BaileysSessionStore(lidStore, 'sess-1');
+
+    // Burst of identical mappings while the first write is still in flight coalesces to a single remember().
+    store.addLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+    store.addLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+    expect(remember).toHaveBeenCalledTimes(1);
+
+    // A changed phone for the same lid bypasses the in-flight key immediately.
+    store.addLidMappings([{ lid: '111@lid', pn: '628222@s.whatsapp.net' }]);
+    expect(remember).toHaveBeenCalledTimes(2);
+
+    // Once the first write settles, the next observation reaches LidMappingStoreService.remember()
+    // immediately so negative-cache clears or peer updates are never masked by a stale TTL.
+    resolveFirst(true);
+    await Promise.resolve();
+    await Promise.resolve();
+    store.addLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+    expect(remember).toHaveBeenCalledTimes(3);
+
+    // Socket reset via dropReadEchoes clears any in-flight coalescing state as well.
+    store.dropReadEchoes();
+    store.addLidMappings([{ lid: '111@lid', pn: '628111@s.whatsapp.net' }]);
+    expect(remember).toHaveBeenCalledTimes(4);
+  });
+
+  it('keeps reported in-flight LID writes ahead of unreported duplicates and swallows write rejections cleanly', async () => {
+    let rejectFirst!: (err: Error) => void;
+    const remember = jest.fn(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectFirst = reject;
+        }),
+    );
+    const rememberIfUnknown = jest.fn().mockResolvedValue(true);
+    const store = new BaileysSessionStore(
+      {
+        getCached: () => undefined,
+        resolveLid: () => null,
+        lidsForPhone: () => [],
+        remember,
+        rememberIfUnknown,
+      },
+      'sess-1',
+    );
+    const unhandled: unknown[] = [];
+    const onUnhandled = (err: unknown) => unhandled.push(err);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      store.addLidMappings([{ lid: '999@lid', pn: '628999@s.whatsapp.net' }], true);
+      // Weaker unreported write for same (lid, phone) coalesces behind the active reported write.
+      store.addLidMappings([{ lid: '999@lid', pn: '628999@s.whatsapp.net' }], false);
+      expect(remember).toHaveBeenCalledTimes(1);
+      expect(rememberIfUnknown).not.toHaveBeenCalled();
+
+      // Rejecting the write clears in-flight state without emitting an unhandledRejection.
+      rejectFirst(new Error('db busy'));
+      await new Promise(resolve => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
+  it('uses phonesForLidsPersisted and lidsForPhonesPersisted in markDeleted instead of N+1 queries', async () => {
+    const phonesForLidsPersisted = jest.fn().mockResolvedValue({ '111': '628111', '222': '628222' });
+    const lidsForPhonesPersisted = jest.fn().mockResolvedValue({ '628333': ['333'] });
+    const findPhoneForLid = jest.fn();
+    const findLidsForPhone = jest.fn();
+    const chatStateStore = {
+      get: () => undefined,
+      persist: jest.fn().mockResolvedValue(undefined),
+      fold: jest.fn().mockResolvedValue(undefined),
+      forget: jest.fn().mockResolvedValue(undefined),
+      clearSession: jest.fn().mockResolvedValue(undefined),
+    };
+    const store = new BaileysSessionStore(
+      {
+        getCached: () => undefined,
+        resolveLid: () => null,
+        lidsForPhone: () => [],
+        findPhoneForLid,
+        findLidsForPhone,
+        phonesForLidsPersisted,
+        lidsForPhonesPersisted,
+        remember: jest.fn().mockResolvedValue(true),
+      },
+      'sess-1',
+      chatStateStore as never,
+    );
+
+    store.removeChats(['111@lid', '222@lid', '628333@s.whatsapp.net']);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(phonesForLidsPersisted).toHaveBeenCalledTimes(1);
+    expect(phonesForLidsPersisted).toHaveBeenCalledWith(['111', '222']);
+    expect(lidsForPhonesPersisted).toHaveBeenCalledTimes(1);
+    expect(lidsForPhonesPersisted).toHaveBeenCalledWith(['628333']);
+    expect(findPhoneForLid).not.toHaveBeenCalled();
+    expect(findLidsForPhone).not.toHaveBeenCalled();
+    expect(chatStateStore.forget).toHaveBeenCalledWith(
+      'sess-1',
+      expect.arrayContaining(['628111@s.whatsapp.net', '628222@s.whatsapp.net', '333@lid']),
+    );
   });
 });

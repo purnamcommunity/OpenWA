@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import type { EventResponseEvent, PollVoteEvent } from '../interfaces/whatsapp-engine.interface';
-import { extractBaileysRawPoll, keyParticipant, mapBaileysEventResponseType } from './baileys-message-mapper';
+import {
+  extractBaileysRawPoll,
+  keyParticipant,
+  mapBaileysEventResponseType,
+  normalizeBaileysContent,
+} from './baileys-message-mapper';
 import { boundPollOptions, boundPollText } from './message-mapper';
 import { toUnixSeconds, type BaileysTimestamp } from './baileys-history';
 import { parseBaileysNumber } from './baileys-number';
@@ -21,6 +26,7 @@ import {
   type BaileysEventResponse,
   type BaileysEventsHost,
   type BaileysMessageUpdate,
+  type InboundOutcome,
   type Redelivery,
 } from './baileys-event-types';
 import type { BaileysChangeGuard } from './baileys-change-guard';
@@ -92,7 +98,7 @@ export class BaileysPollEventResponses {
     b: typeof BaileysLib,
     msg: WAMessage,
     normalizedRoot: WAMessage['message'],
-    opts: { generation: number; redelivery?: Redelivery },
+    opts: { generation: number; redelivery?: Redelivery; out?: InboundOutcome },
   ): Promise<void> {
     const eventKey = normalizedRoot?.encEventResponseMessage?.eventCreationMessageKey;
     if (opts.redelivery) {
@@ -110,6 +116,7 @@ export class BaileysPollEventResponses {
       // decryptedResponses).
       const decrypted = msg.key.id ? this.decryptedResponses.get(msg.key.id) : undefined;
       if (msg.key.id) this.decryptedResponses.delete(msg.key.id);
+      if (decrypted === 'announced' && opts.out) opts.out.done = true;
       const kept = decrypted !== 'announced' && keptBehindFor(this.host, msg, eventKey?.id, opts, decrypted === 'held');
       // A key its sender calls fromMe on an event the account did not post: the library asks the store for it
       // that way and is refused a message the account received (see getMessage in baileys-lifecycle), so it is
@@ -134,7 +141,7 @@ export class BaileysPollEventResponses {
     chatJid: string,
     content: WAMessage['message'],
     generation: number,
-    opts: { redelivery?: Redelivery } = {},
+    opts: { redelivery?: Redelivery; clears?: number; out?: InboundOutcome } = {},
   ): Promise<void> {
     try {
       const pollUpdate = content?.pollUpdateMessage;
@@ -169,7 +176,7 @@ export class BaileysPollEventResponses {
       if (generation !== this.guard.getStoredWriteGeneration()) return;
       const secret = messageSecretOf(original?.message);
       const normalizedPoll = original?.message
-        ? (b.normalizeMessageContent(original.message) ?? original.message)
+        ? (normalizeBaileysContent(original.message, b.normalizeMessageContent) ?? original.message)
         : undefined;
       const rawPoll = extractBaileysRawPoll(normalizedPoll);
       if (
@@ -253,10 +260,12 @@ export class BaileysPollEventResponses {
         undefined,
         () => {
           if (opts.redelivery) opts.redelivery.announced = true;
+          if (opts.out) opts.out.done = true;
           this.host.getOnPollVote()?.(event);
         },
         false,
         opts.redelivery,
+        { msg, clears: opts.clears, out: opts.out },
       );
     } catch (error) {
       this.host.logger.debug('Could not process poll vote', {
@@ -280,7 +289,7 @@ export class BaileysPollEventResponses {
     b: typeof BaileysLib,
     msg: WAMessage,
     content: WAMessage['message'],
-    opts: { generation: number; redelivery?: Redelivery },
+    opts: { generation: number; redelivery?: Redelivery; out?: InboundOutcome },
   ): Promise<void> {
     const encrypted = content?.encEventResponseMessage;
     const eventKey = encrypted?.eventCreationMessageKey;
@@ -373,7 +382,7 @@ export class BaileysPollEventResponses {
     eventKey: BaileysMessageUpdate['key'],
     rsvp: BaileysEventResponse,
     // A handed-back RSVP: announced only while no teardown came since its redelivery began (see redeliverInbound).
-    redelivered?: { generation: number; redelivery?: Redelivery },
+    redelivered?: { generation: number; redelivery?: Redelivery; out?: InboundOutcome },
   ): Promise<void> {
     const callback = this.host.getOnEventResponse();
     const envelope = rsvp.eventResponseMessageKey;
@@ -429,7 +438,7 @@ export class BaileysPollEventResponses {
     if (stored?.message) {
       const b = await this.host.loadLib();
       if (generation !== this.guard.getStoredWriteGeneration()) return;
-      const name = b.normalizeMessageContent(stored.message)?.eventMessage?.name;
+      const name = normalizeBaileysContent(stored.message, b.normalizeMessageContent)?.eventMessage?.name;
       if (name) event.eventName = name;
     }
     if (redelivered?.redelivery) {
@@ -440,6 +449,7 @@ export class BaileysPollEventResponses {
       }
       redelivered.redelivery.announced = true;
     }
+    if (redelivered?.out) redelivered.out.done = true;
     callback(event);
   }
 

@@ -1,4 +1,4 @@
-import type { Chat, Contact as BaileysContact, WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
+import type { Chat, Contact as BaileysContact, proto, WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
 import { ChatSummary, ChatUpdateEvent, Contact, MessageType } from '../interfaces/whatsapp-engine.interface';
 import { chatKind, parseWaId, toNeutralJid as canonicalizeWaId, userPart } from '../identity/wa-id';
 import type { LidMappingStore } from '../identity/lid-mapping-store.service';
@@ -608,6 +608,8 @@ export class BaileysSessionStore {
    * with the state from before both.
    */
   private readonly reportedStates: LruMap<string, ReportedState>;
+  /** In-flight (lid -> { phone, isReported }) writes to lidStore, coalescing concurrent burst duplicates without stale TTL suppression. */
+  private readonly inFlightLidWrites = new Map<string, { phone: string; isReported: boolean }>();
   /** When WhatsApp linked this device, epoch ms (see {@link setLinkedAt}). */
   private linkedAt?: number;
 
@@ -818,7 +820,7 @@ export class BaileysSessionStore {
         if (acted) this.upsertChats([acted], history);
         // Except its disappearing timer, which WhatsApp keeps across a deletion, as this store does: a timer
         // turned off while the chat is deleted comes with no message. A held update's timer is applied now.
-        this.applyChatTimer(arrived.id, arrived, lidIndex);
+        this.applyChatTimer(arrived.id, arrived, history, lidIndex);
         // The update of a message from the deletion's own second waits for that message's record, which may be newer.
         const mark = messageId ? this.deletionMark(this.markKeys(arrived.id)) : undefined;
         if (messageId && mark?.ordered && !mark.covered.has(messageId) && timestamp === Math.floor(mark.at / 1000)) {
@@ -880,7 +882,7 @@ export class BaileysSessionStore {
       } else {
         this.persistChatState(r.id, applied, lidIndex, source, setBeforeLink);
       }
-      this.applyChatTimer(r.id, applied, lidIndex);
+      this.applyChatTimer(r.id, applied, history, lidIndex);
     }
   }
 
@@ -936,10 +938,14 @@ export class BaileysSessionStore {
    * and a twin chat record would otherwise serve the old timer from the getEphemeralExpiration fallback.
    * Only the cache and twin records that exist are written: no record is created and nothing persisted.
    */
-  private applyChatTimer(chatId: string, r: Partial<Chat>, lidIndex?: Map<string, string[]>): void {
+  private applyChatTimer(chatId: string, r: Partial<Chat>, history: boolean, lidIndex?: Map<string, string[]>): void {
     if (!Object.hasOwn(r, 'ephemeralExpiration')) return;
     const exp = r.ephemeralExpiration;
-    const setAt = this.toUnixSeconds(r.ephemeralSettingTimestamp);
+    // A live update's time can come from a contact's clock: one after the message that carried it must not outrank the
+    // changes made since, which in a backlog are older than now.
+    const now = Math.floor(Date.now() / 1000);
+    const heardAt = Math.min(now, (!history && this.toUnixSeconds(r.conversationTimestamp)) || now);
+    const setAt = Math.min(this.toUnixSeconds(r.ephemeralSettingTimestamp), heardAt);
     for (const key of this.timerKeys(chatId, lidIndex)) {
       if (typeof exp === 'number' && exp > 0) {
         this.ephemeralByChat.set(key, exp);
@@ -984,12 +990,19 @@ export class BaileysSessionStore {
   /**
    * The update without its timer when it reports a setting older than the one applied for the chat: a history
    * record snapshotted before the timer changed can arrive after the change, also once the chat is deleted. An
-   * update that names no setting time is taken as before. A copy, so the library's event payload is untouched.
+   * update that names no setting time is taken as before, unless its timer is the one Baileys copied off the message
+   * it carries: {@link recordEphemeralFromMessage} takes that one from the message, whose own time says whether it is
+   * old. A copy, so the library's event payload is untouched.
    */
   private withoutStaleTimer(r: Partial<Chat>, lidIndex?: Map<string, string[]>): Partial<Chat> {
     const setAt = this.toUnixSeconds(r.ephemeralSettingTimestamp);
-    if (!r.id || !setAt || !Object.hasOwn(r, 'ephemeralExpiration')) return r;
-    if (![...this.timerKeys(r.id, lidIndex)].some(k => (this.timerSetAt.get(k) ?? 0) > setAt)) return r;
+    if (!r.id || !Object.hasOwn(r, 'ephemeralExpiration')) return r;
+    const stale = setAt
+      ? [...this.timerKeys(r.id, lidIndex)].some(k => (this.timerSetAt.get(k) ?? 0) > setAt)
+      : r.messages?.some(
+          ({ message }) => message && this.extractEphemeralDuration(message as WAMessage) === r.ephemeralExpiration,
+        );
+    if (!stale) return r;
     const kept = { ...r };
     delete kept.ephemeralExpiration;
     delete kept.ephemeralSettingTimestamp;
@@ -1221,26 +1234,7 @@ export class BaileysSessionStore {
         return folded;
       }),
     );
-    // Each chat's lookup is its own, so they run at once.
-    const found = await Promise.all(
-      ids.map(async (id): Promise<string[]> => {
-        const parsed = parseWaId(id);
-        try {
-          // A phone mapped to more than one lid is no one holder's chat: its row and the other lid's are not this one's.
-          if (parsed.kind === 'lid') {
-            const phone = await this.lidStore?.findPhoneForLid?.(id);
-            if (phone && !this.mapsManyLids(userPart(phone))) return [`${userPart(phone)}@s.whatsapp.net`];
-          } else if (parsed.kind === 'user') {
-            const lids = (await this.lidStore?.findLidsForPhone?.(parsed.userPart)) ?? [];
-            if (lids.length === 1 && !this.mapsManyLids(parsed.userPart)) return [`${lids[0]}@lid`];
-          }
-        } catch {
-          // The table cannot be read; the keys the caches knew are already going.
-        }
-        return [];
-      }),
-    );
-    const extra = new Set(found.flat());
+    const extra = await this.persistedExtraKeys(ids);
     await marked;
     if ((this.accountClears?.() ?? 0) !== clearCount) return;
     const missed = [...extra].filter(k => !keys.has(k) && !twinsOf.has(k));
@@ -1446,27 +1440,114 @@ export class BaileysSessionStore {
    * not pair: the phone of a lid chat, the lids of a phone chat ({@link markDeleted} forgets the rows under them the same
    * way). A table that cannot be read leaves the spellings the session knows.
    */
+  /** Batch-lookup persisted cross-dialect keys for markDeleted. */
+  private async persistedExtraKeys(ids: string[]): Promise<Set<string>> {
+    const lidIds: string[] = [];
+    const userParts: string[] = [];
+    for (const id of ids) {
+      const parsed = parseWaId(id);
+      if (parsed.kind === 'lid') lidIds.push(id);
+      else if (parsed.kind === 'user') userParts.push(parsed.userPart);
+    }
+    const { phonesByLid, lidsByPhone } = await this.batchPersistedLidLookups(lidIds, userParts);
+    const extra = new Set<string>();
+    for (const id of lidIds) {
+      const phone = phonesByLid.get(userPart(id));
+      if (phone && !this.mapsManyLids(userPart(phone))) extra.add(`${userPart(phone)}@s.whatsapp.net`);
+    }
+    for (const phone of userParts) {
+      const lids = lidsByPhone.get(phone) ?? [];
+      if (lids.length === 1 && !this.mapsManyLids(phone)) extra.add(`${lids[0]}@lid`);
+    }
+    return extra;
+  }
+
+  private async batchPersistedLidLookups(
+    lidJids: string[],
+    phoneParts: string[],
+  ): Promise<{ phonesByLid: Map<string, string | null>; lidsByPhone: Map<string, string[]> }> {
+    const phonesByLid = new Map<string, string | null>();
+    const lidsByPhone = new Map<string, string[]>();
+    const uniqueLids = [...new Set(lidJids.map(userPart))];
+    const uniquePhones = [...new Set(phoneParts)];
+    const store = this.lidStore;
+    if (!store) return { phonesByLid, lidsByPhone };
+
+    const lidTask =
+      uniqueLids.length === 0
+        ? Promise.resolve()
+        : store.phonesForLidsPersisted
+          ? store
+              .phonesForLidsPersisted(uniqueLids)
+              .then(map => {
+                for (const lid of uniqueLids) phonesByLid.set(lid, map[lid] ?? null);
+              })
+              .catch(() => undefined)
+          : Promise.all(
+              lidJids.map(async jid => {
+                try {
+                  const phone = (await store.findPhoneForLid?.(jid)) ?? null;
+                  phonesByLid.set(userPart(jid), phone);
+                } catch {
+                  // The table cannot be read; fall back to the session cache.
+                }
+              }),
+            );
+
+    const phoneTask =
+      uniquePhones.length === 0
+        ? Promise.resolve()
+        : store.lidsForPhonesPersisted
+          ? store
+              .lidsForPhonesPersisted(uniquePhones)
+              .then(map => {
+                for (const phone of uniquePhones) lidsByPhone.set(phone, map[phone] ?? []);
+              })
+              .catch(() => undefined)
+          : Promise.all(
+              uniquePhones.map(async phone => {
+                try {
+                  const lids = (await store.findLidsForPhone?.(phone)) ?? [];
+                  lidsByPhone.set(phone, lids);
+                } catch {
+                  // The table cannot be read; fall back to the session cache.
+                }
+              }),
+            );
+
+    await Promise.all([lidTask, phoneTask]);
+    return { phonesByLid, lidsByPhone };
+  }
+
   private async persistedSpellings(ids: string[], lidIndex: Map<string, string[]>): Promise<Map<string, string[]>> {
-    // Each chat's lookup is its own, so they run at once; the answers keep the order of the chats.
-    const found = await Promise.all(
-      ids.map(async (id): Promise<string[]> => {
-        const parsed = parseWaId(id);
-        try {
-          if (parsed.kind === 'lid' && !this.resolveConfirmedPhone(id)) {
-            const phone = await this.lidStore?.findPhoneForLid?.(id);
-            if (phone && !this.mapsManyLids(userPart(phone))) return [`${userPart(phone)}@s.whatsapp.net`];
-          } else if (parsed.kind === 'user' && !this.chatTwins(id, lidIndex).some(k => parseWaId(k).kind === 'lid')) {
-            const lids = (await this.lidStore?.findLidsForPhone?.(parsed.userPart)) ?? [];
-            // A phone the table maps to more than one lid is no one holder's chat ({@link markDeleted}).
-            if (lids.length === 1) return lids.map(lid => `${lid}@lid`);
-          }
-        } catch {
-          // The table cannot be read; the spellings the session knows are asked for.
-        }
-        return [];
-      }),
-    );
-    return new Map(ids.flatMap((id, i) => (found[i].length ? [[id, found[i]] as const] : [])));
+    const needLidPhone: string[] = [];
+    const needPhoneLids: string[] = [];
+    for (const id of ids) {
+      const parsed = parseWaId(id);
+      if (parsed.kind === 'lid' && !this.resolveConfirmedPhone(id)) {
+        needLidPhone.push(id);
+      } else if (parsed.kind === 'user' && !this.chatTwins(id, lidIndex).some(k => parseWaId(k).kind === 'lid')) {
+        needPhoneLids.push(parsed.userPart);
+      }
+    }
+    const { phonesByLid, lidsByPhone } = await this.batchPersistedLidLookups(needLidPhone, needPhoneLids);
+    const result = new Map<string, string[]>();
+    for (const id of ids) {
+      const parsed = parseWaId(id);
+      if (parsed.kind === 'lid' && !this.resolveConfirmedPhone(id)) {
+        const phone = phonesByLid.get(parsed.userPart);
+        if (phone && !this.mapsManyLids(userPart(phone))) result.set(id, [`${userPart(phone)}@s.whatsapp.net`]);
+      } else if (parsed.kind === 'user' && !this.chatTwins(id, lidIndex).some(k => parseWaId(k).kind === 'lid')) {
+        const lids = lidsByPhone.get(parsed.userPart) ?? [];
+        // A phone the table maps to more than one lid is no one holder's chat ({@link markDeleted}).
+        if (lids.length === 1)
+          result.set(
+            id,
+            lids.map(lid => `${lid}@lid`),
+          );
+      }
+    }
+    return result;
   }
 
   /**
@@ -2248,8 +2329,26 @@ export class BaileysSessionStore {
 
   /** Write a learned lid->phone pair through to the persistent table (bare digits, fire-and-forget). */
   private persistLidMapping(lidJid: string, pnJid: string, isReported: boolean): void {
-    if (isReported) void this.lidStore?.remember(userPart(lidJid), userPart(pnJid), this.sessionId);
-    else void this.lidStore?.rememberIfUnknown?.(userPart(lidJid), userPart(pnJid), this.sessionId);
+    if (!this.lidStore) return;
+    const lid = userPart(lidJid);
+    const phone = userPart(pnJid);
+    const active = this.inFlightLidWrites.get(lid);
+    if (active && active.phone === phone && (active.isReported === isReported || active.isReported)) {
+      return;
+    }
+    const entry = { phone, isReported };
+    const pending = isReported
+      ? this.lidStore.remember(lid, phone, this.sessionId)
+      : this.lidStore.rememberIfUnknown?.(lid, phone, this.sessionId);
+    if (pending && typeof (pending as PromiseLike<unknown>).then === 'function') {
+      this.inFlightLidWrites.set(lid, entry);
+      const cleanup = (): void => {
+        if (this.inFlightLidWrites.get(lid) === entry) {
+          this.inFlightLidWrites.delete(lid);
+        }
+      };
+      void Promise.resolve(pending).then(cleanup, cleanup);
+    }
   }
 
   /**
@@ -2440,7 +2539,8 @@ export class BaileysSessionStore {
    * sends to. A non-positive/absent value means "no live timer on this message" and is left untouched (a
    * single non-ephemeral message must not clear a known timer; WhatsApp keeps stamping it while on).
    * A message no newer than the chat's last timer change (`ephemeralSettingTimestamp`, on any twin) is
-   * skipped: it carries the old timer, and a reconnect flush or history sync records it after the change.
+   * skipped: it carries the old timer, and a reconnect flush or history sync records it after the change. So is a
+   * newer one that names an older setting: its sender had not received the change yet.
    * A deleted chat has no record to carry that time, so the change time {@link applyChatTimer} kept counts too.
    */
   private recordEphemeralFromMessage(chatId: string, msg: WAMessage): void {
@@ -2456,6 +2556,10 @@ export class BaileysSessionStore {
       ]),
     );
     if (setAt > 0 && this.toUnixSeconds(msg.messageTimestamp) <= setAt) {
+      return;
+    }
+    const toldAt = this.toUnixSeconds(this.timerContext(msg.message)?.ephemeralSettingTimestamp);
+    if (toldAt > 0 && toldAt < setAt) {
       return;
     }
     this.ephemeralByChat.set(chatId, duration);
@@ -2475,26 +2579,25 @@ export class BaileysSessionStore {
     if (typeof fromInfo === 'number' && fromInfo > 0) {
       return fromInfo;
     }
-    const fromContext = this.contextExpiration(msg.message);
-    return typeof fromContext === 'number' && fromContext > 0 ? fromContext : undefined;
+    return this.timerContext(msg.message)?.expiration ?? undefined;
   }
 
-  /** Walk a message's content (unwrapping known envelopes) and return the first positive `contextInfo.expiration`. */
-  private contextExpiration(content: WAMessage['message'], depth = 0): number | undefined {
+  /** Walk a message's content (unwrapping known envelopes) and return the first `contextInfo` with a positive `expiration`. */
+  private timerContext(content: WAMessage['message'], depth = 0): proto.IContextInfo | undefined {
     if (!content || typeof content !== 'object' || depth > 4) {
       return undefined;
     }
     const nodes = content as Record<
       string,
-      { contextInfo?: { expiration?: number | null }; message?: WAMessage['message'] } | undefined
+      { contextInfo?: proto.IContextInfo; message?: WAMessage['message'] } | undefined
     >;
     for (const node of Object.values(nodes)) {
-      const exp = node?.contextInfo?.expiration;
-      if (typeof exp === 'number' && exp > 0) {
-        return exp;
+      const context = node?.contextInfo;
+      if (typeof context?.expiration === 'number' && context.expiration > 0) {
+        return context;
       }
       if (node?.message) {
-        const nested = this.contextExpiration(node.message, depth + 1);
+        const nested = this.timerContext(node.message, depth + 1);
         if (nested !== undefined) {
           return nested;
         }
@@ -2741,6 +2844,7 @@ export class BaileysSessionStore {
   /** Forget every note: the socket that held the replays is gone, and its event buffer with them. */
   dropReadEchoes(): void {
     this.readEchoes.clear();
+    this.inFlightLidWrites.clear();
   }
 
   /**
@@ -2815,7 +2919,7 @@ export class BaileysSessionStore {
    * Resolve a JID's phone digits using only reported/confirmed pairs (symmetric with `lidStore.lidsForPhone`),
    * so unreported display-only cache entries never misdirect chat twins, chat state, or deletion marks.
    */
-  private resolveConfirmedPhone(id: string): string | null {
+  resolveConfirmedPhone(id: string): string | null {
     const parsed = parseWaId(id);
     if (parsed.kind === 'user') {
       return parsed.userPart;
@@ -3160,7 +3264,9 @@ export class BaileysSessionStore {
    */
   setLinkedAt(at: number | undefined): void {
     // The deletions kept for a chat's state a late collection brings are those of the account this link synced.
-    if (at !== this.linkedAt) this.bygoneDeletions.clear();
+    if (at !== this.linkedAt) {
+      this.bygoneDeletions.clear();
+    }
     this.linkedAt = at;
   }
 
@@ -3255,25 +3361,25 @@ export class BaileysSessionStore {
     return [...twins];
   }
 
-  /** Phone digits to the lid keys this session maps to them as {@link chatTwins} finds them, raw, in one walk. */
-  private lidKeysByPhone(): Map<string, string[]> {
+  /**
+   * Project the incrementally maintained {@link lidsOfPhone} index as a Map of phone digits to lid
+   * arrays (raw when `normalize` is false, `<digits>@lid` when true), avoiding an O(N) walk over `lidToPn`.
+   */
+  private lidKeysByPhone(normalize = false): Map<string, string[]> {
     const index = new Map<string, string[]>();
-    for (const [lid, pn] of this.lidToPn.entries()) {
-      const lids = index.get(userPart(pn));
-      if (lids) lids.push(lid);
-      else index.set(userPart(pn), [lid]);
+    for (const [phone, lids] of this.lidsOfPhone) {
+      const list: string[] = [];
+      for (const lid of lids) {
+        list.push(normalize ? `${userPart(lid)}@lid` : lid);
+      }
+      index.set(phone, list);
     }
     return index;
   }
 
-  /** Phone digits to the lid JIDs this session maps to them, built once per listing. */
+  /** Phone digits to the normalized lid JIDs this session maps to them, derived from {@link lidsOfPhone}. */
   private lidsByPhone(): Map<string, string[]> {
-    const index = new Map<string, string[]>();
-    for (const [lid, pn] of [...this.lidToPn.entries()]) {
-      const phone = userPart(pn);
-      index.set(phone, [...(index.get(phone) ?? []), `${userPart(lid)}@lid`]);
-    }
-    return index;
+    return this.lidKeysByPhone(true);
   }
 
   /**

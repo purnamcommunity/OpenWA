@@ -29,6 +29,26 @@ const RELEASE_RETRY_MAX_MS = 30_000;
 /** Maximum number of involuntary lease-loss session IDs retained in memory per node. */
 export const MAX_LEASE_LOST_TRACKED = 10_000;
 
+/**
+ * Canonicalize a configured `NODE_URL` so trailing slashes or host case differences do not split an
+ * identical endpoint across comparisons or stored `pairedNodeUrl` values.
+ */
+export function normalizeNodeUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.pathname.length > 1) {
+      let end = parsed.pathname.length;
+      while (end > 1 && parsed.pathname.charCodeAt(end - 1) === 0x2f) end--;
+      if (end !== parsed.pathname.length) parsed.pathname = parsed.pathname.slice(0, end);
+    }
+    return parsed.href;
+  } catch {
+    return trimmed;
+  }
+}
+
 /** What a captured release asks before it hands a claim back; see SessionOwnershipService.release. */
 export interface CapturedReleaseChecks {
   /** Whether something runs under the claim now. */
@@ -153,6 +173,10 @@ export class SessionOwnershipService {
   private readonly lastSeenLease = new Map<string, number>();
   private readonly foreignStreak = new Map<string, number>();
   private duplicateReported = false;
+  /** Monotonic clock in ms (a seam for tests). */
+  private readonly now = (): number => performance.now();
+  /** When this process's ownership began, on {@link now}. */
+  private readonly startedAt = this.now();
 
   constructor(
     @InjectRepository(Session, 'data')
@@ -183,6 +207,16 @@ export class SessionOwnershipService {
   /** Public because the takeover sweep sizes its "this holder is really gone" cutoff against it. */
   get leaseTtlMs(): number {
     return this.configService?.get<number>('session.leaseTtlMs') ?? 60_000;
+  }
+
+  /**
+   * Whether a live lease another node id holds on `sessionId` may still be this node's own, written under the id it had
+   * before this process started (the default id is the hostname, which a container recreate changes). Only within one lease
+   * TTL of this process's start, after which every lease a stopped process wrote has lapsed, and never once this process
+   * has seen the session's lease taken.
+   */
+  mayHoldUnderPreviousId(sessionId: string): boolean {
+    return this.now() - this.startedAt < this.leaseTtlMs && !this.leaseLost.has(sessionId);
   }
 
   private get heartbeatMs(): number {
@@ -312,7 +346,10 @@ export class SessionOwnershipService {
     // The claims this one supersedes answer for it. A claim that began on a free row has no promise yet: claim()
     // registers it.
     if (own.claim) this.latestClaim.set(sessionId, own.claim);
+    const abortSuperseded = new Error('abort-superseded-claim');
     let followUp = false;
+    let wroteClaim = false;
+    let rolledBackSuperseded = false;
     let writtenExpiry: number | undefined = usePgClock ? undefined : leaseExpiresAt.getTime();
     const claimed = await this.withAdoption(async (sessions, manager) => {
       // Keep the previous owner, transition and SQL cleanup in one row-locked transaction.
@@ -341,7 +378,7 @@ export class SessionOwnershipService {
               nodeId: this.nodeId,
               claimedAt: () => `CASE WHEN "nodeId" = :me THEN "claimedAt" ELSE ${PG_NOW_UTC} END`,
               leaseExpiresAt: () => PG_EXPIRY_UTC,
-              nodeUrl: this.nodeUrl || null,
+              nodeUrl: this.nodeUrl ? normalizeNodeUrl(this.nodeUrl) : null,
             })
             .where('id = :id', { id: sessionId })
             .andWhere(`("nodeId" IS NULL OR "nodeId" = :me OR "leaseExpiresAt" < ${PG_NOW_UTC})`, {
@@ -357,7 +394,7 @@ export class SessionOwnershipService {
               nodeId: this.nodeId,
               claimedAt: () => 'CASE WHEN "nodeId" = :me THEN "claimedAt" ELSE :now END',
               leaseExpiresAt,
-              nodeUrl: this.nodeUrl || null,
+              nodeUrl: this.nodeUrl ? normalizeNodeUrl(this.nodeUrl) : null,
             })
             .where('id = :id', { id: sessionId })
             .andWhere('("nodeId" IS NULL OR "nodeId" = :me OR "leaseExpiresAt" < :now)', {
@@ -366,8 +403,15 @@ export class SessionOwnershipService {
             })
             .execute();
       const claimed = (result.affected ?? 0) > 0;
+      if (claimed) wroteClaim = true;
       if (claimed && usePgClock) {
         writtenExpiry = returnedLeaseRows(result.raw)[0]?.leaseExpiresAt;
+      }
+      const canRollbackSuperseded =
+        claimed && Boolean(manager) && !SHARED_CONNECTION_DIALECTS.has(manager!.connection.options.type);
+      if (this.claimGen.get(sessionId) !== generation && canRollbackSuperseded) {
+        rolledBackSuperseded = true;
+        throw abortSuperseded;
       }
       const foreignPrevious =
         claimed && previous?.nodeId != null && previous.nodeId !== this.nodeId && previous.leaseExpiresAt != null;
@@ -386,9 +430,16 @@ export class SessionOwnershipService {
         if (manager) await this.followAdoption(sessionId, manager);
         else followUp = true;
       }
-      if (this.claimGen.get(sessionId) !== generation) return 'superseded' as const;
+      if (this.claimGen.get(sessionId) !== generation) {
+        if (canRollbackSuperseded) {
+          rolledBackSuperseded = true;
+          throw abortSuperseded;
+        }
+        return 'superseded' as const;
+      }
       return claimed;
     }).catch(async (error: unknown) => {
+      if (error === abortSuperseded) return 'superseded' as const;
       if (this.claimGen.get(sessionId) === generation) {
         if (this.owned.has(sessionId)) await this.renew();
         else this.claimGen.delete(sessionId);
@@ -396,7 +447,24 @@ export class SessionOwnershipService {
       throw error;
     });
     if (claimed === 'superseded' || this.claimGen.get(sessionId) !== generation) {
-      if (followUp) void this.followAdoption(sessionId);
+      if (followUp && !rolledBackSuperseded) void this.followAdoption(sessionId);
+      if (
+        wroteClaim &&
+        !rolledBackSuperseded &&
+        !this.owned.has(sessionId) &&
+        !this.claimGen.has(sessionId) &&
+        !this.releasing.has(sessionId)
+      ) {
+        const clearOrphan = this.sessions
+          .createQueryBuilder()
+          .update(Session)
+          .set({ nodeId: null, claimedAt: null, leaseExpiresAt: null, nodeUrl: null })
+          .where('id = :id', { id: sessionId })
+          .andWhere('"nodeId" = :me', { me: this.nodeId })
+          .execute()
+          .catch(() => undefined);
+        await this.whileReleasing([sessionId], clearOrphan);
+      }
       return 'superseded';
     }
     if (claimed) {
@@ -520,35 +588,59 @@ export class SessionOwnershipService {
     if (!ownsClaim()) return 'done';
     const dataSource = this.sessions.manager.connection;
     if (!(await awaitNoOpenTransaction(dataSource))) throw new Error('Another database transaction stayed open');
+    const abortRelease = new Error('abort-captured-release');
     let restoring = false;
-    await dataSource.transaction(async manager => {
-      // A restore puts the row back with the claim it read, so a release beside one could miss that row. Asked before
-      // `inUse`: what runs under the claim may fail on the restore, handing nothing back, so a try follows it.
-      if (!(await this.shareRestore(manager))) {
-        restoring = true;
-        return;
-      }
-      // A delete releases only its captured ownership, even when a peer's newer lease has expired.
-      const { affected } = await manager
-        .createQueryBuilder()
-        .update(Session)
-        .set({ nodeId: this.nodeId, updatedAt: () => '"updatedAt"' })
-        .where({ id: sessionId, nodeId: this.nodeId })
-        .execute();
-      // Check after the lock: a same-node start may have completed while this statement waited.
-      if (!ownsClaim() || inUse()) return;
-      if (affected === 1) {
-        await manager.update(
-          Session,
-          { id: sessionId, nodeId: this.nodeId },
-          { nodeId: null, claimedAt: null, leaseExpiresAt: null, nodeUrl: null },
-        );
-      }
-      if (ownsClaim() && !inUse()) {
+    let clearedMemory = false;
+    let clearedGen: number | undefined;
+    let clearedOwned = false;
+    try {
+      await dataSource.transaction(async manager => {
+        // A restore puts the row back with the claim it read, so a release beside one could miss that row. Asked before
+        // `inUse`: what runs under the claim may fail on the restore, handing nothing back, so a try follows it.
+        if (!(await this.shareRestore(manager))) {
+          restoring = true;
+          return;
+        }
+        // A delete releases only its captured ownership, even when a peer's newer lease has expired.
+        const { affected } = await manager
+          .createQueryBuilder()
+          .update(Session)
+          .set({ nodeId: this.nodeId, updatedAt: () => '"updatedAt"' })
+          .where({ id: sessionId, nodeId: this.nodeId })
+          .execute();
+        // Check after the lock: a same-node start may have completed while this statement waited.
+        if (!ownsClaim() || inUse()) {
+          return;
+        }
+        if (affected === 1) {
+          await manager.update(
+            Session,
+            { id: sessionId, nodeId: this.nodeId },
+            { nodeId: null, claimedAt: null, leaseExpiresAt: null, nodeUrl: null },
+          );
+          // If another same-node operation claimed inUse() or superseded the claim while the UPDATE awaited
+          // the database, roll back the transaction so nodeId = NULL is never committed while in-memory state stays owned.
+          if (!ownsClaim() || inUse()) {
+            throw abortRelease;
+          }
+        }
+        // Clear in-memory ownership synchronously before COMMIT begins so operations arriving during COMMIT
+        // neither inherit phantom ownership on abort nor re-enter renew() under the retired generation.
+        clearedMemory = true;
+        clearedGen = this.claimGen.get(sessionId);
+        clearedOwned = this.owned.has(sessionId);
         this.owned.delete(sessionId);
         this.claimGen.delete(sessionId);
+      });
+    } catch (error) {
+      if (error !== abortRelease) {
+        if (clearedMemory && !this.claimGen.has(sessionId) && !this.owned.has(sessionId)) {
+          if (clearedOwned) this.owned.add(sessionId);
+          if (clearedGen !== undefined) this.claimGen.set(sessionId, clearedGen);
+        }
+        throw error;
       }
-    });
+    }
     return restoring ? 'later' : 'done';
   }
 
@@ -1035,8 +1127,9 @@ export class SessionOwnershipService {
   async findLiveOwner(
     sessionId: string,
   ): Promise<Pick<Session, 'id' | 'nodeId' | 'nodeUrl' | 'leaseExpiresAt'> | null> {
+    let owner: Pick<Session, 'id' | 'nodeId' | 'nodeUrl' | 'leaseExpiresAt'> | null;
     if (this.isPostgres) {
-      return this.sessions.findOne({
+      owner = await this.sessions.findOne({
         where: {
           id: sessionId,
           nodeId: Not(IsNull()),
@@ -1044,13 +1137,17 @@ export class SessionOwnershipService {
         },
         select: { id: true, nodeId: true, nodeUrl: true, leaseExpiresAt: true },
       });
+    } else {
+      owner = await this.sessions.findOne({
+        where: { id: sessionId },
+        select: { id: true, nodeId: true, nodeUrl: true, leaseExpiresAt: true },
+      });
+      if (!owner?.nodeId || owner.leaseExpiresAt == null || owner.leaseExpiresAt <= new Date()) {
+        return null;
+      }
     }
-    const owner = await this.sessions.findOne({
-      where: { id: sessionId },
-      select: { id: true, nodeId: true, nodeUrl: true, leaseExpiresAt: true },
-    });
-    if (!owner?.nodeId || owner.leaseExpiresAt == null || owner.leaseExpiresAt <= new Date()) {
-      return null;
+    if (owner?.nodeUrl) {
+      owner.nodeUrl = normalizeNodeUrl(owner.nodeUrl);
     }
     return owner;
   }
@@ -1059,13 +1156,31 @@ export class SessionOwnershipService {
    * Look up which node holds a session's stored auth credentials, used to route stopped/unowned
    * start and delete requests to the pairing node's volume.
    */
-  async findPairedNode(sessionId: string): Promise<Pick<Session, 'id' | 'pairedNodeId' | 'pairedNodeUrl'> | null> {
+  async findPairedNode(
+    sessionId: string,
+  ): Promise<Pick<
+    Session,
+    'id' | 'pairedNodeId' | 'pairedNodeUrl' | 'pairedCredential' | 'pairedCredentialAt' | 'connectedAt'
+  > | null> {
     const row = await this.sessions.findOne({
       where: { id: sessionId, phone: Not(IsNull()) },
-      select: { id: true, pairedNodeId: true, pairedNodeUrl: true },
+      select: {
+        id: true,
+        pairedNodeId: true,
+        pairedNodeUrl: true,
+        pairedCredential: true,
+        pairedCredentialAt: true,
+        connectedAt: true,
+      },
     });
     if (!row?.pairedNodeId) return null;
+    if (row.pairedNodeUrl) row.pairedNodeUrl = normalizeNodeUrl(row.pairedNodeUrl);
     return row;
+  }
+
+  /** Whether a linked row's credentials are this node's to hold. Without NODE_URL no peer can hold them. */
+  ownsPairing(row: Pick<Session, 'pairedNodeId'>): boolean {
+    return !this.nodeUrl || row.pairedNodeId === this.nodeId;
   }
 
   /**

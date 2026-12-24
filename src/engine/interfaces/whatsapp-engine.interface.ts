@@ -86,8 +86,8 @@ export interface MediaInput extends Quotable {
   mimetype: string;
   data: Buffer | string; // Buffer or base64 or URL
   /**
-   * Caller-supplied filename wins. A document falls back to 'file' when omitted (wwebjs first derives the URL
-   * basename), except a whatsapp-web.js document to a status or broadcast list, which goes out without one.
+   * Caller-supplied filename wins. A document without one takes the last part of its URL's path, else 'file',
+   * except a whatsapp-web.js document to a status or broadcast list, which has no 'file' to fall back to.
    * Image/video/audio sends carry no filename.
    */
   filename?: string;
@@ -247,8 +247,9 @@ export interface IncomingMessage {
    */
   album?: { id: string; index?: number };
   /**
-   * Set on an HD copy of a photo or video: the id of the standard-quality message it copies, which arrives as a
-   * message of its own. A consumer that wants each picture once skips a message that carries it. Baileys only.
+   * Set on a copy of a photo or video, in HD, in another encoding or in the original quality: the id of the message it
+   * copies, which arrives as a message of its own. A consumer that wants each picture once skips a message that carries
+   * it.
    */
   hdCopyOf?: string;
   /**
@@ -1298,12 +1299,20 @@ export interface EngineEventCallbacks {
   onMessageEdited?: (message: EditedMessage) => void;
   /**
    * Fired for a message the engine could not read because the stored message it needs (the secret an encrypted edit,
-   * reaction, poll vote or RSVP is read with) could not be read: the store failed, not answered that it holds none.
-   * `raw` is the message as the engine keeps it, for the session to keep and hand back once the store answers, through
-   * the engine's InboundRedelivery (inbound-redelivery.ts). Fired after a stop, a replaced connection or a destroy
-   * overtook the read too, as they leave the account linked; not for one an unlink overtook. Baileys only.
+   * reaction, poll vote or RSVP is read with) could not be read: the store failed, not answered that it holds none, or
+   * because a teardown (stop, shutdown, terminal close, or unacknowledged logout) cut processing short while the account
+   * remained linked. `raw` is the message as the engine keeps it, for the session to keep and hand back once ready,
+   * through the engine's InboundRedelivery (inbound-redelivery.ts). `account` carries the user part of the linked
+   * number when known, and `teardown` is set when a teardown cut the message short. Not fired after an unlink.
+   * Baileys only.
    */
-  onInboundUnreadable?: (kept: { messageId: string; raw: string; targetId?: string }) => void;
+  onInboundUnreadable?: (kept: {
+    messageId: string;
+    raw: string;
+    targetId?: string;
+    account?: string;
+    teardown?: true;
+  }) => void;
   /**
    * Whether the session keeps a message that changes `targetId` (see onInboundUnreadable): a later edit, reaction,
    * poll vote or RSVP of that message is kept behind it, so the older one, handed back later, does not undo it.

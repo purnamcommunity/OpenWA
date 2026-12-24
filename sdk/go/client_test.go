@@ -61,8 +61,61 @@ func TestNewValidation(t *testing.T) {
 	if _, err := New("", "key"); err == nil {
 		t.Fatal("expected error for empty baseURL")
 	}
+	if _, err := New("   \n\t", "key"); err == nil {
+		t.Fatal("expected error for whitespace-only baseURL")
+	}
 	if _, err := New("https://x", ""); err == nil {
 		t.Fatal("expected error for empty apiKey")
+	}
+}
+
+func TestNewRefusesBaseURLWithoutHostOrUnparseableWithoutRepeatingIt(t *testing.T) {
+	badURLs := []string{
+		"//h.example",
+		"https:/h.invalid",
+		`https:\h`,
+		`https:\\u:SECRET@h.invalid`,
+		`https://u:SE\CRET@h.invalid`,
+		"https://u:SE/CRET@h.invalid",
+		"https://:8080",
+		"http://my host:2785",
+		"unix:/run/gw.sock",
+		"file:///etc/passwd",
+		"mailto:a@b.com",
+	}
+	for _, raw := range badURLs {
+		lg := &capturingLogger{}
+		_, err := New(raw, "owa_k1_test", WithLogger(lg))
+		if err == nil {
+			t.Fatalf("expected error for invalid baseURL %q", raw)
+		}
+		if !strings.Contains(err.Error(), "must be an absolute URL with a host") {
+			t.Fatalf("unexpected error message for %q: %v", raw, err)
+		}
+		for _, secret := range []string{"SECRET", "CRET", "u:", "h.invalid", "h.example", "8080", "my host", "gw.sock", "passwd", "a@b.com"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error for %q echoed %q: %v", raw, secret, err)
+			}
+		}
+		if len(lg.msgs) != 0 {
+			t.Fatalf("expected no logger output when refusing %q, got %v", raw, lg.msgs)
+		}
+	}
+
+	rt := &recordTransport{status: 200, body: `{"valid":true}`}
+	for _, good := range []string{
+		" https://gw.example \n",
+		"http://localhost:2785/openwa",
+		"https://u:p@gw.example",
+		"HTTP://openwa:2785",
+	} {
+		c, err := New(good, "owa_k1_test", WithTransport(rt), WithInsecureHTTP())
+		if err != nil {
+			t.Fatalf("expected valid baseURL %q to construct: %v", good, err)
+		}
+		if strings.HasPrefix(c.baseURL, " ") || strings.HasSuffix(c.baseURL, "\n") || strings.HasSuffix(c.baseURL, " ") {
+			t.Fatalf("expected trimmed baseURL for %q, got %q", good, c.baseURL)
+		}
 	}
 }
 
@@ -82,13 +135,25 @@ func TestNewTrimsTheKeyAndRefusesAControlCharacterWithoutRepeatingIt(t *testing.
 	if _, err := New("https://x", "correct horse battery"); err != nil {
 		t.Fatalf("a key with an inner space: %v", err)
 	}
-	for _, bad := range []string{"owa_k1_se\ncret", "owa_k1_se\x00cret", "owa_k1_se\x7fcret"} {
-		_, err := New("https://x", bad)
+	for _, tc := range []struct {
+		bad    string
+		leaked string
+	}{
+		{"owa_k1_se\ncret", "cret"},
+		{"owa_k1_se\x00cret", "cret"},
+		{"owa_k1_se\x7fcret", "cret"},
+		{"key\t1", "key"},
+		{"key\u00e9", "key"},
+	} {
+		_, err := New("https://x", tc.bad)
 		if err == nil {
-			t.Fatalf("expected an error for %q", bad)
+			t.Fatalf("expected an error for %q", tc.bad)
 		}
-		if strings.Contains(err.Error(), "cret") {
-			t.Fatalf("the error repeats the key: %v", err)
+		if !strings.Contains(err.Error(), "apiKey") {
+			t.Fatalf("expected error to name apiKey for %q, got: %v", tc.bad, err)
+		}
+		if strings.Contains(err.Error(), tc.leaked) || strings.Contains(err.Error(), tc.bad) {
+			t.Fatalf("the error repeats the key for %q: %v", tc.bad, err)
 		}
 	}
 }
@@ -328,10 +393,10 @@ func TestAPIErrorCodeRetryAfterAndHeader(t *testing.T) {
 	}
 
 	// Send pacing puts its wait in the body; a header must not shorten it.
-	pacing := `{"statusCode":429,"error":"Too Many Requests","message":"Daily send cap reached","code":"SEND_PACING_LIMITED","retryAfterSeconds":34521}`
+	pacing := `{"statusCode":429,"error":"Too Many Requests","message":"Daily send cap reached","code":"SEND_PACING_LIMITED","reason":"daily_cap","retryAfterSeconds":34521}`
 	for _, h := range []http.Header{nil, {"Retry-After": {"1"}}} {
 		e := fail(429, pacing, h)
-		if e.Code != "SEND_PACING_LIMITED" || e.RetryAfter != 34521*time.Second {
+		if e.Code != "SEND_PACING_LIMITED" || e.Reason != "daily_cap" || e.RetryAfter != 34521*time.Second {
 			t.Fatalf("pacing with header %v = %+v", h, e)
 		}
 	}
@@ -349,7 +414,7 @@ func TestAPIErrorCodeRetryAfterAndHeader(t *testing.T) {
 	if e := fail(502, `{"statusCode":502,"message":"x","code":"SESSION_LOGOUT_INCOMPLETE"}`, nil); e.Code != "SESSION_LOGOUT_INCOMPLETE" {
 		t.Fatalf("Code = %q", e.Code)
 	}
-	if e := fail(500, "oops", nil); e.Code != "" || e.RetryAfter != 0 {
+	if e := fail(500, "oops", nil); e.Code != "" || e.Reason != "" || e.RetryAfter != 0 {
 		t.Fatalf("plain-text error = %+v", e)
 	}
 }
@@ -516,10 +581,19 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 		status     int
 		retryAfter string
 		key        string
+		do         func(ctx context.Context, c *Client) error
 	}{
-		{"429", 429, "", ""},
-		{"503 keyed send", 503, "", "order-1"},
-		{"503 with Retry-After", 503, "0", ""},
+		{"429", 429, "", "", nil},
+		{"503 keyed send", 503, "", "order-1", nil},
+		{"503 keyed status", 503, "", "order-1", func(ctx context.Context, c *Client) error {
+			_, err := c.Status.SendText(ctx, "s1", SendTextStatusRequest{Text: "y"})
+			return err
+		}},
+		{"503 keyed group create", 503, "", "order-1", func(ctx context.Context, c *Client) error {
+			_, err := c.Groups.Create(ctx, "s1", CreateGroupRequest{Name: "Ops", Participants: []string{"x"}})
+			return err
+		}},
+		{"503 with Retry-After", 503, "0", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &statusTransport{status: tc.status, retryAfter: tc.retryAfter}
@@ -532,7 +606,12 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 				ctx = WithIdempotencyKey(ctx, tc.key)
 			}
 
-			_, err := c.Messages.SendText(ctx, "s1", SendTextRequest{ChatID: "x", Text: "y"})
+			var err error
+			if tc.do != nil {
+				err = tc.do(ctx, c)
+			} else {
+				_, err = c.Messages.SendText(ctx, "s1", SendTextRequest{ChatID: "x", Text: "y"})
+			}
 			if err == nil {
 				t.Fatal("expected an error")
 			}
@@ -546,8 +625,8 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 // A 503 can answer a write WhatsApp did not confirm (a Baileys send or status
 // post whose query timed out with code 408), so the message may have gone out.
 // Without an Idempotency-Key the gateway cannot tell a replay from a new send,
-// so the POST is issued once. A status post and a route outside the keyed sends
-// carry no header even when the context holds a key.
+// so the POST is issued once. A route outside the keyed sends/status/groups
+// carries no header even when the context holds a key.
 func TestRetryDoesNotReplayPostOn503WithoutIdempotencyKey(t *testing.T) {
 	keyed := WithIdempotencyKey(context.Background(), "order-1")
 	for _, tc := range []struct {
@@ -558,12 +637,16 @@ func TestRetryDoesNotReplayPostOn503WithoutIdempotencyKey(t *testing.T) {
 			_, err := c.Messages.SendText(context.Background(), "s1", SendTextRequest{ChatID: "x", Text: "y"})
 			return err
 		}},
-		{"status post", func(c *Client) error {
-			_, err := c.Status.SendText(keyed, "s1", SendTextStatusRequest{Text: "y"})
+		{"status post without a key", func(c *Client) error {
+			_, err := c.Status.SendText(context.Background(), "s1", SendTextStatusRequest{Text: "y"})
+			return err
+		}},
+		{"group create without a key", func(c *Client) error {
+			_, err := c.Groups.Create(context.Background(), "s1", CreateGroupRequest{Name: "Ops", Participants: []string{"x"}})
 			return err
 		}},
 		{"do on another route", func(c *Client) error {
-			return c.Do(keyed, "POST", "/api/sessions/s1/groups", nil, map[string]string{}, nil)
+			return c.Do(keyed, "POST", "/api/sessions/s1/groups/join", nil, map[string]string{}, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1768,6 +1851,9 @@ func TestUpdateSessionConfigEmitsThreeStates(t *testing.T) {
 		{"clear wins over a value", UpdateSessionConfigRequest{MaxReconnectAttempts: Ptr(5), ClearMaxReconnectAttempts: true}, `{"maxReconnectAttempts":null}`},
 		{"a link preview default is sent", UpdateSessionConfigRequest{LinkPreview: Ptr(false)}, `{"linkPreview":false}`},
 		{"clearing the link preview sends null", UpdateSessionConfigRequest{ClearLinkPreview: true}, `{"linkPreview":null}`},
+		{"quiet hours are sent", UpdateSessionConfigRequest{QuietHours: &QuietHoursSetting{Start: 22, End: 7}}, `{"quietHours":{"start":22,"end":7}}`},
+		{"disabling quiet hours sends false", UpdateSessionConfigRequest{DisableQuietHours: true}, `{"quietHours":false}`},
+		{"clearing quiet hours sends null and wins", UpdateSessionConfigRequest{ClearQuietHours: true, DisableQuietHours: true}, `{"quietHours":null}`},
 	}
 	for _, c := range cases {
 		b, err := json.Marshal(c.req)
@@ -1777,6 +1863,31 @@ func TestUpdateSessionConfigEmitsThreeStates(t *testing.T) {
 		if string(b) != c.want {
 			t.Fatalf("%s: got %s, want %s", c.name, b, c.want)
 		}
+	}
+}
+
+// QuietHours is a union kept raw behind a pointer: null is nil, and the struct stays comparable with ==.
+func TestSessionConfigQuietHours(t *testing.T) {
+	for body, want := range map[string]string{
+		`{"quietHours":null}`:                 "",
+		`{}`:                                  "",
+		`{"quietHours":false}`:                `false`,
+		`{"quietHours":{"start":22,"end":7}}`: `{"start":22,"end":7}`,
+	} {
+		var cfg SessionConfig
+		if err := json.Unmarshal([]byte(body), &cfg); err != nil {
+			t.Fatalf("%s: %v", body, err)
+		}
+		got := ""
+		if cfg.QuietHours != nil {
+			got = string(*cfg.QuietHours)
+		}
+		if got != want {
+			t.Fatalf("%s: got %q, want %q", body, got, want)
+		}
+	}
+	if (SessionConfig{}) != (SessionConfig{}) {
+		t.Fatal("two zero configs differ")
 	}
 }
 

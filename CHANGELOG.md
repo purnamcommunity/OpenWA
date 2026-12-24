@@ -7,8 +7,263 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.5] - 2026-12-23
+
+### Fixed
+
+- whatsapp-web.js: a business message that WhatsApp withholds from linked devices, such as a one-time passcode, arrives as
+  type `masked` with an empty body, as on Baileys. It was dropped.
+- whatsapp-web.js: a round video note arrives as type `video`, as on Baileys. It was `unknown`, and `text` in the status
+  feed.
+- whatsapp-web.js: an instant photo or video, which disappears within a day, arrives as type `image` or `video`. It was
+  `unknown`.
+- whatsapp-web.js: the answer to a native-flow prompt and the greeting of a Click-to-WhatsApp ad arrive as type `text`
+  instead of `unknown`. Rows earlier releases stored as `unknown` keep that type.
+- The answer to a business's request to call, which WhatsApp Web shows nowhere, is no longer delivered as a message. It
+  was a `text` on Baileys, and `unknown` on whatsapp-web.js when it carried a text.
+- whatsapp-web.js: `mentionedIds` in the chat history lists ids, as documented. It listed objects of the library.
+- whatsapp-web.js: the `businessOwnerJid` of a shared product ends in `@c.us`, as on Baileys and as documented. It ended
+  in `@s.whatsapp.net`.
+- Stopping a gateway with ten or more plugins enabled no longer logs a Node.js warning about a possible memory leak.
+  Nothing leaked.
+
+### Documentation
+
+- The `503` of a reaction to a channel post no longer names an earlier change of the post as a cause: only an edit or a
+  deletion waits for one.
+
+## [0.41.4] - 2026-12-23
+
+### Fixed
+
+- An ingress route with the `standard-webhooks` scheme accepts every signature of a list joined with a comma and a
+  space, as Supabase Auth sends it while its hook secret is rotated. The first one was refused with `401`.
+- Send pacing: a plugin's answer to someone who wrote first is no longer counted as a new conversation, nor refused by
+  `SEND_PACING_COLD_DAILY_CAP`, when it is sent before the message it answers is stored.
+- Baileys: a document sent by URL without a `filename` arrives under the name in the URL, as on whatsapp-web.js. It
+  arrived as `file`, without an extension, which is what every document sent by a plugin was called.
+- Plugins: `ctx.storage.get` and `ctx.storage.list` reject when the storage cannot be read, as `set` and `delete` do. They
+  answered "no value" and "no keys", so a plugin could write over data it had only failed to read.
+- whatsapp-web.js: a send whose session disconnected before its second attempt, for a contact WhatsApp moved to a
+  privacy id, answers that the message may or may not have been sent. It said only that the session is not connected, so
+  the dashboard did not advise to check the chat before sending it again.
+- Plugin config: two rows of a list with a secret column that are swapped and both edited in one save are saved without
+  their secrets, to be entered again, instead of with each other's. The form of the dashboard cannot reorder rows; an API
+  client or a plugin's own editor can.
+- Dashboard: a plugin whose settings title or description is not text no longer takes down the Plugins page when its
+  settings open, nor does a catalog entry whose translated name or description is not text. The text is left out.
+
+### Documentation
+
+- The API schema of the mark-read route says which message gets a receipt without `messageIds` after a restart: the
+  newest received one the gateway stored.
+- State that a document which arrives without a caption has its file name as `body` on whatsapp-web.js and an empty one on
+  Baileys.
+
+### Dependencies
+
+- Update `es-toolkit` to 1.53.1 in the dashboard, which fixes a code injection in its `template` function
+  ([GHSA-mc5p-3gj7-h877](https://github.com/advisories/GHSA-mc5p-3gj7-h877)), and `semver` to 6.3.2 in the build
+  tools. The dashboard does not use `template`, and the 0.41.3 image does not hold it.
+
+## [0.41.3] - 2026-12-23
+
+### Added
+
+- Send pacing: opt-in quiet hours. `SEND_QUIET_HOURS` (e.g. `22-7`) with `SEND_QUIET_HOURS_TZ`, or a session's own `config.quietHours` (`false` opts out), refuses every send inside the window, and creating a group or adding participants to one, with `429 SEND_PACING_LIMITED` and `retryAfterSeconds` until it ends, independently of `SEND_PACING_ENABLED`. Thanks @7odaifa-ab.
+- Send pacing: a `429 SEND_PACING_LIMITED` names the rule that refused in `reason` (`daily_cap`, `cold_daily_cap`, `breaker_open` or `quiet_hours`), and a bulk message refused by pacing keeps `reason` and `retryAfterSeconds` in its result's `error`. The five SDKs expose `reason` on their API errors, and MCP tool errors carry it ([#2389](https://github.com/rmyndharis/OpenWA/issues/2389)). Thanks @7odaifa-ab.
+
+### Changed
+
+- On Baileys, a reaction to a channel post waits for WhatsApp's acknowledgement, and answers `403` when it is
+  refused and `503` when it is not confirmed.
+
+### Fixed
+
+- On Baileys, the catalog routes and `send-product` read the account's own catalog over the API WhatsApp Web uses
+  (`graph.facebook.com`): WhatsApp no longer answers the query they sent.
+- On Baileys, a scheduled message is reported with its content at its scheduled time, also after a restart, instead
+  of as an `unknown` message when it was scheduled.
+- On Baileys, spoiler, group mention, question, question reply and bot messages, animated stickers, channel posts that
+  were scheduled or show their admin, and polls of the newest kind, are reported as what they hold instead of as
+  `unknown`.
+- On Baileys, a group call is reported by `call.received` alone, no longer by an empty `unknown` message as well.
+- On Baileys, key traffic, a chat's sharing setting, an option added to a poll and the notice that a status was shared
+  on are no longer reported as empty `unknown` messages, nor counted as unread.
+- On Baileys, a request for a bot's greeting no longer leaves the chat unread.
+- On Baileys, the debug log names what a message reported as `unknown` holds, as it does on whatsapp-web.js.
+- On whatsapp-web.js, a message that WhatsApp Web cannot read and hides is no longer reported as an empty `unknown` one.
+- A status video that a phone sends in two encodings is stored and announced once instead of twice.
+- `hdCopyOf` also marks a copy of a photo or video in another encoding or in the original quality, and whatsapp-web.js
+  sets it too, so the dashboard shows an HD photo once on either engine. The five SDKs type it in the chat history.
+- On Baileys, forwarding a message the gateway holds no readable content of answers `400` instead of `500`.
+- On Baileys, RSVPs that arrive together with their event, as after a disconnect, are reported.
+- On Baileys, a disappearing timer that was switched off no longer comes back from a message its sender wrote before
+  learning of the change.
+- On Baileys, the `from` of a call event is the caller as WhatsApp names them on the call: their phone number when
+  WhatsApp has reported it to the session, else an `@lid`. The number given with a call is learned once WhatsApp
+  confirms it, so the caller's next call carries it, and a call's outcome carries the `from` of its `call.received`.
+- On Baileys, phone and LID pairs that an earlier version stored without a report from WhatsApp are deleted once, and
+  asked for again when a send or a lookup needs them.
+- A send retried with an `Idempotency-Key` first used on 0.40.0 or older replays the stored answer instead of
+  sending the message again.
+- PostgreSQL: the upgrade step that drops `IDX_messages_createdAt` gives up after 10 seconds of waiting for a lock,
+  instead of holding up every query on `messages` on the nodes still serving. A start tries ten times.
+- The conversation mappings of a deleted session or plugin instance are kept for `INGRESS_RETENTION_DAYS` from the
+  deletion, instead of being pruned at once when they had not changed for that long.
+- A force-kill, a reconnect or an engine failure no longer drops a message the engine had already handed over; each
+  waits up to 3 seconds for it to be stored, and a start that follows an engine failure waits with it.
+- A restore no longer leaves messages, queued webhook deliveries, batches or statuses of a session created while it
+  ran and removed by it, nor a chat state a removed session was still writing.
+- PostgreSQL: a restore no longer fails when a running session, a retention run or a handover writes the same rows
+  meanwhile, nor do a handover, the daily prune and the deletion of a plugin or plugin instance fail each other.
+- An automation reply that send pacing refuses no longer starts the rule's cooldown.
+- An automation rule with no cooldown answers a photo or video that arrives with an HD copy once instead of twice.
+- `migrate:main-to-postgres` no longer reports a revoked or expired key that only the target holds as drift.
+- The container instructions run `migrate-main-sqlite-to-postgres.js` directly, because `node --run` turned its exit
+  code `2` for drift into `1`.
+- `backup.sh` and `restore.sh` trim spaces around path settings, as the application does.
+- `backup.sh` and `restore.sh` stage in `/tmp`, with a warning, when the default place cannot hold symbolic links;
+  `backup.sh` also does when `BACKUP_DIR` lies inside a directory it archives.
+- Helm: `service.port` can be given as a string again, for example with `--set-string` (chart `0.1.51`).
+- Dashboard: a bulk send retried after an unknown outcome keeps its batch ID when the retry is refused.
+- Dashboard: a send answered with a `409` that says the message may or may not have been sent is shown as uncertain,
+  not as failed.
+- On Baileys, a message that cannot be read and cannot be kept for another attempt is logged as a warning.
+- The boot refusal of a placeholder `API_KEY_PEPPER` says that changing it invalidates every stored API key.
+
+### Documentation
+
+- Upgrading to 0.41.0 or later: `docs/14` covers the order of the rolling upgrade from 0.39.x with
+  `SESSION_PROXY_SECRET` set, the chart keys that are now refused, and the cost of replacing a placeholder pepper.
+- Correct the memory figures of an idle or light `whatsapp-web.js` session and the wording of the Baileys one.
+
+### Dependencies
+
+- Update `@whiskeysockets/baileys` to 7.2.4, which no longer learns the phone number behind a LID from a call
+  offer ([GHSA-gr39-hf76-ppfv](https://github.com/WhiskeySockets/Baileys/security/advisories/GHSA-gr39-hf76-ppfv)).
+- Declare `music-metadata`, which reads the duration of an audio file and is no longer installed by Baileys.
+- Update `@aws-sdk/client-s3` to 3.1193.0, `@modelcontextprotocol/sdk` to 1.32.3, the NestJS packages to
+  11.2.14, `bullmq` to 6.7.16 and `ioredis` to 6.2.0 in the gateway.
+- Update `@tanstack/react-query` to 5.108.9, `i18next` to 27.2.15, `i18next-browser-languagedetector` to
+  8.3.2, `lucide-react` to 1.94.0, `react-router-dom` to 7.18.8 and `yet-another-react-lightbox` to 3.33.2
+  in the dashboard bundle.
+- Update `vite` to 8.4.4 and `jsdom` to 31.3.0 in the dashboard, `eslint` to 10.17.0, `prettier` to 3.10.3
+  and `typescript-eslint` to 8.76.0 in both, and `typescript` to 7.1.2 in the JavaScript SDK; these are
+  build, lint and test tools.
+- Update the pinned digest of the `postgres` 16-alpine image in the bundled Compose file and the built-in
+  database container.
+- Image (amd64): update Chrome for Testing from 159.0.8154.107 to 159.0.8154.112. Both architectures use the
+  current `node:22-slim` base image.
+
+## [0.41.2] - 2026-12-20
+
+### Fixed
+
+- Database (PostgreSQL): double-quote `"sessionId"`, `"createdAt"`, and `"id"` in `BaileysMessageStoreService.enforceLimit()` so message-store eviction works on PostgreSQL instead of failing with `42703` once a session exceeds `BAILEYS_MESSAGE_STORE_LIMIT`.
+- Database (PostgreSQL): prefer configured `options.schema` over `current_schema()` in `pg-schema-ddl`, schema-qualify raw DDL and `information_schema.columns` probes in `migrations-main/*` and recent data migrations, and schema-qualify `messages`, `openwa_unaccent`, and `idx_messages_body_trgm` in `BuiltInFtsProvider` alongside `MessageService`, `postgres-restore-lock`, `InfraDataService` post-restore migration helpers, `PluginInstanceService`, `main-connection`, and `migrate-main-sqlite-to-postgres` so custom-schema deployments do not depend on `search_path`.
+- Sessions (HA): clear in-memory ownership synchronously before `COMMIT` in `SessionOwnershipService.releaseCaptured()` (restoring on `COMMIT` failure if unclaimed) so concurrent same-node starts or deletes arriving during `COMMIT` neither keep phantom ownership nor fail on a retired generation, and roll back or clean up superseded `claimOnce()` writes so cancelled claims never orphan a live lease.
+- Webhooks & Integrations: filter `claimedAt` in `IngressReconcilerService.ensureDeadLetterRow()` so an actively claimed redrive row never suppresses writing a replacement dead letter, settle rebuilt preflight refusals and completed terminal-failure webhook queue jobs (`stopLostCopy` / rebuilt preflight refusal) as `'failed'` instead of `'dispatched'`, re-check unwritten copy state across async awaits in `WebhookOutboxService.changeUnwrittenForMessage()`, and serialize `PluginInstanceService.regenerateSecret()` on the per-plugin mutation chain.
+- Infra import/export: guard `rollbackTransaction()` and `release()` during `InfraDataService.importData()` failure handling so secondary cleanup errors cannot mask the root failure, stop and forget sessions created between the pre-transaction read and `DELETE FROM sessions`, and parse `message_batches.created_at` in UTC without truncating PostgreSQL milliseconds.
+- SDK docs: fix PHP (`status->...`, `groups->create`) and Java (`status.send...`, `groups.create`) property syntax in send-idempotency examples and align the OpenWA `0.40.0` server-version note across JavaScript, Python, Java, and PHP SDK READMEs.
+
+## [0.41.1] - 2026-12-20
+
+### Fixed
+
+- Sessions (HA): clear `proofInFlight` on peer-proof invalidation and track invalidation on active probe records rather than an LRU-evictable epoch map, so invalidated in-flight probes re-verify once (or fail closed with `503`) instead of forwarding credentials on a stale proof.
+- Database (PostgreSQL): schema-qualify raw `api_keys` and `lid_mappings` subqueries in `AuthService` and `MessageMutationProjector` with `qualifyPgTable` so custom-schema deployments do not depend on `search_path`.
+
+## [0.41.0] - 2026-12-20
+
 ### Upgrade notes (behavior changes)
 
+- Config (HA): boot validation now rejects `NODE_URL` values containing a query string (`?`) or fragment (`#`).
+- Main database: `migrate:main-to-postgres` now exits 2 on any target drift across `api_keys`, `plugin_registry` (including removed config keys), and `plugin_kv` (including target-only rows), and skips unparseable non-empty `expiresAt` values instead of writing `NULL`.
+- Webhooks: `POST /api/webhooks/delivery-failures/redrive` now returns `403 Forbidden` when the requested `sessionId` is outside the calling key's `allowedSessions` instead of `200 OK` with zero counts, and returns `503 Service Unavailable` when the per-session redrive queue is saturated.
+- Sessions (HA): with `SESSION_PROXY_SECRET` set, live-owner cross-node session forwarding now verifies peer cluster membership via `GET /api/health/live` challenge/proof before relaying caller credentials (cached for 20 seconds per peer, invalidated on transport, 5xx, `401`, `409`, or `421` responses, and failing closed with `503` without local fallback). Upgrade every node to `>= 0.40.0` before enabling `SESSION_PROXY_SECRET`; if it is already set on `0.39.x`, upgrade every node to `0.40.x` first, or requests for a session a `0.39.x` node runs answer `503` until that node is upgraded. Continue using unique per-node DNS (`NODE_URL`) plus mTLS or an isolated private network. During a rolling upgrade from `0.40.0` on a path-prefixed `NODE_URL` with a trailing slash and `SESSION_PROXY_SECRET` set, upgraded nodes answer `503` when forwarding to `0.40.0` peers until those peers upgrade; forwards from `0.40.0` to upgraded nodes succeed after boot refresh.
+- API & database: `SendIdempotencyKey` is now scoped per `(sessionId, apiKeyId, idempotencyKey)` across REST and MCP sends via migration `ScopeSendIdempotencyKeyByApiKey1793200000000` (pre-existing rows get `apiKeyId = ''`), so distinct API keys on the same session no longer collide on `Idempotency-Key`. Reverting the migration drops cross-key duplicates to the newest row per `(sessionId, idempotencyKey)`.
+- Config: production boots (`NODE_ENV=production`) now reject placeholder `SESSION_PROXY_SECRET`, `API_KEY_PEPPER`, and `change-me-to-a-long-random-string` values across all production secrets (changing or removing the pepper invalidates every stored API key), and timeout environment variables above `MAX_TIMER_MS` (`2147483647` ms, `2147482647` ms for `KEEPALIVE_TIMEOUT_MS`, or `715827882` ms for `MEDIA_DOWNLOAD_TIMEOUT_MS`) are rejected at boot.
+- API: `POST /api/sessions/:sessionId/messages/send-template` now requires `templates:read` in addition to `messages:send` on capability-restricted API keys.
+- HTTP: uncompressed requests declaring `Content-Length > Number.MAX_SAFE_INTEGER` or a non-canonical/unparseable `Content-Length` (such as negative, fractional, or empty/whitespace without `Transfer-Encoding`) now receive `413` with `Connection: close`.
+- WebSocket: `subscribe` now immediately disconnects with `UNAUTHORIZED` whenever any API key authorization field (`role`, `allowedSessions`, `allowedIps`, `allowedChats`, `deniedPermissions`, or `expiresAt`) has diverged since connection.
+- Automation: `AutomationRulesService` now suppresses automated replies on chats whose conversation handover state is `'human'` or `'closed'`, replying only when state is `'bot'` or unset.
+- Integrations: webhook ingress signature timestamps must now match `/^\d+$/`; non-numeric or whitespace-padded values are rejected.
+- Engine (whatsapp-web.js): `collectStatuses` now enforces a configurable aggregate media decode budget (`STATUS_COLLECT_MEDIA_BUDGET_BYTES`) across a status listing call.
+- Scripts: `scripts/backup.sh` now defaults staging to `$BACKUP_DIR` (`STAGE_ROOT="${TMPDIR:-$BACKUP_DIR}"`, `openwa-stage.*`) and `scripts/restore.sh` defaults staging outside `/tmp` (`OPENWA_RESTORE_SNAPSHOT_DIR` or the archive directory when writable, `openwa-restore-stage.*`).
+- Helm: setting `replicaCount > 1` now requires `env.STORAGE_TYPE=s3` unless `storage.allowLocalWithMultipleReplicas=true` is explicitly set.
+- Helm: keys the chart does not know under `image`, `service`, `persistence`, `storage`, `startupProbe`, `podDisruptionBudget` and `networkPolicy` are now refused instead of ignored.
+- Database: migrations `AddOpenIntegrationDeliveryFailureUniqueIndex1793000000000`, `AddStatusUpdatesSessionExpiresAtIndex1793100000000`, `ScopeSendIdempotencyKeyByApiKey1793200000000`, and `DropMessagesCreatedAtIndex1793300000000` run at boot; `AddOpenIntegrationDeliveryFailureUniqueIndex1793000000000` deduplicates open unclaimed `integration_delivery_failures` rows before creating `UQ_integration_delivery_failures_open_delivery`, and reverting does not restore removed duplicate rows (see `docs/14-migration-guide.md`).
+
+### Security
+
+- HTTP body budget: reject uncompressed requests declaring `Content-Length > Number.MAX_SAFE_INTEGER` or a non-canonical/unparseable `Content-Length` without `Transfer-Encoding` with `413` and `Connection: close`.
+- Webhooks: return `403 Forbidden` on `POST /api/webhooks/delivery-failures/redrive` before redrive execution or audit logging when `sessionId` falls outside `apiKey.allowedSessions`.
+- Search: intersect `query.sessionId` with caller session scope in `SearchService`, exclude empty-matching `''::tsvector` queries in `BuiltInFtsProvider`, and treat zero-hit plugin responses with `offset < total` as untrusted in `PluginSearchProvider`.
+- Plugins: allow concrete-scoped instances on `sessionScoped: false` plugins to invoke `allowConfigHosts` while keeping off-dispatch multi-tenant wildcard isolation intact.
+- Config: reject placeholder `SESSION_PROXY_SECRET` and `API_KEY_PEPPER` values in `assertNoDefaultSecretsInProduction`.
+- Messages: require `ApiKeyCapability.TEMPLATES_READ` alongside `ApiKeyCapability.MESSAGES_SEND` on `POST /api/sessions/:sessionId/messages/send-template`.
+- Sessions (HA): verify live-owner relay targets with `SESSION_PROXY_SECRET` peer proofs (20-second bounded LRU cache, single-flight deduplication without cross-caller error leakage, 3-second probe timeout, invalidation on transport/5xx/`401`/`409`/`421`, failing closed with `503`).
+- WebSocket: immediately disconnect with `UNAUTHORIZED` during `subscribe` whenever any API key authorization field has diverged since connection.
+- Integrations: validate webhook ingress signature timestamps strictly against `/^\d+$/`.
+- Docker: pass `$POSTGRES_USER` and `$POSTGRES_DB` via environment expansion in PostgreSQL container healthchecks instead of shell-interpolating config values.
+
+### Added
+
+- Baileys: download keyless WhatsApp channel (`@newsletter`) media over HTTPS through the session proxy dispatcher with Baileys URL/redirect checks, inbound size/timeout caps, and 32-byte `fileSha256` verification.
+- Storage: log a boot warning when `MESSAGE_RETENTION_DAYS=0` is combined with inline database media (unless `MEDIA_DOWNLOAD_ENABLED=false`) or with `MESSAGE_INLINE_MEDIA=archive` and `CHAT_MEDIA_ARCHIVE_TTL_DAYS=0`.
+- Helm: add opt-in `NetworkPolicy` template (with automatic same-release TCP 2785 peer egress when custom egress rules are set), `updateStrategy`, `topologySpreadConstraints`, `podDisruptionBudget.maxUnavailable` support, `TRUSTED_PROXIES` guidance, and `replicaCount > 1` `STORAGE_TYPE=s3` enforcement (chart `0.1.48`).
+- CI & SDKs: add `pip-audit`, `composer audit`, and Trivy filesystem scans to workflows, PHPStan level-8 static analysis (`sdk/php/phpstan.neon`), Playwright dashboard smoke tests, and a PostgreSQL migration-vs-entity drift gate (`pg-migration-entity-drift.pg.spec.ts`).
+- Status store: add `AddStatusUpdatesSessionExpiresAtIndex1793100000000` (`IDX_status_updates_sessionId_expiresAt`) and optional pagination parameters in `StatusStoreService.list()`.
+
+### Changed
+
+- Idempotency: scope `send_idempotency_keys` per `(sessionId, apiKeyId, idempotencyKey)` across HTTP routes and MCP send/group tools (`ScopeSendIdempotencyKeyByApiKey1793200000000`).
+- Webhooks: serialize overlapping `POST /api/webhooks/delivery-failures/redrive` batches per session while running disjoint sessions concurrently, place unscoped batches behind an exclusive barrier, and reject saturated queues with `503`.
+- Database: enforce partial unique index `UQ_integration_delivery_failures_open_delivery` on open unclaimed `integration_delivery_failures` rows (`AddOpenIntegrationDeliveryFailureUniqueIndex1793000000000`) and drop redundant standalone `IDX_messages_createdAt` covered by `IDX_messages_createdAt_direction_sessionId` (`DropMessagesCreatedAtIndex1793300000000`).
+- Python SDK: remove unused private `_generated_schemas.py` from SDK generation and the package tree.
+- Dashboard & engine: virtualize large chat lists in `ChatSidebar` and apply a configurable aggregate media decode budget (`STATUS_COLLECT_MEDIA_BUDGET_BYTES`) in `WwebjsStatus.collectStatuses`.
+
+### Fixed
+
+- Sessions (HA): strip trailing slashes on path-prefixed `NODE_URL` values during normalization, paired-node lookup, and forwarding so routing and membership proofs match consistently, guard `proofCache` population with an invalidation epoch so stale pre-invalidation probes cannot repopulate it, and protect `SessionOwnershipService.releaseCaptured` with transactional rollback and a post-commit `inUse` guard if a session becomes active mid-release.
+- Sessions (HA): stop sending a second Express response after forwarding `204` or conditional `304` answers in `SessionProxyInterceptor`, eliminating `ERR_HTTP_HEADERS_SENT` error logs on forwarding nodes, and mention `NODE_URL` mismatches alongside version/secret mismatches in `503` proof-failure messages.
+- Sessions: drain in-flight inbound commits on orderly `stop()` (up to 3 s) and process `shutdown()` (up to 2 s) before retiring engines, and log a warning whenever a retired inbound turn is dropped.
+- whatsapp-web.js: clear the in-page `window.__openwaInboundResolveSteps` counter on abort or timeout so stalled fallback resolves do not block subsequent inbound media downloads until page reload.
+- Database: `migrate:main-to-postgres` now compares `api_keys` (including `id`/`keyHash` conflicts and target-only revoked or deleted keys), `plugin_kv`, and removed `plugin_registry` config keys on re-runs, skips unparseable `expiresAt` values instead of writing `NULL`, tracks per-entry plugin write failures with exit 1 instead of silently exiting 0, inserts `--replace-plugin` rows if deleted before lock, and exits 2 on any drift.
+- Database (PostgreSQL): schema-qualify raw SQL across `InfraDataService`, `PluginStorageService` (with schema-scoped advisory lock keys), `LidMappingStoreService`, and `SendPacingService`, clamp `DATABASE_CONNECTION_TIMEOUT_MS=0` to the 2 s control timeout in `pg-boot-migrations`, and fall back to `md5("metadata")` in `ChatMediaArchiveService` when metadata contains `\u0000`.
+- Dashboard: classify plain `500` responses and truncated `2xx` bodies on keyed sends as uncertain outcomes across all five send surfaces (while keeping `501` definite), and preserve composer attachments when editing a caption after definite refusals such as `413` or `400`.
+- Dashboard: reword the Arabic locale with a consistent technical glossary and fix stale and RTL-directional strings. Thanks @7odaifa-ab.
+- Baileys: unwrap `audioStickerMessage` envelopes so inbound, history, and forwarded audio stickers map to `sticker` with their media and context, and fall back to the verified media URL when a channel `directPath` returns `404` or `410`.
+- Webhooks: enforce `lastAttemptAt` cooldown filtering in `WebhookOutboxService`, propagate `countAttempt()` database errors so `WebhookReconcilerService` preserves its cursor and triggers outage grace, guard settled `dispatched` outbox rows against concurrent `failed` overwrites, close terminal failure paths with `'failed'` so durable failure records survive reconciliation races, schema-qualify raw PostgreSQL queries, and wire shutdown tracking in `WebhookProcessor`.
+- Integrations: add pre-dispatch compare-and-swap transitions on all inline dispatch paths in `IngressReconcilerService`, snapshot open unclaimed DLQ rows before queue lookups and advance `attempts` on refresh so fresh dead letters are never retired, handle open-DLQ unique-constraint races cleanly across `IngressProcessor`, `IntegrationModule`, and `RedriveService`, add jittered exponential backoff on busy-key deferrals, and fix `ConversationMappingService.cleanupDeletedTargets()` PostgreSQL UUID casting, `sessionScoped: false` / wildcard `activeSessions` preservation, and `plugin_instances` join with `human > closed > bot` handover precedence.
+- HA coordination & shutdown: republish restricted-socket invalidations after Redis reconnects in `WsRestrictedPresenceTracker`, drain active sweeps in `beforeApplicationShutdown` with abortable stagger and randomized session ordering in `SessionTakeoverService`, wait for connecting clients in `CacheService.isAvailable()`, and add randomized jitter across daily retention and prune timers.
+- Data durability & backup restore: deduplicate open `integration_delivery_failures` rows during backup import and SQLite `synchronize`, clean up uncommitted restore batches inside the shared-connection hold before releasing it, release `export-snapshot` scans and PostgreSQL cursors when closed before the first read, replace turn-based transaction waiting with a wall-clock timeout in `shared-connection.ts`, and validate `sessionRepository.exists` with epoch tracking in `MessageRecoveryPark`.
+- Shutdown & migrations: seal `videoStickerLimiter` and audio-probe limiters on shutdown (including active duration-probe subprocesses and non-POSIX kill fallback), bound `PendingMessageReaperService` and `MessageRetentionService` destroy waits to `SHUTDOWN_MAINTENANCE_WAIT_MS` and include `INBOUND_COMMIT_DRAIN_SHUTDOWN_MS` in `shutdown-budget.ts`, clear the `runBootstrapOrExit` close timeout timer in `finally`, bound `SendIdempotencyService.owedReleases`, and send `pg_cancel_backend` with bounded control-socket teardown on PostgreSQL migration lock loss.
+- Baileys engine: move `inboundLimiter` inside `resolveInboundMedia` so text, edit, and revoke events are not queued behind media downloads, batch `BaileysAuthStore.keys.get`/`set`, coalesce concurrent `persistLidMapping` writes in `BaileysSessionStore`, and write `BaileysVersionResolver` cache atomically with proxy/405 invalidation.
+- Messaging & automation: prune dominated prefixes safely in `SendPacingService`, respect `'human'` and `'closed'` handover states across async boundaries in `AutomationRulesService`, avoid swallowing `SsrfBlockedError` or locking idempotency keys when failure bookkeeping throws in `MessageSendService`, use `deleted.affected` in `MessageSendService.reconcileEchoTwins` and `await` echo lookups in `settleEchoTwin`, normalize database clock timestamps in `PendingMessageReaperService`, and strip bulk media payloads post-send while tracking `committedLength`.
+- Engine & runtime operations: pass `sessionDataPath` and match `--user-data-dir` paths with spaces or trailing flags in `killOrphanedChromiumProcesses`, guard terminated workers before `v8.deserialize()` in `PluginWorkerHost`, strip `NODE_OPTIONS` alongside `process.execArgv` in SQLite reader/checkpoint and sandbox plugin workers (and handle non-zero checkpoint exits, post-await shutdown guards, and synchronous `postMessage` failures), honor `DATABASE_USERNAME`/`DATABASE_NAME` and explicit `:80` TCP ports in `DockerService`, and tighten `carriesFix` in `scripts/patch-baileys-event-buffer.js`.
+- Storage & backups: default `scripts/backup.sh` staging to `$BACKUP_DIR` and `storage-transfer.ts` temp files to the data volume (falling back to `os.tmpdir()` on read-only mounts and sweeping stale export dirs), guard `scripts/restore.sh` against staging inside data or target directories before extraction (including explicit `TMPDIR`), hold `importInFlight` until `cleanupTmpDir()` settles, add a throttled `HeadBucket` probe for `/api/infra/status`, and destroy both `S3Client` instances on shutdown.
+- Hygiene & performance: guard PostgreSQL `commitEntryChange` writes with `mustPersist`, add `--app-role` and warnings in `migrate-main-sqlite-to-postgres`, bound HTTP timeout env vars to `MAX_TIMER_MS`, harden `process-error-monitor` unhandled-rejection logging against poisoned error getters, make `exceedsBodyNesting` iterative, iterate `hasLocalRestrictedSocket` with `for...of` and gate `rooms.join` debug formatting behind `LOG_LEVEL`, retain SQLite BM25 scores for unrestricted `?sessionId=` queries, make `MetricsService` loop sampling lazy, skip no-op metadata writes in `ChatMediaArchiveService.dropArchivedMarkers`, migrate `engine-capability-matrix` parsing to the TypeScript AST, and fix `Chats.tsx` initial state hook, sidebar scroll preservation and focus restoration, and empty-page search pagination.
+
+### Documentation
+
+- Docs & Helm: add storage/retention guidance across `README.md`, `docs/10`-`docs/14`, and `charts/openwa/values.yaml` (10 GiB default PVC note), clarify `QUEUE_ENABLED` dashboard management in Compose and `scripts/lib-env.sh` as-written path keys, update `whatsapp-web.js` memory sizing in `docs/12` and `docs/13`, document HA status, live-owner credential/cookie forwarding, and Helm `existingSecret` limits, mark `docs/01` and `docs/02` as historical targets, and correct stale references in `docs/08`, `docs/15`, `docs/18`, `docs/29`, and `sdk/go/README.md`.
+
+## [0.40.0] - 2026-12-17
+
+### Upgrade notes (behavior changes)
+
+- Sessions: boot auto-start and the takeover sweep skip a linked session whose stored credentials are missing on every install, not only in HA, with a warning in the log. `POST /api/sessions/:sessionId/start` returns `409 SESSION_CREDENTIALS_ON_OTHER_NODE` only on nodes with `NODE_URL` set, and there also for a session linked before `0.39.0` that has not reached `READY` since, on nodes without its credentials.
+- Sessions (HA): `DELETE /api/sessions/:sessionId` of a stopped session answers `503` while the node holding its credentials is unreachable; to delete a session of a node that is gone for good, start it with `relink=true` on a live node, then delete it, and remove that node's session directory (or its retained volume) and the old linked device by hand.
+- Sessions (HA): upgrade every node before relying on paired-node forwards. While versions are mixed, a node still on `0.39.2` answers `409` where an upgraded node answers `421`, and a `0.39.2` node relays an upgraded peer's `421` to the client; retry once every node runs this release.
+- Sessions: migration `AddSessionPairedCredential1792900000000` adds the nullable `sessions.pairedCredential` and `pairedCredentialAt` columns. A node whose stored credentials differ from the set recorded at a session's last `READY` no longer starts it: auto-start and takeover skip it, and `POST /api/sessions/:sessionId/start` answers `409 SESSION_CREDENTIALS_SUPERSEDED` on nodes with `NODE_URL` that did not pair it. The record starts at each session's first `READY` on this release; before any failover, let each linked session reach `READY` on the node that last paired it. On a shared credential volume, a stopped session whose node is down can be deleted directly only after it has reached `READY` once on this release (until then `DELETE` answers `503`: start it with `relink=true`, then delete it). A rollback to an earlier release turns the record into unknown at that release's next `READY`, which admits the session as before.
+- Sessions (HA): with `SESSION_PROXY_SECRET` set, `POST /api/sessions/:sessionId/start` and `DELETE /api/sessions/:sessionId` of a stopped session are forwarded to the node that paired it only after that node proves it holds the same secret; while some nodes still run an earlier release, such requests answer `503` on upgraded nodes. Without the secret, paired-node forwarding remains unverified and logs a warning at boot.
+- Main database: `migrate:main-to-postgres` now exits 2 when it keeps a PostgreSQL plugin registry row that differs from the source, and 1 when the source `main.sqlite` does not exist; both exited 0 before.
+- API (`Idempotency-Key`): five additional `POST` routes now accept the optional `Idempotency-Key` header: `POST /api/sessions/:sessionId/status/send-text`, `POST /api/sessions/:sessionId/status/send-image`, `POST /api/sessions/:sessionId/status/send-video`, `POST /api/sessions/:sessionId/status/send-voice`, and `POST /api/sessions/:sessionId/groups` (alongside the 14 existing single-recipient message send routes); reusing a key with a mismatched route or payload answers `422`.
+- SDKs (`0.20.0`): client constructors across all five SDKs (Go, PHP, Python, Java, JavaScript) now trim `baseUrl`/`apiKey` and synchronously reject empty, unparseable, or hostless `baseUrl` values (without repeating credentials/URLs in errors), as well as `apiKey` values (all five SDKs) or `defaultHeaders` values (JavaScript, Python, Java, PHP) containing control or non-ASCII / non-Latin-1 characters.
+- Plugins: capability calls from worker-threaded plugins enforce expanded argument budgets before host execution (up to `50,000` expanded nodes, nesting depth `32`, and `4 MiB`, or `128 MiB` for `ctx.net.fetch` and `ctx.conversations.send`), while `ctx.storage.set` admits up to `100,000` expanded nodes and depth `32` (bounded by `PLUGIN_STORAGE_MAX_BYTES`), rejecting larger arguments (`capability arguments rejected: ...`).
+- Baileys: `message-secrets.json` flushes on a 15-minute debounce interval (`DEFAULT_MESSAGE_SECRET_FLUSH_DEBOUNCE_MS`) and on session stop rather than after every message; unreadable files are preserved instead of overwritten, and hard process kills (`SIGKILL`) between flushes can lose recent message-secret entries.
 - Webhooks (0.39.2): migration `ScopeTerminalWebhookFailureIndexByEvent1792800000000` rebuilds an index on `webhook_delivery_failures`; reverting it deletes dead-letter rows (see `docs/14-migration-guide.md`).
 - Config (0.39.2): the boot refuses, naming the key, integers beyond 2^53, `SESSION_LEASE_TTL_MS` above 36500 days, and whitespace-only secrets in production.
 - Scripts (0.39.0): `scripts/restore.sh` needs free space for a second copy of each SQLite database.
@@ -26,16 +281,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Helm (0.39.2): `null` entries in `env` and `secretEnv` are left out.
 - Go SDK (0.39.0): `DefaultRetryPolicy()` backs off from 1 s up to 10 s.
 
+### Added
+
+- API: five `POST` routes (all four status post endpoints: `send-text`, `send-image`, `send-video`, `send-voice`, plus group creation `POST /api/sessions/:sessionId/groups`) accept an `Idempotency-Key` header, so a retry after a timeout cannot post or create twice.
+
 ### Changed
 
+- Docs: describe how the delivery-failure redrive counts a row whose message has a pending delete or edit.
+- Docs: the HA limit for changes kept while the database is away now names the redrive and queued attempts.
+- Webhooks: the delivery-failure redrive pages past held rows without a timestamp cursor.
 - CI: the engine smoke refuses an arm64 image whose chromium major differs from the Dockerfile pin.
 - CI: `docs-governance.spec.ts` requires a docs/14 hazards row for every new database migration.
+- Image (amd64): update Chrome for Testing from 159.0.8154.59 to 159.0.8154.107, for the browser security fixes released since.
 
 ### Fixed
 
+- API: status posts and group creation with an `Idempotency-Key` now release the key on pre-send rejections (unstarted or not-ready sessions, page reloads, missing Baileys recipients, and WhatsApp 4xx group-create refusals) instead of settling it as failed, so a subsequent retry succeeds.
+- whatsapp-web.js: fetch inbound media directly instead of giving up when WhatsApp Web has not resolved it, which dropped stickers WhatsApp could still serve; the omitted-media warning now names the exit (its `answer` field becomes `exit`).
+- whatsapp-web.js: inbound media WhatsApp Web had not resolved yet is now measured against `MEDIA_DOWNLOAD_MAX_BYTES` by the gateway's own first transfer, and WhatsApp Web's own resolve step runs only after that transfer fails, at most `INBOUND_MEDIA_CONCURRENCY` at once.
+- Sessions: keep edits, reactions and received statuses restored from the recovery journal for up to one lease TTL after a restart under a new node id, instead of dropping them.
+- Sessions: refuse a start for credentials on another node only when `NODE_URL` is set, so a recreated single-node container pairs again instead of answering `409`.
+- Sessions (HA): refuse a start without local credentials for a linked session whose pairing node is not recorded, instead of pairing it fresh on whichever node received it.
+- Sessions: a second start of a session already running or starting on this node answers `400` (`Session is already started` or `Session is already starting`) before checking credential placement.
+- Sessions (HA): run a forwarded paired-node request on the node whose `NODE_URL` it was sent to when its hop verifies (with `SESSION_PROXY_SECRET` set), its normalized `NODE_URL` matches `pairedNodeUrl`, and it holds local credentials, answering `421` otherwise and falling back on the sender, so a node whose `NODE_ID` changed no longer answers `409` for its own stopped sessions.
+- Sessions (HA): answer `503` to a `DELETE` whose paired node cannot be reached instead of deleting the session and leaving its WhatsApp login on that node.
+- Sessions (HA): refresh `pairedNodeUrl` at boot for sessions paired to this node, store normalized `pairedNodeUrl` at `READY`, and log a warning at boot (`session_proxy_secret_missing`) on a node with `NODE_URL` and no `SESSION_PROXY_SECRET`.
+- Sessions (HA): record a hashed fingerprint and `READY` timestamp for the active credential set (`pairedCredential`, `pairedCredentialAt`), refuse to start or adopt a session from a different credential set (or an untokened `whatsapp-web.js` profile against a current record), allow local `DELETE` fallback on a shared credential volume when the local set matches the recorded fingerprint, and purge the forwarding node's local auth directories after a relayed session `DELETE` removes the row.
+- Infra: stop engines started during a data import for sessions the backup does not contain, instead of leaving them running without a row.
+- Baileys: messages, edits, reactions and votes received during reconnect catch-up or still inside the adapter when a session stops, restarts or gets a 440/403 close are kept and delivered once it is ready again, for up to seven days.
+- Baileys: stop failing a connect when the auth volume refuses the message-secret cleanup or migration, or the session folder cannot be listed; the upkeep is logged and retried by the next write.
+- Baileys: never overwrite `message-secrets.json` from a connection that could not read it (EMFILE, EIO); the next connect reads it again.
+- Baileys: rewrite `message-secrets.json` at most once every 15 minutes instead of after every message, and on stop.
+- Docs: describe when the whatsapp-web.js group list leaves a group out, and that `isAdmin` is absent when the account cannot be found in its roster.
+- Docs: say that `MEDIA_CONVERSION_CONCURRENCY` sizes the conversion endpoints and whatsapp-web.js video stickers separately, that a full sticker queue answers 503, and that a video sticker no longer needs an ffmpeg that takes `-vsync`.
+- Metrics: say in the help text and docs/10 that `openwa_inbound_media_downloads_total` counts whatsapp-web.js downloads only and stays 0 on Baileys.
+- Dashboard: bound requests on silence instead of total time, so a long export, media download or large page that keeps arriving is no longer cut, and report a request that got no answer in time as possibly applied.
+- Dashboard: give a failed file send back to the composer with its Idempotency-Key, so an unchanged resend cannot send the file twice, and treat a lost connection, a proxy 502 and a send still in progress as an uncertain outcome.
+- Dashboard: warn on sign-out unless the gateway itself confirmed it, since a proxy's 401, 404 or own page leaves the session cookie valid.
+- Dashboard: show an uncertain status post or group creation as possibly done, and resend an unconfirmed bulk batch under its batch ID so the gateway refuses a duplicate.
+- Dashboard: let a key that may post statuses but not read them reach the status composer.
+- Dashboard: the relink confirmation says the credentials may be elsewhere and what relinking leaves behind.
+- PHP and Python SDKs: remove the API key and default headers from the request attached to an exception, and drop call arguments from PHP SDK exception stack traces.
+- JavaScript SDK: API errors report their SDK class name as a constant, so minified bundles keep it; a caller's own subclass of an SDK error now reports the SDK class name unless it sets its own.
+- SDKs: refuse a base URL without a host, or one their URL parser rejects, at construction without repeating it (Go, PHP, Python, Java, JavaScript), redact the query after a quote or parenthesis in any URL of an error message, and find a password's `@` past a backslash in JavaScript; the WHATWG `https:/` and backslash forms are handled by the JavaScript SDK only.
+- SDKs: redact URLs in error messages without rewriting them (case, encoding, port) or eating the punctuation after a query.
+- SDKs: keep the transport error's class, clean cause chain, and stack frame line numbers when redacting a URL from it (JavaScript, Python, PHP).
+- SDKs: make error-text URL redaction linear across all five SDKs and truncate error text above 64 KB at a word boundary so long transport messages do not stall callers.
+- Config & scripts: a padded `SESSION_DATA_PATH` or `BAILEYS_AUTH_DIR` keeps using the directory earlier releases created while the trimmed one holds no sessions, the boot log says how to move it, and `scripts/lib-env.sh` (used by `backup.sh` and `restore.sh`) preserves `PLUGINS_DIR`, `PLUGIN_STATE_DIR`, `BOOTSTRAP_KEY_FILE`, and `RECOVERY_JOURNAL_PATH` as-written (`backup.sh` still archives padded `PLUGINS_DIR`, `PLUGIN_STATE_DIR`, and `BOOTSTRAP_KEY_FILE`, while `restore.sh` handles `RECOVERY_JOURNAL_PATH`) while trimming other runtime keys the way the app does.
+- Database: `migrate:main-to-postgres` reports plugin registry rows it keeps because PostgreSQL already holds different settings, exits 2 in that case, adds `--replace-plugin <id>`, names an active Default Admin Key present only in PostgreSQL, and fails when the source `main.sqlite` is missing.
+- Database: `migrate:main-to-postgres` also copies plugin storage keys saved in the format used before v0.7.9.
+- Recovery journal: complete partial `writeSync` writes across both record appends and snapshot rewrites instead of leaving torn lines or truncated snapshots, and treat zero-byte writes as failures.
+- Search: the contains index build now retries a busy or briefly unreachable database without limit and any other database error three times, 30 s apart, before reporting the index as failed.
+- Export: read ingress events and integration delivery failures in byte-bounded chunks, like the webhook outbox.
+- Docs: give the PostgreSQL key-recovery and pepper-reset commands in docs/04 with the `MAIN_DATABASE_*` connection settings, and say that key changes reach every node on a PostgreSQL main.
 - Docker: an arm64 build from source warns instead of failing when Debian ships a new chromium major.
 - Plugins: `ctx.storage.set` now takes values expanding to up to 100,000 nodes (up from 50,000) so large plugin buffers persist, and capability argument limits are documented in `docs/19-plugin-architecture.md` and `docs/30-plugin-sandboxing.md`.
 - Plugins: an ingress handler that returns a non-string body or header, or a status outside 100-599, no longer fails a delivery it has already handled; the value is ignored, as before 0.39.2.
+
+### Security
+
+- Sessions (HA): when `SESSION_PROXY_SECRET` is set, send a caller's credentials to a stopped session's paired node only after that node proves it is a member of the cluster at the stored address.
+
+### Documentation
+
+- Docs (HA): require `NODE_URL` to be a per-node name that stops resolving when the node is gone, document `421` and `503` answers in OpenAPI, `docs/06-api-specification.md`, and SDK `delete` docstrings, and add a runbook for removing a session whose paired pod is gone.
+- Docs (HA): state that per-pod volumes give linked sessions no failover, add a runbook for removing credentials left by a relink, document `409 SESSION_CREDENTIALS_SUPERSEDED` and `AddSessionPairedCredential1792900000000`, and clarify `SESSION_LEASE_TTL_MS` failover behavior in `.env.example`.
 
 ## [0.39.2] - 2026-12-16
 

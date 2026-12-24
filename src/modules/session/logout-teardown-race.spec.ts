@@ -42,6 +42,8 @@ function createMockSession(overrides: Partial<Session> = {}): Session {
     desiredState: null,
     pairedNodeId: null,
     pairedNodeUrl: null,
+    pairedCredential: null,
+    pairedCredentialAt: null,
     nodeUrl: null,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -96,7 +98,7 @@ describe('SessionService logout() name-scoped teardown fence', () => {
       createQueryBuilder: jest.fn(emptyMessageQuery),
       delete: jest.fn(),
     };
-    const manager = { delete: jest.fn().mockResolvedValue({ affected: 1 }), remove: jest.fn() };
+    const manager = { delete: jest.fn().mockResolvedValue({ affected: 1 }), update: jest.fn(), remove: jest.fn() };
     const dataSource: Partial<DataSource> = {
       options: { type: 'better-sqlite3' } as DataSource['options'],
       getRepository: jest.fn(() => messageRepository) as unknown as DataSource['getRepository'],
@@ -285,7 +287,7 @@ describe('SessionService logout() name-scoped teardown fence', () => {
   });
 
   it('old-name teardown still pending past 10s: delete rejects 409, transaction parent removal and purgeSessionData not called (unique name still reserved)', async () => {
-    const manager = { delete: jest.fn().mockResolvedValue({ affected: 1 }), remove: jest.fn() };
+    const manager = { delete: jest.fn().mockResolvedValue({ affected: 1 }), update: jest.fn(), remove: jest.fn() };
     const dataSource: Partial<DataSource> = {
       options: { type: 'better-sqlite3' } as DataSource['options'],
       getRepository: jest.fn(() => ({

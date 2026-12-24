@@ -10,8 +10,11 @@ import {
 import { SerializedWid, readWid } from '../types/whatsapp-web-js.types';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
-import { throwIfCutByReload, toMessageMedia } from './wwebjs-messaging';
+import { markNothingSent } from '../../common/errors/engine-not-sent.error';
+import { declaredOnlyMedia, throwIfCutByReload, toMessageMedia } from './wwebjs-messaging';
+import { resolvePositiveIntEnv } from '../../common/utils/env-int';
 import { isNotice, isUnlistedContentless } from './wwebjs-message-events';
+import { mapWwebjsMessageType } from './message-mapper';
 import {
   type WwebjsEngineHost,
   endsPageRead,
@@ -57,6 +60,16 @@ export function toStatusResult(msg: Message | undefined): StatusResult {
   };
 }
 
+/** Default aggregate decoded media byte budget per collectStatuses() call (50 MiB). */
+const DEFAULT_STATUS_COLLECT_MEDIA_BUDGET_BYTES = 50 * 1024 * 1024;
+
+export function statusCollectMediaBudgetBytes(): number {
+  return resolvePositiveIntEnv(
+    process.env.STATUS_COLLECT_MEDIA_BUDGET_BYTES,
+    DEFAULT_STATUS_COLLECT_MEDIA_BUDGET_BYTES,
+  );
+}
+
 /**
  * What a status post answers 409 when WhatsApp Web reloaded its page while the post was running. The post may have
  * been published, so unlike the reload refusal of a request that posted nothing, it does not say to post it again.
@@ -76,6 +89,24 @@ export class WwebjsStatus {
   /** Post-ensureReady client handle; see {@link requireClient} for a teardown that lands in between. */
   private client(): Client {
     return requireClient(this.host);
+  }
+
+  /** Pre-send readiness check: its 409 proves nothing reached the page, so keyed posts free Idempotency-Key. */
+  private ensureReadyToSend(): void {
+    try {
+      this.host.ensureReady();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
+  }
+
+  /** Pre-send client lookup: a disconnect or reload before sendMessage proves nothing reached the page. */
+  private clientToSend(): Client {
+    try {
+      return this.client();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
   }
 
   /** The reads of this delegate: {@link withPageWrite} says what a dead page and an expired timeout answer. */
@@ -102,7 +133,7 @@ export class WwebjsStatus {
   /**
    * Map whatsapp-web.js story Broadcasts (+ their Messages) into the neutral Status shape. Each
    * Broadcast is one contact's story (its `msgs`); we flatten across broadcasts. type collapses to
-   * the Status union (image/video, else text — audio/other stories are rare and become 'text').
+   * the Status union (image, video or voice, else text: other stories are rare and become 'text').
    * expiresAt is timestamp + 24h (WhatsApp status TTL). Broadcasts without msgs are skipped (a story
    * that expired between getBroadcasts and here, or a phantom entry). `since` is {@link navigationsSeen}
    * from before the broadcasts were read: a reload while they are walked answers the 409.
@@ -115,6 +146,7 @@ export class WwebjsStatus {
     since: number,
   ): Promise<Status[]> {
     const statuses: Status[] = [];
+    let remainingMediaBudget = statusCollectMediaBudgetBytes();
     for (const broadcast of broadcasts) {
       if (!broadcast?.msgs?.length) {
         continue;
@@ -150,34 +182,36 @@ export class WwebjsStatus {
         // uses (capInboundMediaFor), so a seeded status renders identically to one that arrived live.
         let media: IncomingMessage['media'];
         if (msg.hasMedia) {
-          try {
-            media = await this.host.capInboundMediaFor(msg, undefined, undefined, error =>
-              endsPageRead(this.host, error, since),
-            );
-          } catch (error) {
-            rethrowIfNavigation(this.host, error, since);
-            if (this.host.isPageTransportError(error)) {
-              this.host.reportIfPageTransportError(error, 'collectStatuses');
-              throw new EngineTransportError('Transport died during collectStatuses');
+          if (remainingMediaBudget <= 0) {
+            media = declaredOnlyMedia(msg);
+          } else {
+            try {
+              const capped = await this.host.capInboundMediaFor(msg, remainingMediaBudget, undefined, error =>
+                endsPageRead(this.host, error, since),
+              );
+              if (capped) {
+                media = capped;
+                if (capped.data) {
+                  remainingMediaBudget = Math.max(0, remainingMediaBudget - Buffer.byteLength(capped.data, 'base64'));
+                }
+              }
+            } catch (error) {
+              rethrowIfNavigation(this.host, error, since);
+              if (this.host.isPageTransportError(error)) {
+                this.host.reportIfPageTransportError(error, 'collectStatuses');
+                throw new EngineTransportError('Transport died during collectStatuses');
+              }
+              this.host.logger.warn(`Failed to download media for status ${msg.id._serialized}: ${String(error)}`);
             }
-            this.host.logger.warn(`Failed to download media for status ${msg.id._serialized}: ${String(error)}`);
           }
         }
+        const kind = mapWwebjsMessageType(msg.type);
         statuses.push({
           // `deleteStatus` takes this id as its revoke handle, so losing it to the rename makes a
           // listed status unactionable (#747). The contact id above is a Wid and is unaffected.
           id: readWid(msg.id) || '',
           contact: contactSummary,
-          type:
-            msg.type === MessageTypes.IMAGE
-              ? 'image'
-              : msg.type === MessageTypes.VIDEO
-                ? 'video'
-                : // MessageTypes.VOICE is wwjs' name for 'ptt'. Without this a posted voice status
-                  // reads back as a text status, which is what everything non-image/video collapsed to.
-                  msg.type === MessageTypes.VOICE
-                  ? 'voice'
-                  : 'text',
+          type: kind === 'image' || kind === 'video' || kind === 'voice' ? kind : 'text',
           ...(msg.body ? { caption: msg.body } : {}),
           ...(media ? { media } : {}),
           timestamp: ts,
@@ -205,15 +239,16 @@ export class WwebjsStatus {
   private warnedStatusRecipients = false;
 
   async postTextStatus(text: string, options: StatusPostOptions): Promise<StatusResult> {
-    this.host.ensureReady();
+    this.ensureReadyToSend();
     this.warnStatusRecipientsOnce(options);
+    const client = this.clientToSend();
     // whatsapp-web.js posts a text status by messaging status@broadcast with styling in `extra`
     // (Client.js maps options.extra → page extraOptions → sendStatusTextMsgAction in Utils.js).
     // backgroundColor is a #RRGGBB hex; font is the fontStyle index 0-7.
     // Non-idempotent: report a dead page and keep the 500 (a failure WhatsApp Web threw in the page
     // gains its reason). See reportPageDeath and postOnPage.
     const msg = await this.postOnPage('postTextStatus', () =>
-      this.client().sendMessage('status@broadcast', text, {
+      client.sendMessage('status@broadcast', text, {
         extra: {
           ...(options.backgroundColor !== undefined ? { backgroundColor: options.backgroundColor } : {}),
           ...(options.font !== undefined ? { fontStyle: options.font } : {}),
@@ -245,12 +280,13 @@ export class WwebjsStatus {
     fallbackType: string,
     extra?: { sendAudioAsVoice: true },
   ): Promise<StatusResult> {
-    this.host.ensureReady();
+    this.ensureReadyToSend();
     this.warnStatusRecipientsOnce(options);
     const messageMedia = await toMessageMedia(media, this.host.config.proxy?.url, { fallbackType });
+    const client = this.clientToSend();
     // Non-idempotent: a replayed post would publish the status twice. See reportPageDeath and postOnPage.
     const msg = await this.postOnPage('postMediaStatus', () =>
-      this.client().sendMessage('status@broadcast', messageMedia, {
+      client.sendMessage('status@broadcast', messageMedia, {
         ...(options.caption !== undefined ? { caption: options.caption } : {}),
         ...extra,
       }),

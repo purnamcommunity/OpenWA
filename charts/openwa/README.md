@@ -5,14 +5,19 @@ Helm chart for [OpenWA](https://github.com/rmyndharis/OpenWA) — WhatsApp API.
 > **Single-replica default, opt-in multi-replica HA.** Single-node installs default to
 > `replicaCount: 1` with SQLite. To run `replicaCount > 1`, configure shared PostgreSQL for
 > both `data` and `main` (`env.DATABASE_TYPE=postgres`, `env.MAIN_DATABASE_TYPE=postgres`),
-> Redis (`env.REDIS_ENABLED=true`), and `SESSION_PROXY_SECRET` (`secretEnv.SESSION_PROXY_SECRET`
-> or `existingSecret`). The chart automatically injects Downward-API `NODE_ID` and headless
+> Redis (`env.REDIS_ENABLED=true`), shared media storage (`env.STORAGE_TYPE=s3`, unless
+> explicitly opted out via `storage.allowLocalWithMultipleReplicas=true`), and
+> `SESSION_PROXY_SECRET` (`secretEnv.SESSION_PROXY_SECRET` or `existingSecret`). The chart
+> automatically injects Downward-API `NODE_ID` and headless
 > `NODE_URL` when `replicaCount > 1`. Session credentials stay on each StatefulSet pod's own
 > PVC (`/app/data/sessions` and `/app/data/baileys`), so sessions remain pinned to the pod that paired them: cross-pod
 > start, delete, and session requests forward while the pairing pod is alive, and another pod
 > refuses blind QR takeover when the pairing pod is down unless the caller passes `relink=true`.
-> Third-party `.zip` plugin code bundles must be deployed or mounted identically across pods. See
-> [docs/13-horizontal-scaling.md](../../docs/13-horizontal-scaling.md).
+> Third-party `.zip` plugin code bundles must be deployed or mounted identically across pods. Moving an existing
+> single-node install to a PostgreSQL main: run the main migration helper before any pod boots on the PostgreSQL main
+> ([docs/11-operational-runbooks.md](../../docs/11-operational-runbooks.md#runbook-migrate-main-database-sqlite-to-postgresql));
+> a pod that boots first seeds default plugin rows and a new admin key that the helper will not overwrite on its own.
+> See [docs/13-horizontal-scaling.md](../../docs/13-horizontal-scaling.md).
 
 ## Install
 
@@ -44,6 +49,10 @@ Or bring your own Secret: `--set existingSecret=my-openwa-secret`.
 
 The container port is fixed at 2785; do not set PORT in env (probes and the
 Service targetPort are pinned to it) — service.port changes the Service port.
+
+Since OpenWA 0.41.0, `helm upgrade` refuses keys the chart does not know under `image`, `service`,
+`persistence`, `storage`, `startupProbe`, `podDisruptionBudget` and `networkPolicy`, which earlier
+charts ignored. Remove the keys the error names: they never had an effect.
 
 `AUTO_START_SESSIONS` defaults to `false`: linked sessions stay disconnected across pod restarts
 unless you explicitly opt in with `env.AUTO_START_SESSIONS="true"` (or call

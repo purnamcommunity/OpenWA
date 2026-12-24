@@ -42,10 +42,12 @@ class SessionsResource
 
     /**
      * Update a session's configuration, in any state, without a restart, re-link or QR scan.
-     * `autoRejectCalls` and `linkPreview` apply immediately; `maxReconnectAttempts` and
-     * `reconnectBaseDelay` apply on the next start.
+     * `autoRejectCalls`, `linkPreview` and `quietHours` apply immediately; `maxReconnectAttempts` and
+     * `reconnectBaseDelay` apply on the next start. `quietHours` is `['start' => 22, 'end' => 7,
+     * 'timeZone' => 'Asia/Riyadh']` (timeZone optional), `false` to opt out of SEND_QUIET_HOURS, or
+     * `null` to follow it again.
      *
-     * @param array<string,mixed> $body autoRejectCalls, maxReconnectAttempts, reconnectBaseDelay, linkPreview
+     * @param array<string,mixed> $body autoRejectCalls, maxReconnectAttempts, reconnectBaseDelay, linkPreview, quietHours
      *
      * @return array<string,mixed>
      */
@@ -97,6 +99,11 @@ class SessionsResource
         return $this->http->requestArray('POST', '/api/sessions', [], $body);
     }
 
+    /**
+     * Delete a session. Throws on HTTP 503, deleting nothing, while the node that holds the
+     * session's stored credentials cannot be reached; retry later, or start the session with
+     * `$relink = true`, then delete it.
+     */
     public function delete(string $id): void
     {
         $this->http->request('DELETE', "/api/sessions/{$this->http->encodeSegment($id)}");

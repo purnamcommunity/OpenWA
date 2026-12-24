@@ -47,7 +47,9 @@ public final class OpenApiSchemas {
 
     public record BatchMessageErrorDto(
         String code,
-        String message
+        String message,
+        String reason,
+        Long retryAfterSeconds
     ) {}
 
     public record BatchMessageResultDto(
@@ -215,6 +217,7 @@ public final class OpenApiSchemas {
         String backgroundColor,
         Double font,
         ChatHistoryMediaDto media,
+        String hdCopyOf,
         ChatHistoryQuotedMessageDto quotedMessage,
         ChatHistoryPollDto poll,
         ChatHistoryLocationDto location,
@@ -700,6 +703,12 @@ public final class OpenApiSchemas {
         String expiresAt
     ) {}
 
+    public record QuietHoursSettingDto(
+        Long start,
+        Long end,
+        String timeZone
+    ) {}
+
     public record ReactMessageDto(
         String chatId,
         String messageId,
@@ -879,7 +888,8 @@ public final class OpenApiSchemas {
         Boolean autoRejectCalls,
         Double maxReconnectAttempts,
         Double reconnectBaseDelay,
-        Boolean linkPreview
+        Boolean linkPreview,
+        Object quietHours
     ) {}
 
     public record SessionGroupSummaryDto(
@@ -1034,7 +1044,8 @@ public final class OpenApiSchemas {
         Boolean autoRejectCalls,
         Long maxReconnectAttempts,
         Long reconnectBaseDelay,
-        Boolean linkPreview
+        Boolean linkPreview,
+        Object quietHours
     ) {}
 
     public record UpdateSessionProxyDto(

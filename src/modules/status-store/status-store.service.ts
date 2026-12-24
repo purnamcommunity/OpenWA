@@ -1,7 +1,7 @@
 import { Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { ConfigService } from '@nestjs/config';
-import { In, LessThan, MoreThan, Repository } from 'typeorm';
+import { In, MoreThan, Repository } from 'typeorm';
 import { randomUUID } from 'crypto';
 import { StatusUpdate } from './entities/status-update.entity';
 import type { IncomingStatus } from './incoming-status';
@@ -11,6 +11,7 @@ import { sweepOrphanedFiles } from '../../common/storage/orphan-sweep';
 import { startGuardedInterval } from '../../common/utils/guarded-interval';
 import { extFromMimetype } from '../../common/media/mime-ext';
 import { isUniqueViolation } from '../../common/utils/db-errors';
+import { writeUnlessRestoring } from '../../database/postgres-restore-lock';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
 import { createLogger } from '../../common/services/logger.service';
@@ -328,10 +329,19 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   // Reads exclude already-expired rows: WhatsApp hides a status the moment its 24h are up, but the
   // purge sweep only reaps rows every 15 minutes — without the filter an expired status would stay
   // visible in the gap.
-  async list(sessionId: string): Promise<Status[]> {
+  async list(
+    sessionId: string,
+    opts?: { limit?: number; offset?: number; take?: number; skip?: number },
+  ): Promise<Status[]> {
+    const rawTake = opts?.limit ?? opts?.take;
+    const rawSkip = opts?.offset ?? opts?.skip;
+    const take = rawTake !== undefined && Number.isFinite(rawTake) ? Math.max(0, Math.trunc(rawTake)) : undefined;
+    const skip = rawSkip !== undefined && Number.isFinite(rawSkip) ? Math.max(0, Math.trunc(rawSkip)) : undefined;
     const rows = await this.repository.find({
       where: { sessionId, expiresAt: MoreThan(Date.now()) },
       order: { postedAt: 'DESC' },
+      ...(take !== undefined ? { take } : {}),
+      ...(skip !== undefined ? { skip } : {}),
     });
     return rows.map(row => this.toStatus(row));
   }
@@ -488,17 +498,23 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async runPurgeExpired(now: number): Promise<number> {
+    const isSqlite = ['sqlite', 'better-sqlite3'].includes(this.repository.manager?.connection?.options?.type ?? '');
     let removed = 0;
     let after = this.purgeCursor;
     this.purgeCursor = undefined;
     for (let batch = 0; batch < PURGE_MAX_BATCHES_PER_RUN; batch++) {
       if (this.closed) break;
-      const expired = await this.repository.find({
-        where: { expiresAt: LessThan(now), ...(after ? { id: MoreThan(after) } : {}) },
-        select: { id: true, mediaPath: true },
-        order: { id: 'ASC' },
-        take: PURGE_BATCH_SIZE,
-      });
+      // On SQLite, unary +s.id steers the planner to use IDX_status_updates_expiresAt instead of
+      // walking the entire primary-key autoindex when few or no rows have expired.
+      const qb = this.repository
+        .createQueryBuilder('s')
+        .select(['s.id', 's.mediaPath'])
+        .where('s.expiresAt < :now', { now });
+      if (after) qb.andWhere('s.id > :after', { after });
+      const expired = await qb
+        .orderBy(isSqlite ? '+s.id' : 's.id', 'ASC')
+        .limit(PURGE_BATCH_SIZE)
+        .getMany();
       if (expired.length === 0) break;
       after = expired[expired.length - 1].id;
 
@@ -526,7 +542,9 @@ export class StatusStoreService implements OnModuleInit, OnModuleDestroy {
         break;
       }
       if (this.dbClosed) break;
-      const result = await this.repository.delete(deletableIds);
+      const result = await writeUnlessRestoring(this.repository, target => target.delete(deletableIds));
+      // The next sweep finds their files gone, which it takes as deleted.
+      if (!result) break;
       removed += result.affected ?? deletableIds.length;
       if (stoppedMidBatch || this.closed) break;
       // A short batch means the backlog is drained and the next run starts over from the lowest id;

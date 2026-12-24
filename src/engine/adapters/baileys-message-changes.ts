@@ -12,6 +12,7 @@ import {
   buildIncomingMessageFromBaileys,
   extractBaileysBody,
   keyParticipant,
+  normalizeBaileysContent,
 } from './baileys-message-mapper';
 import { buildEditedMessage } from './message-mapper';
 import { toUnixSeconds } from './baileys-history';
@@ -28,6 +29,7 @@ import {
   toEditUnixSeconds,
   type BaileysEventsHost,
   type GroupMember,
+  type InboundOutcome,
   type Redelivery,
   type StoredChange,
 } from './baileys-event-types';
@@ -202,6 +204,8 @@ export class BaileysMessageChanges {
       yieldSlot?: <R>(fn: () => Promise<R>) => Promise<R>;
       releasePreparation: () => void;
       redelivery?: Redelivery;
+      clears?: number;
+      out?: InboundOutcome;
     },
   ): Promise<void> {
     const remoteJid = msg.key.remoteJid!;
@@ -261,6 +265,8 @@ export class BaileysMessageChanges {
       /** Whether every copy of the target this adapter knows reads as the sender's (see judgeGroupDelete). */
       own?: boolean;
       redelivery?: Redelivery;
+      clears?: number;
+      out?: InboundOutcome;
     },
   ): Promise<void> {
     const remoteJid = msg.key.remoteJid!;
@@ -341,13 +347,17 @@ export class BaileysMessageChanges {
         this.guard.announceWhenHandedOn(
           revoked.id,
           opts.ticket,
-          () =>
+          () => {
+            if (opts.out) opts.out.done = true;
             this.host.getOnMessageRevoked()?.(revoked, {
               fromMe: msg.key.fromMe === true,
               ...member,
               ...(sender ? { participant: this.host.toNeutralJid(sender) } : {}),
-            }),
+            });
+          },
           true,
+          undefined,
+          { msg, clears: opts.clears, out: opts.out },
         );
         return;
       }
@@ -355,7 +365,7 @@ export class BaileysMessageChanges {
         // MESSAGE_EDIT wraps the message's latest content. Normalize that INNER content separately
         // so captions, type, PTT, media presence and mentions describe the edited value rather than
         // the outer protocol envelope.
-        const normalizedEdited = b.normalizeMessageContent(pm.editedMessage ?? undefined) ?? pm.editedMessage ?? {};
+        const normalizedEdited = normalizeBaileysContent(pm.editedMessage, b.normalizeMessageContent) ?? {};
         const editedContentType = b.getContentType(normalizedEdited);
         const editedSubMessage =
           normalizedEdited.extendedTextMessage ??
@@ -430,10 +440,12 @@ export class BaileysMessageChanges {
           opts.ticket,
           () => {
             if (opts.redelivery) opts.redelivery.announced = true;
+            if (opts.out) opts.out.done = true;
             this.host.getOnMessageEdited()?.(edited);
           },
           false,
           opts.redelivery,
+          { msg, clears: opts.clears, out: opts.out },
         );
         return;
       }
@@ -461,10 +473,12 @@ export class BaileysMessageChanges {
         opts.ticket,
         () => {
           if (opts.redelivery) opts.redelivery.announced = true;
+          if (opts.out) opts.out.done = true;
           this.host.getOnMessageReaction()?.(event);
         },
         false,
         opts.redelivery,
+        { msg, clears: opts.clears, out: opts.out },
       );
       return;
     }

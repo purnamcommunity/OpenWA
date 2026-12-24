@@ -47,18 +47,18 @@
  *  16. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
  *      private-invite bundle and calling its send with one options object, so a participant who
  *      cannot be added directly is invited instead. It runs after every other Client.js patcher.
- *  17. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 17-21 are the Baileys patches. Every patcher runs whenever
- *      its script is present, whatever ENGINE_TYPE is set to.
- *  18. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
- *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh.
- *  19. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *  17. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
+ *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 17-21 are
+ *      the Baileys patches. Every patcher runs whenever its script is present, whatever ENGINE_TYPE is set to.
+ *  18. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza, so its status is delivered and the server stops
  *      ending the stream over it.
- *  20. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *  19. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  21. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
+ *  20. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
  *      app-state sync, a deletion included, reaches the adapter with its date.
+ *  21. `node scripts/patch-baileys-own-catalog.js --best-effort` when present, so the account's own
+ *      catalog is read from the API WhatsApp Web reads it from.
  *  22. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
  *  23. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
@@ -275,15 +275,6 @@ function planSteps(root, env = process.env, platform = process.platform) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
-  const baileysNewsletterPatcher = path.join(root, 'scripts', 'patch-baileys-newsletter-create.js');
-  if (fs.existsSync(baileysNewsletterPatcher)) {
-    steps.push({
-      name: 'Baileys newsletter-create parse fix (scripts/patch-baileys-newsletter-create.js --best-effort)',
-      command: process.execPath,
-      args: [baileysNewsletterPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
   const baileysPairingPatcher = path.join(root, 'scripts', 'patch-baileys-pairing.js');
   if (fs.existsSync(baileysPairingPatcher)) {
     steps.push({
@@ -317,6 +308,15 @@ function planSteps(root, env = process.env, platform = process.platform) {
       name: 'Baileys app-state sync actions (scripts/patch-baileys-sync-actions.js --best-effort)',
       command: process.execPath,
       args: [baileysSyncActionsPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const baileysOwnCatalogPatcher = path.join(root, 'scripts', 'patch-baileys-own-catalog.js');
+  if (fs.existsSync(baileysOwnCatalogPatcher)) {
+    steps.push({
+      name: 'Baileys own catalog reads (scripts/patch-baileys-own-catalog.js --best-effort)',
+      command: process.execPath,
+      args: [baileysOwnCatalogPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

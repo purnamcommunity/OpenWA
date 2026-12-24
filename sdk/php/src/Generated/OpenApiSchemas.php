@@ -22,8 +22,8 @@ namespace OpenWA\Generated;
  * @psalm-type ArchiveChatDto = array{chatId: string, archive: bool}
  * @phpstan-type BatchCancelResponseDto array{batchId: string, status: 'pending'|'processing'|'completed'|'cancelled'|'failed', progress: BatchProgressDto}
  * @psalm-type BatchCancelResponseDto = array{batchId: string, status: 'pending'|'processing'|'completed'|'cancelled'|'failed', progress: BatchProgressDto}
- * @phpstan-type BatchMessageErrorDto array{code: string, message: string}
- * @psalm-type BatchMessageErrorDto = array{code: string, message: string}
+ * @phpstan-type BatchMessageErrorDto array{code: string, message: string, reason?: string, retryAfterSeconds?: int}
+ * @psalm-type BatchMessageErrorDto = array{code: string, message: string, reason?: string, retryAfterSeconds?: int}
  * @phpstan-type BatchMessageResultDto array{chatId: string, status: 'pending'|'sent'|'failed'|'cancelled', messageId?: string, error?: BatchMessageErrorDto, sentAt?: string}
  * @psalm-type BatchMessageResultDto = array{chatId: string, status: 'pending'|'sent'|'failed'|'cancelled', messageId?: string, error?: BatchMessageErrorDto, sentAt?: string}
  * @phpstan-type BatchProgressDto array{total: int|float, sent: int|float, failed: int|float, pending: int|float, cancelled: int|float}
@@ -40,6 +40,10 @@ namespace OpenWA\Generated;
  * @psalm-type BulkMessageOptionsDto = array{delayBetweenMessages?: int|float, randomizeDelay?: bool, stopOnError?: bool}
  * @phpstan-type BulkMessageResponseDto array{batchId: string, status: string, totalMessages: int|float, estimatedCompletionTime?: string, statusUrl: string}
  * @psalm-type BulkMessageResponseDto = array{batchId: string, status: string, totalMessages: int|float, estimatedCompletionTime?: string, statusUrl: string}
+ * @phpstan-type CallAckResponseDto array{success: bool}
+ * @psalm-type CallAckResponseDto = array{success: bool}
+ * @phpstan-type CallLinkResponseDto array{link: string}
+ * @psalm-type CallLinkResponseDto = array{link: string}
  * @phpstan-type CatalogDto array{id: string, name: string, description?: string, productCount: int|float, url: string}
  * @psalm-type CatalogDto = array{id: string, name: string, description?: string, productCount: int|float, url: string}
  * @phpstan-type ChannelAckResponseDto array{success: bool}
@@ -48,8 +52,6 @@ namespace OpenWA\Generated;
  * @psalm-type ChannelDto = array{id: string, name: string, description?: string, inviteCode?: string, subscriberCount?: int|float, picture?: string, verified?: bool, createdAt?: int|float}
  * @phpstan-type ChannelMessageDto array{id: string, body: string, timestamp: int|float, hasMedia: bool, mediaUrl?: string}
  * @psalm-type ChannelMessageDto = array{id: string, body: string, timestamp: int|float, hasMedia: bool, mediaUrl?: string}
- * @phpstan-type ChatActivityPreviewDto array{kind: string, senderId: string, isMe: bool, timestamp: int|float, parentMessageId?: string}
- * @psalm-type ChatActivityPreviewDto = array{kind: string, senderId: string, isMe: bool, timestamp: int|float, parentMessageId?: string}
  * @phpstan-type ChatHistoryCallDto array{video: bool, missed: bool}
  * @psalm-type ChatHistoryCallDto = array{video: bool, missed: bool}
  * @phpstan-type ChatHistoryContactDto array{id?: string, number?: string, name?: string, pushName?: string, shortName?: string, type?: string, isMyContact?: bool, isWAContact?: bool, isBusiness?: bool, isEnterprise?: bool, verifiedName?: string, verifiedLevel?: int|float, isBlocked?: bool, labels?: list<string>}
@@ -58,8 +60,8 @@ namespace OpenWA\Generated;
  * @psalm-type ChatHistoryLocationDto = array{latitude: int|float, longitude: int|float, description?: string, address?: string, url?: string}
  * @phpstan-type ChatHistoryMediaDto array{mimetype: string, filename?: string, data?: string, omitted?: bool, sizeBytes?: int|float}
  * @psalm-type ChatHistoryMediaDto = array{mimetype: string, filename?: string, data?: string, omitted?: bool, sizeBytes?: int|float}
- * @phpstan-type ChatHistoryMessageDto array{id: string, from: string, to: string, chatId: string, body: string, type: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', timestamp: int|float, fromMe: bool, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', isStatusBroadcast?: bool, ephemeralDuration?: int|float, author?: string, mentionedIds?: list<string>, isForwarded?: bool, forwardingScore?: int|float, call?: ChatHistoryCallDto, isLidSender?: bool, senderPhone?: string|null, contact?: ChatHistoryContactDto, backgroundColor?: string, font?: int|float, media?: ChatHistoryMediaDto, quotedMessage?: ChatHistoryQuotedMessageDto, poll?: ChatHistoryPollDto, location?: ChatHistoryLocationDto, order?: ChatHistoryOrderDto, product?: ChatHistoryProductDto}
- * @psalm-type ChatHistoryMessageDto = array{id: string, from: string, to: string, chatId: string, body: string, type: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', timestamp: int|float, fromMe: bool, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', isStatusBroadcast?: bool, ephemeralDuration?: int|float, author?: string, mentionedIds?: list<string>, isForwarded?: bool, forwardingScore?: int|float, call?: ChatHistoryCallDto, isLidSender?: bool, senderPhone?: string|null, contact?: ChatHistoryContactDto, backgroundColor?: string, font?: int|float, media?: ChatHistoryMediaDto, quotedMessage?: ChatHistoryQuotedMessageDto, poll?: ChatHistoryPollDto, location?: ChatHistoryLocationDto, order?: ChatHistoryOrderDto, product?: ChatHistoryProductDto}
+ * @phpstan-type ChatHistoryMessageDto array{id: string, from: string, to: string, chatId: string, body: string, type: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', timestamp: int|float, fromMe: bool, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', isStatusBroadcast?: bool, ephemeralDuration?: int|float, author?: string, mentionedIds?: list<string>, isForwarded?: bool, forwardingScore?: int|float, call?: ChatHistoryCallDto, isLidSender?: bool, senderPhone?: string|null, contact?: ChatHistoryContactDto, backgroundColor?: string, font?: int|float, media?: ChatHistoryMediaDto, hdCopyOf?: string, quotedMessage?: ChatHistoryQuotedMessageDto, poll?: ChatHistoryPollDto, location?: ChatHistoryLocationDto, order?: ChatHistoryOrderDto, product?: ChatHistoryProductDto}
+ * @psalm-type ChatHistoryMessageDto = array{id: string, from: string, to: string, chatId: string, body: string, type: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', timestamp: int|float, fromMe: bool, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', isStatusBroadcast?: bool, ephemeralDuration?: int|float, author?: string, mentionedIds?: list<string>, isForwarded?: bool, forwardingScore?: int|float, call?: ChatHistoryCallDto, isLidSender?: bool, senderPhone?: string|null, contact?: ChatHistoryContactDto, backgroundColor?: string, font?: int|float, media?: ChatHistoryMediaDto, hdCopyOf?: string, quotedMessage?: ChatHistoryQuotedMessageDto, poll?: ChatHistoryPollDto, location?: ChatHistoryLocationDto, order?: ChatHistoryOrderDto, product?: ChatHistoryProductDto}
  * @phpstan-type ChatHistoryOrderDto array{orderId: string, token?: string}
  * @psalm-type ChatHistoryOrderDto = array{orderId: string, token?: string}
  * @phpstan-type ChatHistoryPollDto array{name: string, options: list<string>, allowMultipleAnswers: bool}
@@ -70,14 +72,14 @@ namespace OpenWA\Generated;
  * @psalm-type ChatHistoryQuotedMessageDto = array{id: string, body: string}
  * @phpstan-type ChatPresenceResponseDto array{chatId: string, participants: list<ParticipantPresenceDto>, groupOnlineCount?: int|float, observedAt: string}
  * @psalm-type ChatPresenceResponseDto = array{chatId: string, participants: list<ParticipantPresenceDto>, groupOnlineCount?: int|float, observedAt: string}
- * @phpstan-type ChatSummaryDto array{id: string, name: string, phone?: string, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', unreadCount: int|float, timestamp: int|float, lastMessage?: string, lastMessageType?: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', archived: bool, pinned: bool, muted: bool, lastActivity?: ChatActivityPreviewDto, muteExpiration?: int|float}
- * @psalm-type ChatSummaryDto = array{id: string, name: string, phone?: string, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', unreadCount: int|float, timestamp: int|float, lastMessage?: string, lastMessageType?: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', archived: bool, pinned: bool, muted: bool, lastActivity?: ChatActivityPreviewDto, muteExpiration?: int|float}
+ * @phpstan-type ChatSummaryDto array{id: string, name: string, phone?: string, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', unreadCount: int|float, timestamp: int|float, lastMessage?: string, lastMessageType?: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', archived: bool, pinned: bool, muted: bool, muteExpiration?: int|float}
+ * @psalm-type ChatSummaryDto = array{id: string, name: string, phone?: string, isGroup: bool, kind: 'individual'|'group'|'channel'|'status'|'broadcast'|'unknown', unreadCount: int|float, timestamp: int|float, lastMessage?: string, lastMessageType?: 'text'|'image'|'video'|'audio'|'voice'|'document'|'sticker'|'location'|'contact'|'poll'|'call'|'revoked'|'order'|'product'|'masked'|'unknown', archived: bool, pinned: bool, muted: bool, muteExpiration?: int|float}
  * @phpstan-type ClickButtonDto array{chatId: string, messageId: string, buttonId: string, text?: string}
  * @psalm-type ClickButtonDto = array{chatId: string, messageId: string, buttonId: string, text?: string}
  * @phpstan-type ContactAckResponseDto array{success: bool, message: string}
  * @psalm-type ContactAckResponseDto = array{success: bool, message: string}
- * @phpstan-type ContactDto array{id: string, name?: string, pushName?: string, verifiedName?: string, number: string, isMyContact: bool, isBlocked: bool, profilePicUrl?: string}
- * @psalm-type ContactDto = array{id: string, name?: string, pushName?: string, verifiedName?: string, number: string, isMyContact: bool, isBlocked: bool, profilePicUrl?: string}
+ * @phpstan-type ContactDto array{id: string, name?: string, pushName?: string, number: string, isMyContact: bool, isBlocked: bool, profilePicUrl?: string}
+ * @psalm-type ContactDto = array{id: string, name?: string, pushName?: string, number: string, isMyContact: bool, isBlocked: bool, profilePicUrl?: string}
  * @phpstan-type ContactLidResponseDto array{number: string, lid: string|null}
  * @psalm-type ContactLidResponseDto = array{number: string, lid: string|null}
  * @phpstan-type ConversionStatusResponseDto array{available: bool}
@@ -86,6 +88,8 @@ namespace OpenWA\Generated;
  * @psalm-type ConvertMediaDto = array{url?: string, base64?: string}
  * @phpstan-type ConvertedMediaResponseDto array{base64: string, mimetype: string, bytes: int|float}
  * @psalm-type ConvertedMediaResponseDto = array{base64: string, mimetype: string, bytes: int|float}
+ * @phpstan-type CreateCallLinkDto array{type: 'audio'|'video', startTime: int}
+ * @psalm-type CreateCallLinkDto = array{type: 'audio'|'video', startTime: int}
  * @phpstan-type CreateChannelDto array{name: string, description?: string}
  * @psalm-type CreateChannelDto = array{name: string, description?: string}
  * @phpstan-type CreateGroupDto array{name: string, participants: list<string>}
@@ -156,8 +160,6 @@ namespace OpenWA\Generated;
  * @psalm-type MembershipRequestActionDto = array{participants?: list<string>}
  * @phpstan-type MessageActionResponseDto array{success: bool}
  * @psalm-type MessageActionResponseDto = array{success: bool}
- * @phpstan-type MessageCommentDto array{id: string, parentMessageId: string, authorId: string, timestamp: int|float, body?: string|null, revoked: bool, fromMe: bool}
- * @psalm-type MessageCommentDto = array{id: string, parentMessageId: string, authorId: string, timestamp: int|float, body?: string|null, revoked: bool, fromMe: bool}
  * @phpstan-type MessageListItemDto array{id: string, sessionId: string, waMessageId?: string|null, chatId: string, chatName?: string|null, author?: string|null, from: string, to: string, body?: string|null, type: string, direction: 'incoming'|'outgoing', timestamp?: int|float|null, metadata?: array<string, mixed>|null, mediaPath?: string|null, mediaMimetype?: string|null, status: 'pending'|'sent'|'delivered'|'read'|'failed', createdAt: string}
  * @psalm-type MessageListItemDto = array{id: string, sessionId: string, waMessageId?: string|null, chatId: string, chatName?: string|null, author?: string|null, from: string, to: string, body?: string|null, type: string, direction: 'incoming'|'outgoing', timestamp?: int|float|null, metadata?: array<string, mixed>|null, mediaPath?: string|null, mediaMimetype?: string|null, status: 'pending'|'sent'|'delivered'|'read'|'failed', createdAt: string}
  * @phpstan-type MessageListResponseDto array{unknownTimestampTotal?: int|float, messages: list<MessageListItemDto>, total: int|float}
@@ -194,8 +196,6 @@ namespace OpenWA\Generated;
  * @psalm-type PinChatDto = array{chatId: string, pin: bool}
  * @phpstan-type PinMessageDto array{chatId: string, messageId: string, durationSeconds?: 86400|604800|2592000}
  * @psalm-type PinMessageDto = array{chatId: string, messageId: string, durationSeconds?: 86400|604800|2592000}
- * @phpstan-type PollVoteDto array{voterId: string, selectedOptions: list<string>, timestamp: int|float, voterName?: string, voterPushName?: string, isMe?: bool, voterPhone?: string}
- * @psalm-type PollVoteDto = array{voterId: string, selectedOptions: list<string>, timestamp: int|float, voterName?: string, voterPushName?: string, isMe?: bool, voterPhone?: string}
  * @phpstan-type ProductDto array{id: string, name: string, description?: string, price?: int|float, currency?: string, priceFormatted?: string, imageUrl?: string, url: string, isAvailable: bool, retailerId?: string}
  * @psalm-type ProductDto = array{id: string, name: string, description?: string, price?: int|float, currency?: string, priceFormatted?: string, imageUrl?: string, url: string, isAvailable: bool, retailerId?: string}
  * @phpstan-type ProductMessageResponseDto array{id: string, timestamp: int|float}
@@ -208,8 +208,10 @@ namespace OpenWA\Generated;
  * @psalm-type ProfilePictureResponseDto = array{url: string|null}
  * @phpstan-type ProfilePicturesResponseDto array{pictures: array<string, string|null>}
  * @psalm-type ProfilePicturesResponseDto = array{pictures: array<string, string|null>}
- * @phpstan-type QRCodeResponseDto array{qrCode: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', issuedAt?: string, expiresAt?: string}
- * @psalm-type QRCodeResponseDto = array{qrCode: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', issuedAt?: string, expiresAt?: string}
+ * @phpstan-type QRCodeResponseDto array{qrCode: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed'}
+ * @psalm-type QRCodeResponseDto = array{qrCode: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed'}
+ * @phpstan-type QuietHoursSettingDto array{start: int, end: int, timeZone?: string}
+ * @psalm-type QuietHoursSettingDto = array{start: int, end: int, timeZone?: string}
  * @phpstan-type ReactMessageDto array{chatId: string, messageId: string, emoji: string}
  * @psalm-type ReactMessageDto = array{chatId: string, messageId: string, emoji: string}
  * @phpstan-type ReadinessResponseDto array{status: string, details: array<string, array<string, mixed>>}
@@ -242,8 +244,6 @@ namespace OpenWA\Generated;
  * @psalm-type SendLocationDto = array{chatId: string, latitude: int|float, longitude: int|float, description?: string, address?: string, quotedMessageId?: string}
  * @phpstan-type SendMediaMessageDto array{chatId: string, url?: string, base64?: string, mimetype?: string, filename?: string, caption?: string, mentions?: list<string>, quotedMessageId?: string}
  * @psalm-type SendMediaMessageDto = array{chatId: string, url?: string, base64?: string, mimetype?: string, filename?: string, caption?: string, mentions?: list<string>, quotedMessageId?: string}
- * @phpstan-type SendMessageCommentDto array{text: string}
- * @psalm-type SendMessageCommentDto = array{text: string}
  * @phpstan-type SendPollDto array{chatId: string, name: string, options: list<string>, allowMultipleAnswers?: bool, quotedMessageId?: string}
  * @psalm-type SendPollDto = array{chatId: string, name: string, options: list<string>, allowMultipleAnswers?: bool, quotedMessageId?: string}
  * @phpstan-type SendProductDto array{chatId: string, productId: string, body?: string}
@@ -260,18 +260,16 @@ namespace OpenWA\Generated;
  * @psalm-type SendVoiceStatusDto = array{audio: StatusMediaInput, backgroundColor?: string, recipients?: list<string>}
  * @phpstan-type SessionActionResponseDto array{success: bool}
  * @psalm-type SessionActionResponseDto = array{success: bool}
- * @phpstan-type SessionConfigResponseDto array{autoRejectCalls: bool, maxReconnectAttempts: int|float|null, reconnectBaseDelay: int|float, linkPreview: bool|null}
- * @psalm-type SessionConfigResponseDto = array{autoRejectCalls: bool, maxReconnectAttempts: int|float|null, reconnectBaseDelay: int|float, linkPreview: bool|null}
+ * @phpstan-type SessionConfigResponseDto array{autoRejectCalls: bool, maxReconnectAttempts: int|float|null, reconnectBaseDelay: int|float, linkPreview: bool|null, quietHours: QuietHoursSettingDto|false|null}
+ * @psalm-type SessionConfigResponseDto = array{autoRejectCalls: bool, maxReconnectAttempts: int|float|null, reconnectBaseDelay: int|float, linkPreview: bool|null, quietHours: QuietHoursSettingDto|false|null}
  * @phpstan-type SessionGroupSummaryDto array{id: string, name: string, linkedParentJID?: string|null}
  * @psalm-type SessionGroupSummaryDto = array{id: string, name: string, linkedParentJID?: string|null}
  * @phpstan-type SessionMemoryUsageDto array{heapUsed: int|float, heapTotal: int|float, rss: int|float}
  * @psalm-type SessionMemoryUsageDto = array{heapUsed: int|float, heapTotal: int|float, rss: int|float}
  * @phpstan-type SessionProxyResponseDto array{enabled: bool, proxyType: 'http'|'https'|'socks4'|'socks5'|null, proxyHost: string|null, hasCredentials: bool}
  * @psalm-type SessionProxyResponseDto = array{enabled: bool, proxyType: 'http'|'https'|'socks4'|'socks5'|null, proxyHost: string|null, hasCredentials: bool}
- * @phpstan-type SessionResponseDto array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool, sync: SessionSyncDto|null}
- * @psalm-type SessionResponseDto = array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool, sync: SessionSyncDto|null}
- * @phpstan-type SessionSyncDto array{state: 'syncing'|'synced'|'unknown', phase: 'offline'|'history'|null, progress: int|float|null, paused: bool, updatedAt: string}
- * @psalm-type SessionSyncDto = array{state: 'syncing'|'synced'|'unknown', phase: 'offline'|'history'|null, progress: int|float|null, paused: bool, updatedAt: string}
+ * @phpstan-type SessionResponseDto array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool}
+ * @psalm-type SessionResponseDto = array{id: string, name: string, status: 'created'|'initializing'|'qr_ready'|'authenticating'|'ready'|'disconnected'|'action_required'|'failed', phone?: string|null, pushName?: string|null, connectedAt?: string|null, lastActive?: string|null, createdAt: string, updatedAt: string, lastError?: string|null, restriction?: AccountRestrictionDto|null, engineLoaded: bool}
  * @phpstan-type SessionsOverviewResponseDto array{total: int|float, active: int|float, ready: int|float, disconnected: int|float, byStatus: array<string, int>, memoryUsage?: SessionMemoryUsageDto}
  * @psalm-type SessionsOverviewResponseDto = array{total: int|float, active: int|float, ready: int|float, disconnected: int|float, byStatus: array<string, int>, memoryUsage?: SessionMemoryUsageDto}
  * @phpstan-type SetGroupPictureDto array{url?: string, base64?: string, mimetype?: string}
@@ -308,8 +306,8 @@ namespace OpenWA\Generated;
  * @psalm-type TransferChannelOwnershipDto = array{newOwnerId: string}
  * @phpstan-type UnpinMessageDto array{chatId: string, messageId: string}
  * @psalm-type UnpinMessageDto = array{chatId: string, messageId: string}
- * @phpstan-type UpdateSessionConfigDto array{autoRejectCalls?: bool|null, maxReconnectAttempts?: int|null, reconnectBaseDelay?: int|null, linkPreview?: bool|null}
- * @psalm-type UpdateSessionConfigDto = array{autoRejectCalls?: bool|null, maxReconnectAttempts?: int|null, reconnectBaseDelay?: int|null, linkPreview?: bool|null}
+ * @phpstan-type UpdateSessionConfigDto array{autoRejectCalls?: bool|null, maxReconnectAttempts?: int|null, reconnectBaseDelay?: int|null, linkPreview?: bool|null, quietHours?: QuietHoursSettingDto|false|null}
+ * @psalm-type UpdateSessionConfigDto = array{autoRejectCalls?: bool|null, maxReconnectAttempts?: int|null, reconnectBaseDelay?: int|null, linkPreview?: bool|null, quietHours?: QuietHoursSettingDto|false|null}
  * @phpstan-type UpdateSessionProxyDto array{proxyUrl?: string|null}
  * @psalm-type UpdateSessionProxyDto = array{proxyUrl?: string|null}
  * @phpstan-type UpdateTemplateDto array{name?: string, body?: string, header?: string, footer?: string}

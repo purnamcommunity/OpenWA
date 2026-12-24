@@ -1,3 +1,4 @@
+import { onSessionQuietHoursChanged } from '../../common/utils/quiet-hours';
 import { SessionErrorStore } from './session-error-store.service';
 import { LoggerService } from '../../common/services/logger.service';
 import { SessionRestrictionStore } from './session-restriction-store.service';
@@ -142,6 +143,8 @@ function createMockSession(overrides: Partial<Session> = {}): Session {
     desiredState: null,
     pairedNodeId: null,
     pairedNodeUrl: null,
+    pairedCredential: null,
+    pairedCredentialAt: null,
     nodeUrl: null,
     createdAt: new Date(),
     updatedAt: new Date(),
@@ -263,6 +266,7 @@ describe('SessionService', () => {
             return Promise.resolve(entity);
           }),
           delete: jest.fn().mockResolvedValue({ affected: 0 }),
+          update: jest.fn().mockResolvedValue({ affected: 0 }),
         };
         return cb(manager);
       }),
@@ -1620,7 +1624,7 @@ describe('SessionService', () => {
       const managerDelete = jest.fn().mockResolvedValue({ affected: 0 });
       const managerRemove = jest.fn().mockResolvedValue(undefined);
       (dataSource.transaction as jest.Mock).mockImplementationOnce(async (cb: (m: unknown) => Promise<unknown>) =>
-        cb({ save: jest.fn(), remove: managerRemove, delete: managerDelete }),
+        cb({ save: jest.fn(), remove: managerRemove, delete: managerDelete, update: jest.fn() }),
       );
 
       await service.delete('sess-uuid-1');
@@ -3578,6 +3582,98 @@ describe('SessionService', () => {
 
       expect(intern().engines.has('sess-uuid-1')).toBe(false);
       expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['an engine error', 'the last reconnect attempt spent'])(
+      'stores a message the engine handed over before evicting it after %s, and a start waits for that',
+      async cause => {
+        const i = lifecycle as unknown as I & {
+          messages: { turns: { trackCommit: (id: string, commit: Promise<unknown>) => void } };
+          reconnectStates: Map<string, unknown>;
+          scheduleReconnect: (id: string, session: Session) => void;
+          wiringHost: { keepsRetired: (id: string, engine: unknown) => boolean };
+        };
+        (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+        await i.initializeEngine('sess-uuid-1', createMockSession());
+        const callbacks = (mockEngine.initialize.mock.calls[0] as [EngineEventCallbacks])[0];
+        let stored!: () => void;
+        i.messages.turns.trackCommit('sess-uuid-1', new Promise<void>(resolve => (stored = resolve)));
+
+        if (cause === 'an engine error') {
+          callbacks.onError?.('Connection replaced by another client');
+        } else {
+          i.reconnectStates.set('sess-uuid-1', { attempts: 2, timer: null, maxAttempts: 2, baseDelay: 5000 });
+          i.scheduleReconnect('sess-uuid-1', createMockSession());
+        }
+        // What the failed engine reports from here on changes nothing: a disconnect must not reconnect it.
+        callbacks.onDisconnected?.('late');
+        const start = service.start('sess-uuid-1');
+        await flush();
+
+        expect(i.engines.get('sess-uuid-1')).toBe(mockEngine);
+        expect(mockEngine.forceDestroy).not.toHaveBeenCalled();
+        expect(i.reconnectStates.has('sess-uuid-1')).toBe(false);
+        expect(mockEngine.initialize).toHaveBeenCalledTimes(1);
+        // A store write the database refuses meanwhile is still kept for the session.
+        expect(i.wiringHost.keepsRetired('sess-uuid-1', mockEngine)).toBe(true);
+
+        stored();
+        await start;
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+        expect(mockEngine.initialize).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    describe('while a message the failed engine handed over is still being stored', () => {
+      let stored: () => void;
+      const handOver = () =>
+        (
+          lifecycle as unknown as {
+            messages: { turns: { trackCommit: (id: string, commit: Promise<unknown>) => void } };
+          }
+        ).messages.turns.trackCommit('sess-uuid-1', new Promise<void>(resolve => (stored = resolve)));
+      const statuses = () =>
+        (repository.update as jest.Mock).mock.calls.flatMap(([, change]: [unknown, { status?: SessionStatus }]) =>
+          change.status ? [change.status] : [],
+        );
+
+      it('a disconnect already being handled does not overwrite FAILED', async () => {
+        (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+        await intern().initializeEngine('sess-uuid-1', createMockSession());
+        const callbacks = (mockEngine.initialize.mock.calls[0] as [EngineEventCallbacks])[0];
+        handOver();
+
+        callbacks.onDisconnected?.('NAVIGATION');
+        callbacks.onError?.('auth timeout');
+        await flush();
+        await flush();
+        stored();
+        await flush();
+
+        expect(statuses().at(-1)).toBe(SessionStatus.FAILED);
+        expect(intern().engines.has('sess-uuid-1')).toBe(false);
+      });
+
+      it('a start that rejects after it keeps the reason the engine gave', async () => {
+        (repository.update as jest.Mock).mockResolvedValue({ affected: 1 });
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
+        handOver();
+        mockEngine.initialize.mockImplementationOnce((callbacks: EngineEventCallbacks) => {
+          callbacks.onError?.('Chromium could not start. Raise the memory limit.');
+          return Promise.reject(new Error('Chromium could not start.'));
+        });
+
+        await expect(service.start('sess-uuid-1')).rejects.toThrow('Chromium could not start.');
+
+        const errors = (service as unknown as { sessionErrors: Map<string, string> }).sessionErrors;
+        expect(errors.get('sess-uuid-1')).toBe('Chromium could not start. Raise the memory limit.');
+        stored();
+        await flush();
+        expect(intern().engines.has('sess-uuid-1')).toBe(false);
+        expect(mockEngine.forceDestroy).toHaveBeenCalledTimes(1);
+      });
     });
 
     it('executeReconnect evicts and force-destroys the half-initialized engine when re-init fails (no orphan on reconnect-exhaustion)', async () => {
@@ -7044,6 +7140,7 @@ describe('SessionService', () => {
           save: jest.fn(),
           remove: jest.fn().mockRejectedValue(new Error('db write failed')),
           delete: jest.fn().mockResolvedValue({ affected: 0 }),
+          update: jest.fn().mockResolvedValue({ affected: 0 }),
         });
       });
       (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
@@ -7062,6 +7159,7 @@ describe('SessionService', () => {
           save: jest.fn(),
           remove: jest.fn().mockResolvedValue(undefined),
           delete: jest.fn().mockResolvedValue({ affected: 0 }),
+          update: jest.fn().mockResolvedValue({ affected: 0 }),
         });
       });
       (repository.findOne as jest.Mock).mockResolvedValue(createMockSession());
@@ -11747,6 +11845,95 @@ describe('SessionService', () => {
       const where = calls[0][0][0];
       expect(where.status.value).toEqual(expect.arrayContaining([SessionStatus.ACTION_REQUIRED]));
     });
+
+    it('refreshes pairedNodeUrl on startup when routed and logs without failing if the update throws, and skips secret warning when configured', async () => {
+      const routedUpdate = jest.fn().mockResolvedValueOnce({ affected: 1 }).mockRejectedValueOnce(new Error('db down'));
+      const routedRepo = { update: routedUpdate } as unknown as Repository<Session>;
+      const ownership = {
+        nodeId: 'node-a',
+        nodeUrl: 'http://node-a:2785',
+        claimableWhere: () => [{ nodeId: 'node-a' }],
+      } as unknown as SessionOwnershipService;
+      const secretConfig = {
+        get: jest.fn((key: string, def?: unknown) =>
+          key === 'session.proxySecret' ? 'secret-must-be-at-least-16-chars' : def,
+        ),
+      } as unknown as ConfigService;
+
+      const routedService = new SessionService(
+        routedRepo,
+        messageRepository as Repository<Message>,
+        dataSource as DataSource,
+        registry,
+        {} as SessionLivenessWatchdog,
+        new SessionErrorStore(),
+        new SessionRestrictionStore(),
+        {} as PresenceStore,
+        hookManager as HookManager,
+        lifecycle,
+        lidMappingStore as LidMappingStoreService,
+        secretConfig,
+        ownership,
+      );
+      const warn = jest
+        .spyOn((routedService as unknown as { logger: { warn: jest.Mock } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      await expect(routedService.onModuleInit()).resolves.toBeUndefined();
+
+      expect(routedUpdate).toHaveBeenNthCalledWith(
+        2,
+        { pairedNodeId: 'node-a', pairedNodeUrl: Or(IsNull(), Not('http://node-a:2785/')) },
+        { pairedNodeUrl: 'http://node-a:2785/' },
+      );
+      expect(warn).toHaveBeenCalledWith(
+        'Failed to refresh paired node URL at startup',
+        expect.objectContaining({ action: 'session_paired_url_refresh_failed', nodeId: 'node-a' }),
+      );
+      expect(warn).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ action: 'session_proxy_secret_missing' }),
+      );
+    });
+
+    it('warns at startup when NODE_URL is configured without SESSION_PROXY_SECRET', async () => {
+      const routedUpdate = jest.fn().mockResolvedValue({ affected: 0 });
+      const routedRepo = { update: routedUpdate } as unknown as Repository<Session>;
+      const ownership = {
+        nodeId: 'node-a',
+        nodeUrl: 'http://node-a:2785',
+        claimableWhere: () => [{ nodeId: 'node-a' }],
+      } as unknown as SessionOwnershipService;
+      const missingSecretConfig = {
+        get: jest.fn((key: string, def?: unknown) => (key === 'session.proxySecret' ? '' : def)),
+      } as unknown as ConfigService;
+
+      const routedService = new SessionService(
+        routedRepo,
+        messageRepository as Repository<Message>,
+        dataSource as DataSource,
+        registry,
+        {} as SessionLivenessWatchdog,
+        new SessionErrorStore(),
+        new SessionRestrictionStore(),
+        {} as PresenceStore,
+        hookManager as HookManager,
+        lifecycle,
+        lidMappingStore as LidMappingStoreService,
+        missingSecretConfig,
+        ownership,
+      );
+      const warn = jest
+        .spyOn((routedService as unknown as { logger: { warn: jest.Mock } }).logger, 'warn')
+        .mockImplementation(() => undefined);
+
+      await routedService.onModuleInit();
+
+      expect(warn).toHaveBeenCalledWith(
+        expect.stringMatching(/SESSION_PROXY_SECRET.*node that runs or paired a session.*caller credentials/i),
+        expect.objectContaining({ action: 'session_proxy_secret_missing', nodeId: 'node-a' }),
+      );
+    });
   });
 
   // ── onModuleDestroy ───────────────────────────────────────────────
@@ -13342,6 +13529,7 @@ describe('SessionService', () => {
             save: jest.fn().mockImplementation((entity: unknown) => Promise.resolve(entity)),
             remove: jest.fn().mockResolvedValue(undefined),
             delete: jest.fn().mockResolvedValue({ affected: 0 }),
+            update: jest.fn().mockResolvedValue({ affected: 0 }),
           };
           const res = await cb(manager);
           settleOrder.push(mark);
@@ -13488,6 +13676,7 @@ describe('SessionService', () => {
         maxReconnectAttempts: null,
         reconnectBaseDelay: 5000,
         linkPreview: null,
+        quietHours: null,
       });
     });
 
@@ -13543,6 +13732,51 @@ describe('SessionService', () => {
       expect(cleared.linkPreview).toBeNull();
     });
 
+    it('stores quiet hours, tells the pacing governor, and clears them on an explicit null', async () => {
+      const changed: unknown[] = [];
+      const off = onSessionQuietHoursChanged((id, config) =>
+        changed.push([id, (config as { quietHours?: unknown }).quietHours]),
+      );
+      try {
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ config: { autoRejectCalls: true } }));
+
+        const set = await service.updateConfig('sess-uuid-1', {
+          quietHours: { start: 22, end: 7, timeZone: 'Asia/Riyadh' },
+        });
+
+        expect(writtenConfig()).toEqual({
+          autoRejectCalls: true,
+          quietHours: { start: 22, end: 7, timeZone: 'Asia/Riyadh' },
+        });
+        expect(set.quietHours).toEqual({ start: 22, end: 7, timeZone: 'Asia/Riyadh' });
+        expect(changed).toEqual([['sess-uuid-1', { start: 22, end: 7, timeZone: 'Asia/Riyadh' }]]);
+
+        (repository.update as jest.Mock).mockClear();
+        const disabled = await service.updateConfig('sess-uuid-1', { quietHours: false });
+        expect(writtenConfig()).toEqual({ autoRejectCalls: true, quietHours: false });
+        expect(disabled.quietHours).toBe(false);
+
+        (repository.update as jest.Mock).mockClear();
+        const cleared = await service.updateConfig('sess-uuid-1', { quietHours: null });
+        expect(writtenConfig()).toEqual({ autoRejectCalls: true });
+        expect(cleared.quietHours).toBeNull();
+
+        // A write that never mentions quiet hours leaves the governor's copy alone.
+        await service.updateConfig('sess-uuid-1', { autoRejectCalls: false });
+        expect(changed).toHaveLength(3);
+      } finally {
+        off();
+      }
+    });
+
+    it('reports stored quiet hours it would not honour as null, as the governor reads them', async () => {
+      (repository.findOne as jest.Mock).mockResolvedValue(
+        createMockSession({ config: { quietHours: { start: 5, end: 5 } } }),
+      );
+
+      await expect(service.getConfig('sess-uuid-1')).resolves.toMatchObject({ quietHours: null });
+    });
+
     it('does not read a truthy non-boolean as opted in, matching maybeAutoRejectCall', async () => {
       // The column is opaque, so a legacy row can hold anything. maybeAutoRejectCall gates on
       // `=== true`; reporting 'yes' as enabled here would tell an operator calls are being rejected
@@ -13564,6 +13798,7 @@ describe('SessionService', () => {
         maxReconnectAttempts: 20,
         reconnectBaseDelay: 1000,
         linkPreview: null,
+        quietHours: null,
       });
     });
 

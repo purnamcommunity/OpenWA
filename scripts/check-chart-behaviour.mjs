@@ -25,8 +25,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 // Pinned in step with the `helm lint` / `helm template` steps of .github/workflows/ci.yml. A version
-// skew here renders with an older helm, which fails loudly rather than passing something wrong.
-const HELM_IMAGE = 'alpine/helm:4.2.3';
+// skew here renders with an older helm, which fails loudly rather than passing something wrong. The
+// digest is theirs too: the image they pulled is then used as it is, without asking the registry again.
+const HELM_IMAGE = 'alpine/helm:4.2.3@sha256:b97ba4f9b27fe7af16ee3d37e6815783c9d4a51289b6240a9024ec471611ae9b';
 const CHARTS = fileURLToPath(new URL('../charts', import.meta.url));
 
 const render = (...setArgs) =>
@@ -425,6 +426,23 @@ for (const [label, args] of [
       'env.MAIN_DATABASE_TYPE=postgres',
       '--set',
       'env.REDIS_ENABLED=true',
+      '--set',
+      'env.STORAGE_TYPE=s3',
+    ],
+  ],
+  [
+    'replicaCount=2 missing STORAGE_TYPE=s3',
+    [
+      '--set',
+      'replicaCount=2',
+      '--set',
+      'env.DATABASE_TYPE=postgres',
+      '--set',
+      'env.MAIN_DATABASE_TYPE=postgres',
+      '--set',
+      'env.REDIS_ENABLED=true',
+      '--set',
+      'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
     ],
   ],
   ['env.PORT=3000', ['--set-string', 'env.PORT=3000']],
@@ -454,6 +472,8 @@ for (const [label, args] of [
     'env.MAIN_DATABASE_TYPE=postgres',
     '--set',
     'env.REDIS_ENABLED=true',
+    '--set',
+    'env.STORAGE_TYPE=s3',
   ];
   const haSecretOut = render(...haBaseArgs, '--set', 'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret');
   const haExistingOut = render(...haBaseArgs, '--set', 'existingSecret=my-ha-secret');
@@ -538,6 +558,7 @@ for (const [label, args] of [
     '  DATABASE_TYPE: postgres\n' +
     '  MAIN_DATABASE_TYPE: postgres\n' +
     '  REDIS_ENABLED: "true"\n' +
+    '  STORAGE_TYPE: s3\n' +
     'secretEnv:\n' +
     '  SESSION_PROXY_SECRET: test-proxy-secret\n';
   const problems = [];
@@ -586,6 +607,8 @@ for (const [label, args] of [
     '--set',
     'env.REDIS_ENABLED=true',
     '--set',
+    'env.STORAGE_TYPE=s3',
+    '--set',
     'existingSecret=my-ha-secret',
     '--set',
     'secretEnv.NODE_ID=ignored-node-id',
@@ -624,6 +647,8 @@ for (const [label, args] of [
     'env.MAIN_DATABASE_TYPE=postgres',
     '--set',
     'env.REDIS_ENABLED=true',
+    '--set',
+    'env.STORAGE_TYPE=s3',
     '--set',
     'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
   ];
@@ -845,6 +870,186 @@ for (const [label, args] of [
     problems.length
       ? problems.join('; ')
       : 'null env/secretEnv entries and null resources/containerSecurityContext blocks are omitted cleanly',
+  );
+}
+
+// Multi-replica opt-out for local media storage renders cleanly when explicitly set, and emits
+// a clear warning in NOTES.txt (while STORAGE_TYPE=s3 emits no local-storage warning).
+{
+  const problems = [];
+  const notes = (...setArgs) =>
+    execFileSync('docker', ['run', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'install', 'ci', '/charts/openwa', '--dry-run=client', ...setArgs], {
+      encoding: 'utf8',
+      maxBuffer: 1 << 24,
+    }).split('\nNOTES:\n')[1] ?? '';
+  const baseHa = [
+    '--set', 'replicaCount=2',
+    '--set', 'env.DATABASE_TYPE=postgres',
+    '--set', 'env.MAIN_DATABASE_TYPE=postgres',
+    '--set', 'env.REDIS_ENABLED=true',
+    '--set', 'secretEnv.SESSION_PROXY_SECRET=test-proxy-secret',
+  ];
+  const optOutNotes = notes(...baseHa, '--set', 'storage.allowLocalWithMultipleReplicas=true');
+  if (!optOutNotes.includes('storage.allowLocalWithMultipleReplicas=true') || !optOutNotes.includes('WARNING:')) {
+    problems.push('NOTES.txt did not warn when storage.allowLocalWithMultipleReplicas=true was used');
+  }
+  const s3Notes = notes(...baseHa, '--set', 'env.STORAGE_TYPE=s3');
+  if (s3Notes.includes('storage.allowLocalWithMultipleReplicas=true')) {
+    problems.push('NOTES.txt warned about local storage even when env.STORAGE_TYPE=s3 was set');
+  }
+  const ingressNotes = notes('--set', 'ingress.enabled=true');
+  if (!ingressNotes.includes('TRUSTED_PROXIES')) {
+    problems.push('NOTES.txt did not mention TRUSTED_PROXIES when ingress.enabled=true');
+  }
+  check(
+    'ha-storage-guard-opt-out-and-trusted-proxies-notes',
+    problems.length === 0,
+    problems.length ? problems.join('; ') : 'replicaCount > 1 storage opt-out warns in NOTES and ingress notes mention TRUSTED_PROXIES',
+  );
+}
+
+// Opt-in NetworkPolicy, updateStrategy, topologySpreadConstraints, and PDB maxUnavailable render cleanly.
+{
+  const problems = [];
+  if (byKind(render(), 'NetworkPolicy').length !== 0) {
+    problems.push('NetworkPolicy rendered by default when disabled');
+  }
+  const npOut = renderValues(
+    'networkPolicy:\n' +
+    '  enabled: true\n' +
+    '  ingressFrom:\n' +
+    '    - namespaceSelector:\n' +
+    '        matchLabels:\n' +
+    '          kubernetes.io/metadata.name: ingress-nginx\n' +
+    '  egress:\n' +
+    '    - to:\n' +
+    '        - ipBlock:\n' +
+    '            cidr: 0.0.0.0/0\n' +
+    'updateStrategy:\n' +
+    '  type: RollingUpdate\n' +
+    'topologySpreadConstraints:\n' +
+    '  - maxSkew: 1\n' +
+    '    topologyKey: kubernetes.io/hostname\n' +
+    '    whenUnsatisfiable: ScheduleAnyway\n' +
+    'podDisruptionBudget:\n' +
+    '  enabled: true\n' +
+    '  maxUnavailable: 0\n',
+  );
+  const np = byKind(npOut, 'NetworkPolicy')[0] ?? '';
+  if (!np || !np.includes('port: 2785') || !np.includes('- Egress') || !np.includes('ingress-nginx')) {
+    problems.push('NetworkPolicy did not render expected ingress/egress rules');
+  }
+  const sts = byKind(npOut, 'StatefulSet')[0] ?? '';
+  if (!sts.includes('updateStrategy:') || !sts.includes('type: RollingUpdate')) {
+    problems.push('StatefulSet did not render updateStrategy');
+  }
+  if (!sts.includes('topologySpreadConstraints:') || !sts.includes('topologyKey: kubernetes.io/hostname')) {
+    problems.push('StatefulSet did not render topologySpreadConstraints');
+  }
+  const pdb = byKind(npOut, 'PodDisruptionBudget')[0] ?? '';
+  if (!/^\s*maxUnavailable:\s*0\b/m.test(pdb) || /^\s*minAvailable:/m.test(pdb)) {
+    problems.push('PodDisruptionBudget with maxUnavailable=0 did not emit maxUnavailable without minAvailable');
+  }
+  if (!np.includes('app.kubernetes.io/instance: ci') || !/egress:[\s\S]*port: 2785/.test(np)) {
+    problems.push('NetworkPolicy with egress did not auto-inject same-release pod egress on TCP 2785');
+  }
+  try {
+    renderValues('env: null\nsecretEnv: null\n');
+    renderValues('env:\n  PORT: null\nsecretEnv:\n  PORT: null\n');
+  } catch (error) {
+    problems.push(`env/secretEnv null handling failed schema validation: ${String(error.stderr ?? error.message).split('\n')[0]}`);
+  }
+  const bigPdb = byKind(
+    renderValues('podDisruptionBudget:\n  enabled: true\n  maxUnavailable: 1000000\n'),
+    'PodDisruptionBudget',
+  )[0] ?? '';
+  if (!/^\s*maxUnavailable:\s*1000000\s*$/m.test(bigPdb)) {
+    problems.push('PodDisruptionBudget with large integer maxUnavailable rendered in scientific notation');
+  }
+  const zeroNotes = execFileSync(
+    'docker',
+    ['run', '--rm', '-v', `${CHARTS}:/charts:ro`, HELM_IMAGE, 'install', 'ci', '/charts/openwa', '--dry-run=client', '--set', 'replicaCount=0'],
+    { encoding: 'utf8', maxBuffer: 1 << 24 },
+  );
+  if (!zeroNotes.includes('Scaled to zero replicas') || zeroNotes.includes('Single-replica mode')) {
+    problems.push('NOTES.txt misreported replicaCount=0 as single-replica mode');
+  }
+  const pctPdb = byKind(
+    renderValues('podDisruptionBudget:\n  enabled: true\n  maxUnavailable: "50%"\n'),
+    'PodDisruptionBudget',
+  )[0] ?? '';
+  if (!/^\s*maxUnavailable:\s*"?50%"?\s*$/m.test(pctPdb) || /^\s*minAvailable:/m.test(pctPdb)) {
+    problems.push('PodDisruptionBudget with maxUnavailable="50%" did not emit maxUnavailable without minAvailable');
+  }
+  for (const bad of ['""', '"not-a-percent"']) {
+    let rejected = false;
+    try {
+      renderValues(`podDisruptionBudget:\n  enabled: true\n  maxUnavailable: ${bad}\n`);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) {
+      problems.push(`values.schema.json accepted invalid podDisruptionBudget.maxUnavailable=${bad}`);
+    }
+  }
+  check(
+    'networkpolicy-updatestrategy-topologyspread-and-pdb-maxunavailable',
+    problems.length === 0,
+    problems.length ? problems.join('; ') : 'NetworkPolicy (including same-release egress), env/secretEnv null handling, updateStrategy, topologySpreadConstraints, and PDB validation render cleanly',
+  );
+}
+
+// Large integer values render as exact decimals (never float64 scientific notation), and required
+// top-level blocks / enabled ingress fields fail schema validation when null or empty.
+{
+  const problems = [];
+  const bigSts = byKind(
+    renderValues(
+      'terminationGracePeriodSeconds: 1000000\n' +
+      'startupProbe:\n' +
+      '  periodSeconds: 1000000\n' +
+      '  failureThreshold: 1000000\n',
+    ),
+    'StatefulSet',
+  )[0] ?? '';
+  if (!/^\s*terminationGracePeriodSeconds:\s*1000000\s*$/m.test(bigSts)) {
+    problems.push('terminationGracePeriodSeconds=1000000 rendered in scientific notation');
+  }
+  if (!/^\s*periodSeconds:\s*1000000\s*$/m.test(bigSts)) {
+    problems.push('startupProbe.periodSeconds=1000000 rendered in scientific notation');
+  }
+  if (!/^\s*failureThreshold:\s*1000000\s*$/m.test(bigSts)) {
+    problems.push('startupProbe.failureThreshold=1000000 rendered in scientific notation');
+  }
+  // `--set-string` and a quoted value both give a string, which earlier charts accepted.
+  const stringPort = byKind(render('--set-string', 'service.port=8080'), 'Service').find(d => nameOf(d) === 'ci-openwa') ?? '';
+  if (!/^\s*port:\s*8080\s*$/m.test(stringPort)) {
+    problems.push('service.port given as a string does not render as the Service port');
+  }
+  for (const [label, yamlText] of [
+    ['image: null', 'image: null\n'],
+    ['service: null', 'service: null\n'],
+    ['persistence: null', 'persistence: null\n'],
+    ['service.port out of range', 'service:\n  port: 70000\n'],
+    ['service.port out of range as a string', 'service:\n  port: "70000"\n'],
+    ['service.port that is no number', 'service:\n  port: http\n'],
+    ['enabled ingress with empty host', 'ingress:\n  enabled: true\n  host: ""\n'],
+    ['enabled ingress with empty paths', 'ingress:\n  enabled: true\n  paths: []\n'],
+  ]) {
+    let rejected = false;
+    try {
+      renderValues(yamlText);
+    } catch {
+      rejected = true;
+    }
+    if (!rejected) {
+      problems.push(`values.schema.json accepted invalid configuration: ${label}`);
+    }
+  }
+  check(
+    'integer-formatting-and-core-block-schema-guards',
+    problems.length === 0,
+    problems.length ? problems.join('; ') : 'large integers format as decimal and null/invalid image, service, persistence, and enabled ingress values are rejected',
   );
 }
 

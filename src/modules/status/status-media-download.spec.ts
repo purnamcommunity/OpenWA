@@ -37,6 +37,7 @@ import { GetObjectCommand } from '@aws-sdk/client-s3';
 import { StorageService } from '../../common/storage/storage.service';
 import { StatusController } from './status.controller';
 import { StatusService } from './status.service';
+import { SendIdempotencyService } from '../message/idempotency/send-idempotency.service';
 import { waitUntil } from '../../../test/helpers/wait-until';
 
 const { mockSend } = jest.requireMock<{ mockSend: jest.Mock }>('@aws-sdk/client-s3');
@@ -85,6 +86,11 @@ function get(port: number, route: string, opts: { abortAfterFirstChunk?: boolean
   });
 }
 
+/** Fail the store's body a moment after the gateway began to read it: before that, nothing would hear the error. */
+const failOnceRead = (body: Readable): void => {
+  body.once('resume', () => setTimeout(() => body.destroy(new Error('connection reset by the store')), 50));
+};
+
 // A deadline of thirty seconds: a socket or a stream closes when the machine gets to it.
 jest.setTimeout(60_000);
 const until = (condition: () => boolean): Promise<void> => waitUntil(condition);
@@ -106,7 +112,10 @@ describe('GET /sessions/:sessionId/status/:statusId/media', () => {
     const service = new StatusService({} as never, {} as never, store as never, storage, {} as never);
     const moduleRef = await Test.createTestingModule({
       controllers: [StatusController],
-      providers: [{ provide: StatusService, useValue: service }],
+      providers: [
+        { provide: StatusService, useValue: service },
+        { provide: SendIdempotencyService, useValue: {} },
+      ],
     }).compile();
     app = moduleRef.createNestApplication({ logger: false });
     await app.listen(0, '127.0.0.1');
@@ -189,7 +198,7 @@ describe('GET /sessions/:sessionId/status/:statusId/media', () => {
     const body = new PassThrough();
     await start('s3');
     s3Body(body, 1000);
-    setTimeout(() => body.destroy(new Error('connection reset by the store')), 50);
+    failOnceRead(body);
 
     const answer = await get(port, '/sessions/sess-1/status/ST1/media');
 
@@ -204,7 +213,7 @@ describe('GET /sessions/:sessionId/status/:statusId/media', () => {
     await start('s3');
     s3Body(body, 1000);
     body.write(Buffer.alloc(10, 1));
-    setTimeout(() => body.destroy(new Error('connection reset by the store')), 50);
+    failOnceRead(body);
 
     const answer = await get(port, '/sessions/sess-1/status/ST1/media');
 

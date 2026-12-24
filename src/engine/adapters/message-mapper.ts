@@ -6,7 +6,7 @@ import {
   PollDetails,
 } from '../interfaces/whatsapp-engine.interface';
 import { readWid, type SerializedWid } from '../types/whatsapp-web-js.types';
-import { chatKind } from '../identity/wa-id';
+import { chatKind, messageIdBeside, toNeutralJid } from '../identity/wa-id';
 
 /**
  * Bounds on an inbound poll, applied by both engines. WhatsApp itself allows 12 options of 100
@@ -35,18 +35,24 @@ export function boundPollOptions(options: string[]): string[] {
  */
 export function mapWwebjsMessageType(raw: string): MessageType {
   switch (raw) {
-    // Besides plain `chat`, a tapped button, list row or template button: WA Web carries the chosen
-    // option's text in the body, and Baileys reports the same replies as `text` (#562). `hsm` and
-    // `interactive` prompts are left out: their body can be empty, and an empty text is worse than
-    // `unknown`.
+    // Besides plain `chat`, a tapped button, list row, template button or native-flow control: WA Web
+    // carries the chosen option's text in the body, and Baileys reports the same replies as `text`
+    // (#562). A native-flow answer with no text is dropped before it is mapped (isUnlistedContentless).
+    // `hsm` and `interactive` prompts are left out: their body can be empty, and an empty text is worse
+    // than `unknown`.
     case 'chat':
     case 'buttons_response':
     case 'list_response':
     case 'template_button_reply':
+    case 'interactive_response':
+    case 'automated_greeting_message': // the greeting of the ad a contact tapped, shown as a text of the business
       return 'text';
     case 'image':
+    case 'instant_image': // disappears after a day at most, as an instant video does
       return 'image';
     case 'video':
+    case 'instant_video':
+    case 'ptv': // a round video note, `ptvMessage` on Baileys
       return 'video';
     case 'audio':
       return 'audio';
@@ -71,6 +77,8 @@ export function mapWwebjsMessageType(raw: string): MessageType {
       return 'order';
     case 'product':
       return 'product';
+    case 'biz_content_placeholder': // a message WhatsApp withholds from linked devices, `placeholderMessage` on Baileys
+      return 'masked';
     default:
       return 'unknown';
   }
@@ -99,13 +107,23 @@ export interface RawMessageFields {
   vCards?: string[];
   /** Set on group messages: the participant WID that actually sent the message. */
   author?: string;
-  /** WIDs @mentioned in the message; whatsapp-web.js attaches this to every Message. */
-  mentionedIds?: string[];
+  /**
+   * WIDs @mentioned in the message; whatsapp-web.js attaches this to every Message. Its type says strings, which
+   * an event carries, but a message read from the page, as the chat history is, carries the Wid objects.
+   */
+  mentionedIds?: Array<SerializedWid | string>;
   /** Whether the message was forwarded, and how many times; whatsapp-web.js sets both on every Message. */
   isForwarded?: boolean;
   forwardingScore?: number;
   /** Raw wwebjs payload; `notifyName` carries the sender's push name without an extra lookup. */
-  _data?: { notifyName?: string; ephemeralDuration?: number; replyCount?: number };
+  _data?: {
+    notifyName?: string;
+    ephemeralDuration?: number;
+    replyCount?: number;
+    /** What ties the message to another one, and that one's id: `HD_IMAGE_DUAL_UPLOAD`, `MEDIA_ALBUM`, ... */
+    associationType?: string;
+    parentMsgKey?: SerializedWid;
+  };
   /** Poll question, on a `poll_creation` message (whatsapp-web.js Message.js:332). */
   pollName?: string;
   /**
@@ -126,7 +144,7 @@ export interface RawMessageFields {
   /** Product title / description. whatsapp-web.js exposes these only for a product card. */
   title?: string;
   description?: string;
-  /** The catalog owner's JID, on a shared product card. */
+  /** The catalog owner's JID as the sender's client wrote it (`@s.whatsapp.net`), on a shared product card. */
   businessOwnerJid?: string;
 }
 
@@ -192,9 +210,10 @@ export function buildIncomingMessageBase(msg: RawMessageFields): IncomingMessage
     incoming.author = msg.author;
   }
 
-  // @mentioned WIDs, when present — used for command targeting (e.g. `/tr grant @user`).
-  if (msg.mentionedIds && msg.mentionedIds.length > 0) {
-    incoming.mentionedIds = msg.mentionedIds;
+  // @mentioned WIDs, when present: used for command targeting (e.g. `/tr grant @user`).
+  const mentionedIds = (msg.mentionedIds ?? []).flatMap(id => readWid(id) ?? []);
+  if (mentionedIds.length > 0) {
+    incoming.mentionedIds = mentionedIds;
   }
 
   // Forwarded content is not the sender's own words; surface that so consumers do not attribute it to them.
@@ -243,6 +262,12 @@ export function buildIncomingMessageBase(msg: RawMessageFields): IncomingMessage
     incoming.replyCount = msg._data.replyCount;
   }
 
+  // The copy a phone sends beside a photo or video: WhatsApp Web keeps it hidden, and the library delivers it.
+  const original = readWid(msg._data?.parentMsgKey);
+  if (original && String(msg._data?.associationType).endsWith('_DUAL_UPLOAD')) {
+    incoming.hdCopyOf = messageIdBeside(incoming.id, original);
+  }
+
   // Commerce ids, keyed off the mapped type so a stray `title` on some other message shape cannot
   // fabricate a product. Without the id neither entry is actionable, so both are then left unset.
   if (incoming.type === 'order' && msg.orderId) {
@@ -252,7 +277,7 @@ export function buildIncomingMessageBase(msg: RawMessageFields): IncomingMessage
       productId: msg.productId,
       ...(msg.title ? { title: msg.title } : {}),
       ...(msg.description ? { description: msg.description } : {}),
-      ...(msg.businessOwnerJid ? { businessOwnerJid: msg.businessOwnerJid } : {}),
+      ...(msg.businessOwnerJid ? { businessOwnerJid: toNeutralJid(msg.businessOwnerJid) } : {}),
     };
   }
 

@@ -137,6 +137,9 @@
 #   (bh) restore.sh snapshots external symlink targets for .env.generated and database.sql, refuses
 #       dangling symlinks in preflight without replacing them or taking snapshots, and cleans up
 #       PID-suffixed .restore-tmp.$$ files on chmod/mv failures
+#   (bi) padded SESSION_DATA_PATH and BAILEYS_AUTH_DIR keep pre-0.39.2 O only when only O holds sessions,
+#       restore into T on an empty target and into O on an R4 target, and follow the move-aside + rename
+#       recovery steps (R4, R6, R11, R12)
 #
 # Usage: ./scripts/smoke-test-backup-restore.sh
 # Requires: bash, tar, node (restore.sh path resolution). sqlite3 is optional (see (c) and (k)).
@@ -4140,6 +4143,230 @@ if [ "$RC_BH_DB_MV" -eq 0 ] ||
   fail "(bh) mv failure in restore_db leaked temp file or altered target (rc $RC_BH_DB_MV): $OUT_BH_DB_MV"
 fi
 pass "(bh) external symlink snapshots, dangling symlink refusal, and temp file cleanup on chmod/mv failures verified"
+
+echo ""
+echo "==> (bi) padded SESSION_DATA_PATH and BAILEYS_AUTH_DIR across backup, restore, and move-aside recovery"
+BI="$WORK/bi"
+mkdir -p "$BI/r4-baileys/data/baileys /sess-1" "$BI/r4-baileys/data/baileys" \
+  "$BI/restore-empty" "$BI/restore-r4/data/baileys /sess-old" "$BI/restore-r4/data/baileys" \
+  "$BI/r11/data/sessions /session-x" "$BI/r11/data/sessions/.wa-web-cache" \
+  "$BI/r12/data/sessions /session-old" "$BI/r12/data/sessions/session-0392"
+
+resolve_bi() {
+  (cd "$1" && bash -c 'DATA_DIR=./data; . "$1"; openwa_resolve "$2" "$3" path' _ "$REPO_ROOT/scripts/lib-env.sh" "$2" "$3")
+}
+
+# 1. R4 backup.sh on Baileys: last_known_wa_version.json in T does not count as sessions, so O is archived.
+make_fixture "$BI/r4-baileys/data/main.sqlite" "bi-main"
+make_fixture "$BI/r4-baileys/data/openwa.sqlite" "bi-data"
+printf '{"ok":1}\n' >"$BI/r4-baileys/data/baileys /sess-1/creds.json"
+printf '{}\n' >"$BI/r4-baileys/data/baileys/last_known_wa_version.json"
+printf 'BAILEYS_AUTH_DIR="./data/baileys "\n' >"$BI/r4-baileys/.env"
+OUT_BI_B="$(cd "$BI/r4-baileys" && BACKUP_DIR="$BI/out-baileys" "$BACKUP" 2>&1)"
+ARCHIVE_BI="$(ls "$BI"/out-baileys/openwa-backup-*.tar.gz)"
+if ! tar_lists -tzf "$ARCHIVE_BI" -x './baileys/sess-1/creds.json'; then
+  fail "(bi) backup.sh on R4 BAILEYS_AUTH_DIR did not archive O's session credentials"
+fi
+if ! grep -qF 'Move the trimmed directory aside' <<<"$OUT_BI_B" ||
+  ! grep -qF 'mv "./data/baileys" "./data/baileys.0.39.2"' <<<"$OUT_BI_B" ||
+  ! grep -qF 'mv "./data/baileys " "./data/baileys"' <<<"$OUT_BI_B"; then
+  fail "(bi) backup.sh on R4 BAILEYS_AUTH_DIR did not emit move-aside warning: $OUT_BI_B"
+fi
+
+# 2. Empty restore target: no sessions in O, so restore.sh writes into trimmed T (data/baileys).
+printf 'BAILEYS_AUTH_DIR="./data/baileys "\n' >"$BI/restore-empty/.env"
+(
+  cd "$BI/restore-empty"
+  "$RESTORE" "$ARCHIVE_BI" >/dev/null
+)
+if [ ! -f "$BI/restore-empty/data/baileys/sess-1/creds.json" ] || [ -d "$BI/restore-empty/data/baileys " ]; then
+  fail "(bi) restore.sh into empty target did not write to trimmed T (data/baileys)"
+fi
+if [ "$(resolve_bi "$BI/restore-empty" BAILEYS_AUTH_DIR ./data/baileys)" != "./data/baileys" ]; then
+  fail "(bi) openwa_resolve after empty-target restore did not resolve trimmed T"
+fi
+
+# 3. R4 restore target (O already holds sessions, T empty): restore.sh resolves and refills O.
+printf '{}\n' >"$BI/restore-r4/data/baileys /sess-old/creds.json"
+printf 'BAILEYS_AUTH_DIR="./data/baileys "\n' >"$BI/restore-r4/.env"
+(
+  cd "$BI/restore-r4"
+  "$RESTORE" "$ARCHIVE_BI" --force >/dev/null
+)
+if [ ! -f "$BI/restore-r4/data/baileys /sess-1/creds.json" ] || [ -d "$BI/restore-r4/data/baileys/sess-1" ]; then
+  fail "(bi) restore.sh into R4 target did not restore into O"
+fi
+if [ "$(resolve_bi "$BI/restore-r4" BAILEYS_AUTH_DIR ./data/baileys 2>/dev/null)" != "./data/baileys " ]; then
+  fail "(bi) openwa_resolve after R4 restore did not resolve O"
+fi
+
+# 4. R4 -> R11 on SESSION_DATA_PATH: backup archives O even when T exists with .wa-web-cache, then move-aside puts O in T.
+make_fixture "$BI/r11/data/main.sqlite" "bi-r11-main"
+make_fixture "$BI/r11/data/openwa.sqlite" "bi-r11-data"
+printf 'pre-0392\n' >"$BI/r11/data/sessions /session-x/marker"
+printf 'cache\n' >"$BI/r11/data/sessions/.wa-web-cache/marker"
+printf 'SESSION_DATA_PATH="./data/sessions "\n' >"$BI/r11/.env"
+OUT_BI_R11="$(cd "$BI/r11" && BACKUP_DIR="$BI/out-r11" "$BACKUP" 2>&1)"
+ARCHIVE_R11="$(ls "$BI"/out-r11/openwa-backup-*.tar.gz)"
+if ! tar_lists -tzf "$ARCHIVE_R11" -x './sessions/session-x/marker'; then
+  fail "(bi) backup.sh on R4 SESSION_DATA_PATH did not archive O's session-x"
+fi
+if ! grep -qF 'mv "./data/sessions" "./data/sessions.0.39.2"' <<<"$OUT_BI_R11" ||
+  ! grep -qF 'mv "./data/sessions " "./data/sessions"' <<<"$OUT_BI_R11"; then
+  fail "(bi) backup.sh on R4 SESSION_DATA_PATH did not print move-aside commands: $OUT_BI_R11"
+fi
+(
+  cd "$BI/r11"
+  mv "./data/sessions" "./data/sessions.0.39.2"
+  mv "./data/sessions " "./data/sessions"
+)
+if [ "$(cat "$BI/r11/data/sessions/session-x/marker")" != "pre-0392" ] ||
+  [ ! -f "$BI/r11/data/sessions.0.39.2/.wa-web-cache/marker" ]; then
+  fail "(bi) R11 move-aside + rename did not preserve session-x in T and old T in .0.39.2"
+fi
+if [ "$(resolve_bi "$BI/r11" SESSION_DATA_PATH ./data/sessions)" != "./data/sessions" ]; then
+  fail "(bi) openwa_resolve after R11 move-aside did not switch to T"
+fi
+
+# 5. R6 -> R12 on SESSION_DATA_PATH: both O and T hold sessions, backup uses T, then move-aside preserves 0.39.2 sessions in .0.39.2.
+make_fixture "$BI/r12/data/main.sqlite" "bi-r12-main"
+make_fixture "$BI/r12/data/openwa.sqlite" "bi-r12-data"
+printf 'old\n' >"$BI/r12/data/sessions /session-old/marker"
+printf 'new-0392\n' >"$BI/r12/data/sessions/session-0392/marker"
+printf 'SESSION_DATA_PATH="./data/sessions "\n' >"$BI/r12/.env"
+OUT_BI_R12="$(cd "$BI/r12" && BACKUP_DIR="$BI/out-r12" "$BACKUP" 2>&1)"
+ARCHIVE_R12="$(ls "$BI"/out-r12/openwa-backup-*.tar.gz)"
+if ! tar_lists -tzf "$ARCHIVE_R12" -x './sessions/session-0392/marker' ||
+  tar_lists -tzf "$ARCHIVE_R12" -x './sessions/session-old/marker'; then
+  fail "(bi) backup.sh on R6 SESSION_DATA_PATH did not archive T alone"
+fi
+if ! grep -qF 'mv "./data/sessions" "./data/sessions.0.39.2"' <<<"$OUT_BI_R12" ||
+  ! grep -qF 'mv "./data/sessions " "./data/sessions"' <<<"$OUT_BI_R12"; then
+  fail "(bi) backup.sh on R6 SESSION_DATA_PATH did not print move-aside commands: $OUT_BI_R12"
+fi
+(
+  cd "$BI/r12"
+  mv "./data/sessions" "./data/sessions.0.39.2"
+  mv "./data/sessions " "./data/sessions"
+)
+if [ "$(cat "$BI/r12/data/sessions/session-old/marker")" != "old" ] ||
+  [ "$(cat "$BI/r12/data/sessions.0.39.2/session-0392/marker")" != "new-0392" ]; then
+  fail "(bi) R12 move-aside + rename did not move O into T and 0.39.2 into .0.39.2"
+fi
+if [ "$(resolve_bi "$BI/r12" SESSION_DATA_PATH ./data/sessions)" != "./data/sessions" ]; then
+  fail "(bi) openwa_resolve after R12 move-aside did not resolve T"
+fi
+pass "(bi) padded SESSION_DATA_PATH and BAILEYS_AUTH_DIR across backup, restore, and R11/R12 recovery"
+
+# ---------------------------------------------------------------------------
+# (bj) When TMPDIR is unset, backup.sh defaults its staging directory to BACKUP_DIR
+# (and restore.sh defaults its staging directory to the archive directory when writable)
+# rather than /tmp, and both leave zero staging directories behind.
+# ---------------------------------------------------------------------------
+BJ="$WORK/bj"
+mkdir -p "$BJ/data" "$BJ/out" "$BJ/bin" "$BJ/restored"
+make_fixture "$BJ/data/main.sqlite" "bj-main"
+make_fixture "$BJ/data/openwa.sqlite" "bj-data"
+REAL_MKTEMP="$(command -v mktemp)"
+cat >"$BJ/bin/mktemp" <<EOF
+#!/usr/bin/env bash
+out="\$("$REAL_MKTEMP" "\$@")"
+echo "\$out" >> "$BJ/mktemp.log"
+printf '%s\n' "\$out"
+EOF
+chmod +x "$BJ/bin/mktemp"
+(cd "$BJ" && env -u TMPDIR PATH="$BJ/bin:$PATH" BACKUP_DIR="$BJ/out" "$BACKUP" >/dev/null 2>&1)
+if ! grep -Fq "$BJ/out/openwa-stage." "$BJ/mktemp.log"; then
+  fail "(bj) backup.sh with unset TMPDIR did not stage under BACKUP_DIR (mktemp log: $(cat "$BJ/mktemp.log"))"
+fi
+if grep -Fq "/tmp/openwa-stage." "$BJ/mktemp.log"; then
+  fail "(bj) backup.sh with unset TMPDIR staged under /tmp"
+fi
+if ls -d "$BJ/out"/openwa-stage.* >/dev/null 2>&1; then
+  fail "(bj) backup.sh left openwa-stage.* directory in BACKUP_DIR after completion"
+fi
+ARCHIVE_BJ="$(ls "$BJ"/out/openwa-backup-*.tar.gz)"
+if [ ! -f "$ARCHIVE_BJ" ]; then
+  fail "(bj) backup.sh with unset TMPDIR did not produce an archive in BACKUP_DIR"
+fi
+: >"$BJ/mktemp.log"
+mkdir -p "$BJ/restored/data"
+(cd "$BJ/restored" && env -u TMPDIR -u OPENWA_RESTORE_SNAPSHOT_DIR PATH="$BJ/bin:$PATH" OPENWA_DATA_DIR="$BJ/restored/data" "$RESTORE" "$ARCHIVE_BJ" --force >/dev/null 2>&1)
+if ! grep -Fq "$BJ/out/openwa-restore-stage." "$BJ/mktemp.log"; then
+  fail "(bj) restore.sh with unset TMPDIR did not stage under archive dir (mktemp log: $(cat "$BJ/mktemp.log"))"
+fi
+if ls -d "$BJ/out"/openwa-restore-stage.* >/dev/null 2>&1; then
+  fail "(bj) restore.sh left openwa-restore-stage.* directory behind after completion"
+fi
+# Archive inside OPENWA_DATA_DIR/backups (official container layout) must NOT stage inside DATA_DIR
+# or leak unpacked staging files into the safety snapshot.
+: >"$BJ/mktemp.log"
+mkdir -p "$BJ/in-data/data/backups" "$BJ/snaps"
+make_fixture "$BJ/in-data/data/main.sqlite" "bj-old-main"
+make_fixture "$BJ/in-data/data/openwa.sqlite" "bj-old-data"
+cp "$ARCHIVE_BJ" "$BJ/in-data/data/backups/archive.tar.gz"
+(cd "$BJ/in-data" && env -u TMPDIR PATH="$BJ/bin:$PATH" OPENWA_DATA_DIR="$BJ/in-data/data" OPENWA_RESTORE_SNAPSHOT_DIR="$BJ/snaps/run-1" "$RESTORE" "$BJ/in-data/data/backups/archive.tar.gz" --force >/dev/null 2>&1)
+if grep -Fq "$BJ/in-data/data/" "$BJ/mktemp.log"; then
+  fail "(bj) restore.sh staged inside OPENWA_DATA_DIR when archive was under DATA_DIR/backups: $(cat "$BJ/mktemp.log")"
+fi
+if ! grep -Fq "$BJ/snaps/openwa-restore-stage." "$BJ/mktemp.log"; then
+  fail "(bj) restore.sh did not stage under nearest existing writable ancestor of not-yet-created OPENWA_RESTORE_SNAPSHOT_DIR: $(cat "$BJ/mktemp.log")"
+fi
+if find "$BJ/snaps" -name 'openwa-restore-stage.*' | grep -q .; then
+  fail "(bj) restore.sh leaked staging directory inside snapshot tree"
+fi
+# Explicit TMPDIR pointing inside OPENWA_DATA_DIR must be refused before staging or extracting anything.
+: >"$BJ/mktemp.log"
+set +e
+OUT_BJ_BAD="$(cd "$BJ/in-data" && TMPDIR="$BJ/in-data/data/backups" PATH="$BJ/bin:$PATH" OPENWA_DATA_DIR="$BJ/in-data/data" OPENWA_RESTORE_SNAPSHOT_DIR="$BJ/snaps/run-2" "$RESTORE" "$ARCHIVE_BJ" --force 2>&1)"
+RC_BJ_BAD=$?
+set -e
+if [ "$RC_BJ_BAD" -eq 0 ] || ! grep -Fq "must not equal or lie inside OPENWA_DATA_DIR" <<<"$OUT_BJ_BAD"; then
+  fail "(bj) restore.sh did not refuse TMPDIR inside OPENWA_DATA_DIR (rc=$RC_BJ_BAD): $OUT_BJ_BAD"
+fi
+if [ -s "$BJ/mktemp.log" ]; then
+  fail "(bj) restore.sh created a staging dir before refusing unsafe TMPDIR: $(cat "$BJ/mktemp.log")"
+fi
+# A disk that cannot hold symbolic links (vfat, exFAT) cannot hold a copy of an open browser profile: both scripts
+# stage in /tmp instead and say so. A failing `ln` on PATH stands in for the disk.
+mkdir -p "$BJ/nolink" "$BJ/fat-restored/data"
+printf '#!/bin/sh\nexit 1\n' >"$BJ/nolink/ln"
+chmod +x "$BJ/nolink/ln"
+: >"$BJ/mktemp.log"
+OUT_BJ_FAT="$(cd "$BJ" && env -u TMPDIR PATH="$BJ/nolink:$BJ/bin:$PATH" BACKUP_DIR="$BJ/fat" "$BACKUP" 2>&1)"
+if ! grep -Fq "/tmp/openwa-stage." "$BJ/mktemp.log" || ! grep -Fq "cannot hold symbolic links" <<<"$OUT_BJ_FAT"; then
+  fail "(bj) backup.sh did not stage in /tmp for a BACKUP_DIR without symbolic links: $OUT_BJ_FAT"
+fi
+: >"$BJ/mktemp.log"
+OUT_BJ_FAT="$(cd "$BJ/fat-restored" && env -u TMPDIR -u OPENWA_RESTORE_SNAPSHOT_DIR PATH="$BJ/nolink:$BJ/bin:$PATH" OPENWA_DATA_DIR="$BJ/fat-restored/data" "$RESTORE" "$(ls "$BJ"/fat/openwa-backup-*.tar.gz)" --force 2>&1)"
+if ! grep -Fq "/tmp/openwa-restore-stage." "$BJ/mktemp.log" || ! grep -Fq "cannot hold symbolic links" <<<"$OUT_BJ_FAT"; then
+  fail "(bj) restore.sh did not stage in /tmp for an archive on a disk without symbolic links: $OUT_BJ_FAT"
+fi
+if [ -n "$(find "$BJ/fat" -name 'openwa-*' ! -name 'openwa-backup-*.tar.gz')" ]; then
+  fail "(bj) the check for symbolic links left something behind: $(ls "$BJ/fat")"
+fi
+# A BACKUP_DIR that takes no new directory (a disk out of space or inodes) cannot take the archive either: the backup
+# stops at once, instead of copying the whole data set into /tmp first. A failing `mktemp` stands in for the disk.
+mkdir -p "$BJ/fullbin"
+cat >"$BJ/fullbin/mktemp" <<EOF
+#!/usr/bin/env bash
+case "\$*" in *"$BJ/full/"*) echo "mktemp: No space left on device" >&2; exit 1 ;; esac
+exec "$BJ/bin/mktemp" "\$@"
+EOF
+chmod +x "$BJ/fullbin/mktemp"
+: >"$BJ/mktemp.log"
+if OUT_BJ_FULL="$(cd "$BJ" && env -u TMPDIR PATH="$BJ/fullbin:$PATH" BACKUP_DIR="$BJ/full" "$BACKUP" 2>&1)" ||
+  grep -Fq "/tmp/openwa-stage." "$BJ/mktemp.log" || ! grep -Fq "No space left on device" <<<"$OUT_BJ_FULL"; then
+  fail "(bj) backup.sh did not stop at a BACKUP_DIR that takes no new directory: $OUT_BJ_FULL"
+fi
+# A BACKUP_DIR inside a directory that is archived would be copied into itself.
+mkdir -p "$BJ/data/media"
+: >"$BJ/mktemp.log"
+OUT_BJ_IN="$(cd "$BJ" && env -u TMPDIR PATH="$BJ/bin:$PATH" BACKUP_DIR="$BJ/data/media/backups" "$BACKUP" 2>&1)"
+if ! grep -Fq "/tmp/openwa-stage." "$BJ/mktemp.log" || ! grep -Fq "which is archived" <<<"$OUT_BJ_IN"; then
+  fail "(bj) backup.sh staged inside a directory it archives: $OUT_BJ_IN"
+fi
+pass "(bj) backup.sh and restore.sh stage safely outside OPENWA_DATA_DIR, in /tmp only where they have to, and clean up"
 
 echo ""
 echo "All smoke tests passed!"

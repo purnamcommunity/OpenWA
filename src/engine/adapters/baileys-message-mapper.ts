@@ -13,8 +13,9 @@ import { boundPollOptions, boundPollText } from './message-mapper';
 /**
  * Content types that change or annotate another message and carry nothing of their own: a poll vote,
  * an in-chat pin, a keep-in-chat toggle, an album header (its photos arrive as their own messages), an
- * encrypted reaction, an event RSVP, an encrypted edit and an encrypted comment. Mapped, they would
- * surface as a bodyless `unknown` message, so the live and history paths drop them instead. The live
+ * encrypted reaction, an event RSVP, an encrypted edit, an encrypted comment, an option added to a poll, a
+ * note that someone shared a status on (WhatsApp shows none) and a notice of a chat's sharing settings. Mapped,
+ * they would surface as a bodyless `unknown` message, so the live and history paths drop them instead. The live
  * path first reads an encrypted edit or reaction it holds the secret for (baileys-secret-payload.ts),
  * and drops only what it cannot read.
  */
@@ -27,21 +28,47 @@ export const BAILEYS_NON_CONTENT_TYPES: ReadonlySet<string> = new Set([
   'encEventResponseMessage',
   'secretEncryptedMessage',
   'encCommentMessage',
+  'pollAddOptionMessage',
+  'statusNotificationMessage',
+  'limitSharingMessage',
+  'acp2SettingMessage',
+  // A scheduled message still sealed. Baileys hands it over again under the same id, with its content, once WhatsApp
+  // sends the key; a stored placeholder would make that delivery a duplicate.
+  'conditionalRevealMessage',
 ]);
+
+/**
+ * Whether a message has no content of its own: one of the types above, or the answer to a business's request to call,
+ * which WhatsApp Web shows nowhere.
+ */
+export function hasNoContentOfItsOwn(content: proto.IMessage | null | undefined, type: string | undefined): boolean {
+  return (
+    (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type)) ||
+    content?.interactiveResponseMessage?.nativeFlowResponseMessage?.name === 'call_permission_request'
+  );
+}
 
 const FAST_RATCHET_DISTRIBUTION = 'fastRatchetKeySenderKeyDistributionMessage';
 
+/** `ProtocolMessage.Type.REQUEST_WELCOME_MESSAGE`: a client asks a bot to greet it. */
+const REQUEST_WELCOME_MESSAGE = 18 as proto.Message.ProtocolMessage.Type;
+
 /**
  * Top-level Message keys that carry no user content: sender-key distributions (Signal traffic every group participant
- * emits on its first write or a key rotation) and history-sync notices. `messageContextInfo` rides along on real
- * content too, so on its own it is not enough to call a message noise (see {@link isNoiseOnly}).
+ * emits on its first write or a key rotation), the root key of a group and the root secret of a chat, history-sync
+ * notices, and `call`, which Baileys makes a message of when a group call rings, besides the `call` event that reports
+ * it. `messageContextInfo` rides along on real content too, so on its own it is not enough to call a message noise (see
+ * {@link isNoiseOnly}).
  */
 export const PROTOCOL_NOISE_KEYS: ReadonlySet<string> = new Set([
   'senderKeyDistributionMessage',
   FAST_RATCHET_DISTRIBUTION,
+  'groupRootKeyShare',
+  'rootSecretDistributeMessage',
   'messageContextInfo',
   'messageHistoryNotice',
   'messageHistoryBundle',
+  'call',
 ]);
 
 /** The helpers of the loaded library that name the content a message carries. */
@@ -62,6 +89,47 @@ export function isNoiseOnly(content: object | null | undefined, ciphertextStub =
     keys.every(key => PROTOCOL_NOISE_KEYS.has(key)) &&
     (ciphertextStub || keys.some(key => key !== 'messageContextInfo'))
   );
+}
+
+/**
+ * The `FutureProofMessage` envelopes around ordinary content that WhatsApp Web opens (WAWebFutureproofProtoUtils and its
+ * sticker parser) and Baileys' `normalizeMessageContent` does not.
+ */
+export const UNOPENED_WRAPPERS = [
+  'lottieStickerMessage',
+  'groupMentionedMessage',
+  'spoilerMessage',
+  'botInvokeMessage',
+  'botForwardedMessage',
+  'botGroupParticipantMessage',
+  'questionMessage',
+  'questionReplyMessage',
+  'newsletterAdminProfileMessage',
+  'newsletterAdminProfileStatusMessage',
+  'newsletterScheduledMessage',
+  'audioStickerPackMessage',
+] as const;
+
+/** The content inside the first of `UNOPENED_WRAPPERS` a normalized message carries. */
+export const unopenedInner = (content: proto.IMessage | null | undefined): proto.IMessage | undefined =>
+  UNOPENED_WRAPPERS.map(name => content?.[name]?.message).find(Boolean) ?? undefined;
+
+/**
+ * Unwrap a Baileys message's protobuf envelopes, including those Baileys leaves closed ({@link UNOPENED_WRAPPERS}).
+ * Bounded to five passes like Baileys' own `normalizeMessageContent`.
+ */
+export function normalizeBaileysContent(
+  message: proto.IMessage | null | undefined,
+  normalizeMessageContent?: ContentTypeLib['normalizeMessageContent'],
+): proto.IMessage | undefined {
+  let current: proto.IMessage | undefined = message ?? undefined;
+  for (let depth = 0; depth < 5 && current; depth++) {
+    const normalized: proto.IMessage = normalizeMessageContent?.(current) ?? current;
+    const inner = unopenedInner(normalized);
+    if (!inner) return normalized;
+    current = inner;
+  }
+  return current;
 }
 
 /**
@@ -98,16 +166,19 @@ export function withoutFastRatchetDistribution<T extends { message?: proto.IMess
 }
 
 /**
- * Whether a normalized message is none of its own: protocol noise alone, or a type that only changes or annotates
- * another message (BAILEYS_NON_CONTENT_TYPES). The live path and the history capture drop such a message, and every
- * list that has to agree with them asks this.
+ * Whether a normalized message is none of its own: protocol noise alone, one that {@link hasNoContentOfItsOwn}, or a
+ * request for a bot's greeting, which the library counts because it does not open the `botInvokeMessage` around it. The
+ * live path and the history capture drop such a message, and every list that has to agree with them asks this.
  */
 export function isNonContent(
   content: proto.IMessage | null | undefined,
   getContentType: ContentTypeLib['getContentType'],
 ): boolean {
-  const type = contentTypeOf(content, getContentType);
-  return isNoiseOnly(content) || (type !== undefined && BAILEYS_NON_CONTENT_TYPES.has(type));
+  return (
+    isNoiseOnly(content) ||
+    content?.protocolMessage?.type === REQUEST_WELCOME_MESSAGE ||
+    hasNoContentOfItsOwn(content, contentTypeOf(content, getContentType))
+  );
 }
 
 /**
@@ -201,7 +272,7 @@ export function countedMessageKind(message: WAMessage, lib: CountedMessageLib): 
     return undefined;
   // A comment decrypted by the library replaces its encrypted original under the same key, and is dropped as it is.
   if (message.commentMetadata) return 'noContent';
-  return isNonContent(lib.normalizeMessageContent(message.message) ?? message.message, lib.getContentType)
+  return isNonContent(normalizeBaileysContent(message.message, lib.normalizeMessageContent), lib.getContentType)
     ? 'noContent'
     : 'content';
 }
@@ -222,8 +293,8 @@ const droppedMessageTimes = new WeakMap<object, number>();
  * A chat of a history chunk or an upsert, without the time and message of a last message that is none of its own. While
  * the library's event buffer holds such a chat, it merges a chat update into it: the update's message, its time and its
  * count added to the chunk's. The chat then reached the store with a time that is the message's, which brings back a
- * chat WhatsApp deleted, and with the message as its last. The time is taken out only when it is the message's: after a
- * message that came before the chunk it is the chunk's own, and stays.
+ * chat WhatsApp deleted, and with the message as its last. The time is taken out only when it is the message's: a chunk
+ * newer than a message that came before it keeps its own, which stays.
  *
  * As for a live update ({@link withoutNonContentMessage}), only a chat that counts exactly `count` messages is
  * recognised, one by default: a received message leaves a count of one, one of the account's own leaves none. A larger
@@ -271,7 +342,9 @@ export function droppedMessageTime(chat: object): number | undefined {
 function nonContentLast(chat: Partial<Chat>, lib: ContentTypeLib | undefined): proto.IWebMessageInfo | undefined {
   const last = chat.messages?.[0]?.message;
   if (!lib || !last?.message || last.messageStubType) return undefined;
-  return isNonContent(lib.normalizeMessageContent(last.message) ?? last.message, lib.getContentType) ? last : undefined;
+  return isNonContent(normalizeBaileysContent(last.message, lib.normalizeMessageContent), lib.getContentType)
+    ? last
+    : undefined;
 }
 
 /**
@@ -334,8 +407,9 @@ export function mapBaileysMessageType(
     case 'pollCreationMessageV3':
     case 'pollCreationMessageV4':
     case 'pollCreationMessageV5':
+    case 'pollCreationMessageV6':
       // Native polls; WhatsApp bumps the content key across versions, all map to the same neutral type.
-      // V4 and V5 are read from the pinned library's proto schema (see pollCreationOf).
+      // V4 to V6 are read from the pinned library's proto schema (see pollCreationOf).
       return 'poll';
     case 'interactiveMessage':
     case 'buttonsMessage':
@@ -396,6 +470,7 @@ export interface BaileysBodyContent {
   pollCreationMessageV2?: { name?: string | null } | null;
   pollCreationMessageV3?: { name?: string | null } | null;
   pollCreationMessageV5?: { name?: string | null } | null;
+  pollCreationMessageV6?: { name?: string | null } | null;
   /** A wrapper whose inner message carries the poll under one of the keys above. */
   pollCreationMessageV4?: { message?: PollCreationKeys<{ name?: string | null }> | null } | null;
   /** A shared WhatsApp event; only its display name is surfaced as text. */
@@ -429,20 +504,22 @@ interface PollCreationKeys<P> {
   pollCreationMessageV2?: P | null;
   pollCreationMessageV3?: P | null;
   pollCreationMessageV5?: P | null;
+  pollCreationMessageV6?: P | null;
 }
 
 /**
  * The poll a message carries under one of {@link PollCreationKeys}. `pollCreationMessageV4` is a
  * FutureProofMessage that the library's normalizeMessageContent does not open, so callers read its
- * inner message with this once, one level down. V4 and V5 (a PollCreationMessage with quiz fields)
- * are handled from the proto schema of the pinned library; no inbound message under either key has
- * been captured from a live account.
+ * inner message with this once, one level down. V4 to V6 (V5 and V6 are a PollCreationMessage with
+ * more fields) are handled from the proto schema of the pinned library; no inbound message under any
+ * of these keys has been captured from a live account.
  */
 const pollCreationOf = <P>(content: PollCreationKeys<P> | null | undefined): P | undefined =>
   content?.pollCreationMessage ??
   content?.pollCreationMessageV2 ??
   content?.pollCreationMessageV3 ??
   content?.pollCreationMessageV5 ??
+  content?.pollCreationMessageV6 ??
   undefined;
 
 /**
@@ -475,6 +552,7 @@ export function extractBaileysBody(content: BaileysBodyContent): string {
     pollQuestion(content.pollCreationMessageV2?.name) ??
     pollQuestion(content.pollCreationMessageV3?.name) ??
     pollQuestion(content.pollCreationMessageV5?.name) ??
+    pollQuestion(content.pollCreationMessageV6?.name) ??
     pollQuestion(pollCreationOf(content.pollCreationMessageV4?.message)?.name) ??
     content.eventMessage?.name ??
     content.buttonsResponseMessage?.selectedDisplayText ??
@@ -493,8 +571,9 @@ export function extractBaileysBody(content: BaileysBodyContent): string {
 
 /**
  * The envelopes Baileys' `normalizeMessageContent` opens (Utils/messages.js), in its order: a disappearing
- * chat's, a view-once item's, a captioned document's, an edit's and a few more. Read here for code that has
- * no handle on the library, the chat preview recorded synchronously by the session store.
+ * chat's, a view-once item's, a captioned document's, an edit's and a few more, then those it leaves closed.
+ * Read here for code that has no handle on the library, the chat preview recorded synchronously by the
+ * session store.
  */
 const CONTENT_WRAPPERS = [
   'ephemeralMessage',
@@ -506,6 +585,8 @@ const CONTENT_WRAPPERS = [
   'associatedChildMessage',
   'groupStatusMessage',
   'groupStatusMessageV2',
+  'audioStickerMessage',
+  ...UNOPENED_WRAPPERS,
 ] as const;
 
 /**
@@ -1201,6 +1282,7 @@ export interface BaileysContextContent {
   pollCreationMessageV2?: BaileysContextCarrier | null;
   pollCreationMessageV3?: BaileysContextCarrier | null;
   pollCreationMessageV5?: BaileysContextCarrier | null;
+  pollCreationMessageV6?: BaileysContextCarrier | null;
   /** A poll wrapper; the poll inside it carries the `contextInfo`. */
   pollCreationMessageV4?: { message?: object | null } | null;
 }
@@ -1436,7 +1518,7 @@ export interface BaileysIncomingFields {
   font?: number;
   /** The album a photo or video belongs to; see {@link extractBaileysAlbum}. */
   album?: IncomingMessage['album'];
-  /** The message an HD copy copies; see {@link extractBaileysHdCopy}. */
+  /** The message a copy copies; see {@link extractBaileysHdCopy}. */
   hdCopyOf?: string;
 }
 
@@ -1496,7 +1578,11 @@ export function keyParticipant(key: { participant?: string | null }): string | u
 
 /** `proto.MessageAssociation.AssociationType` values: what ties one message to another. */
 const MEDIA_ALBUM_ASSOCIATION = 1;
-const HD_COPY_ASSOCIATIONS = [5, 10]; // HD_VIDEO_DUAL_UPLOAD, HD_IMAGE_DUAL_UPLOAD
+/**
+ * Every `*_DUAL_UPLOAD`: the copy a phone sends beside a photo or video, in HD, in another encoding or in the original
+ * quality, which WhatsApp never shows as a message. 26 is AVIF_IMAGE_DUAL_UPLOAD, which the bundled proto does not name.
+ */
+const HD_COPY_ASSOCIATIONS = [5, 10, 19, 21, 22, 23, 24, 25, 26];
 
 /** The message, then each message its envelopes wrap, outermost first. */
 function* envelopes(message: proto.IMessage | null | undefined): Generator<proto.IMessage> {
@@ -1537,9 +1623,14 @@ export function extractBaileysAlbum(message: proto.IMessage | null | undefined):
   return id ? { id } : undefined;
 }
 
-/** The id of the message an HD copy copies, from its HD association (see `hdCopyOf`). */
+/** The id of the message a copy copies, from its association (see `hdCopyOf`). */
 export function extractBaileysHdCopy(message: proto.IMessage | null | undefined): string | undefined {
   return associationParent(message, HD_COPY_ASSOCIATIONS);
+}
+
+/** Whether the session drops a status post: the account's own, and the copy sent beside a contact's photo or video. */
+export function isDroppedStatus({ key, message }: Pick<WAMessage, 'key' | 'message'>): boolean {
+  return key.remoteJid === 'status@broadcast' && (key.fromMe === true || extractBaileysHdCopy(message) !== undefined);
 }
 
 /**
