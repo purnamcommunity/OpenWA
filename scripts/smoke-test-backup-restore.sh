@@ -263,7 +263,7 @@ set -e
 if [ "$RC_B" -eq 0 ]; then
   fail "(b) backup.sh exited 0 with no database present (silent empty backup)"
 fi
-if ! printf '%s' "$OUT_B" | grep -q 'main.sqlite'; then
+if ! grep -q 'main.sqlite' <<< "$OUT_B"; then
   fail "(b) error message does not name the missing main database"
 fi
 if [ -n "$(ls "$B/out" 2>/dev/null || true)" ]; then
@@ -280,7 +280,7 @@ set -e
 if [ "$RC_B2" -eq 0 ]; then
   fail "(b) backup.sh exited 0 with the data store missing"
 fi
-if ! printf '%s' "$OUT_B2" | grep -q 'openwa.sqlite'; then
+if ! grep -q 'openwa.sqlite' <<< "$OUT_B2"; then
   fail "(b) error message does not name the missing data store"
 fi
 pass "(b) missing DB -> non-zero exit, clear message, no archive"
@@ -336,7 +336,7 @@ if ! grep -q 'sqlite3' "$D/backup.log"; then
   fail "(d) backup.sh did not print the loud fallback warning"
 fi
 OUT_D="$(cd "$D/dst" && "$RESTORE" "$ARCHIVE_D" 2>&1)"
-if ! printf '%s' "$OUT_D" | grep -q 'CONSISTENCY-WARNING'; then
+if ! grep -q 'CONSISTENCY-WARNING' <<< "$OUT_D"; then
   fail "(d) restore.sh did not surface the consistency warning"
 fi
 if [ "$(cat "$D/dst/data/main.sqlite")" != "d-main" ]; then
@@ -352,7 +352,7 @@ set -e
 if [ "$RC_DS" -eq 0 ]; then
   fail "(d) restore --strict exited 0 on a marked archive"
 fi
-if ! printf '%s' "$OUT_DS" | grep -q -- 'ERROR: --strict given'; then
+if ! grep -q -- 'ERROR: --strict given' <<< "$OUT_DS"; then
   fail "(d) --strict refusal message is not explicit: $OUT_DS"
 fi
 if [ -n "$(ls -A "$D/strict")" ]; then
@@ -392,7 +392,7 @@ set -e
 if [ "$RC_E" -eq 0 ]; then
   fail "(e) min-content check passed an archive missing openwa.sqlite"
 fi
-if ! printf '%s' "$OUT_E" | grep -q 'openwa.sqlite'; then
+if ! grep -q 'openwa.sqlite' <<< "$OUT_E"; then
   fail "(e) error message does not name the missing archive member"
 fi
 if [ -n "$(ls "$E/out" 2>/dev/null || true)" ]; then
@@ -523,13 +523,13 @@ if [ "$RC_H" -eq 0 ]; then
   fail "(h) restore exited 0 on a live target without --force"
 fi
 # ASCII anchors only: the second refusal line carries a UTF-8 dash that must not be grep'd.
-if ! printf '%s' "$OUT_H" | grep -q 'appear live'; then
+if ! grep -q 'appear live' <<< "$OUT_H"; then
   fail "(h) refusal message does not say the target appears live"
 fi
-if ! printf '%s' "$OUT_H" | grep -q -- '--force'; then
+if ! grep -q -- '--force' <<< "$OUT_H"; then
   fail "(h) refusal message does not point at --force"
 fi
-if ! printf '%s' "$OUT_H" | grep -qF "$H/live/main.sqlite"; then
+if ! grep -qF "$H/live/main.sqlite" <<< "$OUT_H"; then
   fail "(h) refusal message does not name the live target"
 fi
 if [ "$(db_fingerprint "$H/live/main.sqlite")" != "hotel-live-main" ]; then
@@ -580,7 +580,7 @@ expect_refused() {
   if [ "$RC" -eq 0 ]; then
     fail "($1) restore exited 0 over a live data store without --force"
   fi
-  if ! printf '%s' "$OUT" | grep -qF "$I/live/openwa.sqlite"; then
+  if ! grep -qF "$I/live/openwa.sqlite" <<< "$OUT"; then
     fail "($1) refusal message does not name the live data store"
   fi
   if [ "$(db_fingerprint "$I/live/openwa.sqlite")" != "india-live-data" ]; then
@@ -644,10 +644,10 @@ if [ "$(id -u)" -ne 0 ]; then
   if [ "$RC_L" -eq 0 ]; then
     fail "(l) backup.sh exited 0 with an unwritable BACKUP_DIR"
   fi
-  if ! printf '%s' "$OUT_L" | grep -q 'BACKUP_DIR=.* is not writable'; then
+  if ! grep -q 'BACKUP_DIR=.* is not writable' <<< "$OUT_L"; then
     fail "(l) error message does not name the unwritable BACKUP_DIR"
   fi
-  if printf '%s' "$OUT_L" | grep -q 'Backing up'; then
+  if grep -q 'Backing up' <<< "$OUT_L"; then
     fail "(l) state was staged before the BACKUP_DIR check"
   fi
   pass "(l) unwritable BACKUP_DIR -> non-zero exit before staging, clear message"
@@ -914,7 +914,7 @@ restore_r "$R/linked.tar.gz"
 if [ "$RC" -eq 0 ]; then
   fail "(r) restore accepted an archive whose media member is a symlink"
 fi
-if ! printf '%s' "$OUT" | grep -q 'symlink'; then
+if ! grep -q 'symlink' <<< "$OUT"; then
   fail "(r) the refusal does not say the archive member is a symlink"
 fi
 if [ "$(db_fingerprint "$R/live/main.sqlite")" != "romeo-live-main" ] || [ ! -f "$R/disk/media/a.jpg" ]; then
@@ -1053,7 +1053,7 @@ if [ "$(id -u)" -ne 0 ]; then
     if [ "$RC" -eq 0 ]; then
       fail "(u) restore exited 0 with an unwritable $1 target"
     fi
-    if ! printf '%s' "$OUT" | grep -q 'cannot write'; then
+    if ! grep -q 'cannot write' <<< "$OUT"; then
       fail "(u) the refusal for an unwritable $1 target does not say so: $OUT"
     fi
     if [ "$(db_fingerprint "$U/live/main.sqlite")" != "uniform-live-main" ]; then
@@ -1122,7 +1122,7 @@ if [ "$(id -u)" -ne 0 ]; then
   if ! tar_lists -tzf "$ARCHIVE_V" -x './media/a.jpg'; then
     fail "(v) backup left out the media the app keeps in ./data/media"
   fi
-  if ! printf '%s' "$OUT_V" | grep -q 'STORAGE_LOCAL_PATH=./uploads'; then
+  if ! grep -q 'STORAGE_LOCAL_PATH=./uploads' <<< "$OUT_V"; then
     fail "(v) the fallback from the leftover ./uploads was not reported"
   fi
   chmod a-w "$V/dst"
@@ -1143,7 +1143,7 @@ if [ "$(id -u)" -ne 0 ]; then
   make_fixture "$V/bare/data/openwa.sqlite" "victor-bare-data"
   printf 'STORAGE_LOCAL_PATH=./uploads\n' >"$V/bare/data/.env.generated"
   OUT_V="$(cd "$V/bare" && BACKUP_DIR="$V/out-bare" "$BACKUP" 2>&1)"
-  if ! printf '%s' "$OUT_V" | grep -q 'WARN: ./uploads not found'; then
+  if ! grep -q 'WARN: ./uploads not found' <<< "$OUT_V"; then
     fail "(v) a missing media dir was skipped without a warning"
   fi
   pass "(v) a leftover ./uploads falls back like the app, and missing media is reported"
@@ -1243,7 +1243,7 @@ if [ "$(id -u)" -ne 0 ]; then
   RC_X=$?
   set -e
   chmod u+w "$X/ro/secrets"
-  if [ "$RC_X" -eq 0 ] || ! printf '%s' "$OUT_X" | grep -q 'cannot write'; then
+  if [ "$RC_X" -eq 0 ] || ! grep -q 'cannot write' <<< "$OUT_X"; then
     fail "(x) an unwritable BOOTSTRAP_KEY_FILE was not refused: $OUT_X"
   fi
   if [ "$(db_fingerprint "$X/ro/data/main.sqlite")" != "xray-live-main" ]; then
@@ -1262,11 +1262,11 @@ make_fixture "$Y/data/main.sqlite" "yankee-main"
 make_fixture "$Y/data/openwa.sqlite" "yankee-data"
 printf '{"id":"legacy-bot"}' >"$Y/plugins/legacy-bot/manifest.json"
 OUT_Y="$(cd "$Y" && BACKUP_DIR="$Y/out" "$BACKUP" 2>&1)"
-if ! printf '%s' "$OUT_Y" | grep -q 'WARN: ./plugins holds plugin packages'; then
+if ! grep -q 'WARN: ./plugins holds plugin packages' <<< "$OUT_Y"; then
   fail "(y) plugin code in the legacy ./plugins was left out without a warning"
 fi
 OUT_Y="$(cd "$Y" && PLUGINS_DIR="$Y/plugins" BACKUP_DIR="$Y/out2" "$BACKUP" 2>&1)"
-if printf '%s' "$OUT_Y" | grep -q 'WARN: ./plugins'; then
+if grep -q 'WARN: ./plugins' <<< "$OUT_Y"; then
   fail "(y) the legacy ./plugins was reported although PLUGINS_DIR names the plugin dir"
 fi
 pass "(y) packages in the legacy ./plugins are reported when PLUGINS_DIR is unset"
@@ -1311,16 +1311,16 @@ printf '{}' >"$AA/src/data/baileys/s1/creds.json"
 OUT_AA="$(cd "$AA/src" && BACKUP_DIR="$AA/out" "$BACKUP" 2>&1)"
 ARCHIVE_AA="$(ls "$AA"/out/openwa-backup-*.tar.gz)"
 NOTE_AA="$(tar -xOzf "$ARCHIVE_AA" ./ENGINE-STATE-NOTE 2>/dev/null || true)"
-if ! printf '%s\n' "$NOTE_AA" | grep -q 'open or left by a killed browser: session-s1)' ||
-  ! printf '%s\n' "$NOTE_AA" | grep -q '^baileys/'; then
+if ! grep -q 'open or left by a killed browser: session-s1)' <<< "$NOTE_AA" ||
+  ! grep -q '^baileys/' <<< "$NOTE_AA"; then
   fail "(aa) the archive does not note the open profile and the Baileys state: $NOTE_AA"
 fi
 # Without sqlite3 the same archive carries CONSISTENCY-WARNING, so the engine note must not vouch
 # for the databases.
-if printf '%s\n' "$NOTE_AA" | grep -qi 'consistent snapshot'; then
+if grep -qi 'consistent snapshot' <<< "$NOTE_AA"; then
   fail "(aa) the engine note claims the databases are consistent: $NOTE_AA"
 fi
-if ! printf '%s' "$OUT_AA" | grep -q 'may have been written during the copy'; then
+if ! grep -q 'may have been written during the copy' <<< "$OUT_AA"; then
   fail "(aa) backup did not warn that engine auth state may have been written during the copy: $OUT_AA"
 fi
 if ! tar_lists -tvzf "$ARCHIVE_AA" '^l.*session-s1/SingletonLock'; then
@@ -1333,8 +1333,8 @@ if [ "$HAS_SQLITE3" -eq 1 ]; then
 else
   OUT_AA="$(cd "$AA/dst" && "$RESTORE" "$ARCHIVE_AA" 2>&1)" || fail "(aa) restore failed: $OUT_AA"
 fi
-if ! printf '%s' "$OUT_AA" | grep -q 'ENGINE-STATE-NOTE; engine auth state may have been copied' ||
-  ! printf '%s' "$OUT_AA" | grep -q 'session-s1'; then
+if ! grep -q 'ENGINE-STATE-NOTE; engine auth state may have been copied' <<< "$OUT_AA" ||
+  ! grep -q 'session-s1' <<< "$OUT_AA"; then
   fail "(aa) restore did not print the engine state note: $OUT_AA"
 fi
 # No open profile and no Baileys state: nothing to note.
@@ -1376,7 +1376,7 @@ make_fixture "$AC/data/main.sqlite" "charlie2-main"
 make_fixture "$AC/data/openwa.sqlite" "charlie2-data"
 printf 'ENGINE_TYPE=baileys\n' >"$AC/data/.env.generated"
 OUT_AC="$(cd "$AC" && ENGINE_TYPE='' BACKUP_DIR="$AC/out" "$BACKUP" 2>&1)"
-if ! printf '%s' "$OUT_AC" | grep -q 'ENGINE_TYPE=baileys but .* was not found'; then
+if ! grep -q 'ENGINE_TYPE=baileys but .* was not found' <<< "$OUT_AC"; then
   fail "(ac) a dashboard-selected Baileys engine with no auth dir was not reported: $OUT_AC"
 fi
 pass "(ac) the missing Baileys auth dir is reported when data/.env.generated selects Baileys"
@@ -1423,12 +1423,12 @@ if [ "$RC_AD" -ne 0 ]; then
   fail "(ad) a file that vanished during the engine state copy failed the backup: $OUT_AD"
 fi
 NOTE_AD="$(tar -xOzf "$(ls "$AD"/out/openwa-backup-*.tar.gz)" ./ENGINE-STATE-NOTE 2>/dev/null || true)"
-if ! printf '%s\n' "$NOTE_AD" | grep -q '^sessions/ (files changed during the copy)' ||
-  ! printf '%s\n' "$NOTE_AD" | grep -q '^baileys/ (files changed during the copy)'; then
+if ! grep -q '^sessions/ (files changed during the copy)' <<< "$NOTE_AD" ||
+  ! grep -q '^baileys/ (files changed during the copy)' <<< "$NOTE_AD"; then
   fail "(ad) the archive does not note the state copies that changed underneath: $NOTE_AD"
 fi
 for tree in media plugins; do
-  if ! printf '%s\n' "$OUT_AD" | grep -q "WARN: files under .*/$tree changed during the copy"; then
+  if ! grep -q "WARN: files under .*/$tree changed during the copy" <<< "$OUT_AD"; then
     fail "(ad) the backup did not log the $tree copy that changed underneath: $OUT_AD"
   fi
 done
@@ -1819,7 +1819,7 @@ if ! grep -q 'opens a quoted value on line 3 that the app can read on to line 4,
 fi
 # The scripts trim only ASCII blanks, so a no-break space after a closing quote stops the run in a
 # UTF-8 locale too, as it does in the C locale.
-ag_loc="$(locale -a 2>/dev/null | grep -m 1 -ixE 'C\.UTF-?8|en_US\.UTF-?8')" || true
+ag_loc="$(grep -m 1 -ixE 'C\.UTF-?8|en_US\.UTF-?8' < <(locale -a 2>/dev/null))" || true
 if [ -n "$ag_loc" ]; then
   printf 'DATABASE_NAME=\047\047 \302\240\n' >"$AGC/.env"
   set +e
@@ -2274,13 +2274,13 @@ if [ "$(id -u)" -ne 0 ]; then
   OUT_AJ_RESTORE="$(cd "$AJ/dst" && "$RESTORE" "$ARCHIVE_AJ" 2>&1)"
   RC_AJ_RESTORE=$?
   set -e
-  if [ "$RC_AJ_BACKUP" -eq 0 ] || ! printf '%s' "$OUT_AJ_BACKUP" | grep -q 'cannot be read'; then
+  if [ "$RC_AJ_BACKUP" -eq 0 ] || ! grep -q 'cannot be read' <<< "$OUT_AJ_BACKUP"; then
     fail "(aj) backup went on past an unreadable ./.env (rc $RC_AJ_BACKUP): $OUT_AJ_BACKUP"
   fi
   if ls "$AJ"/out-unread/openwa-backup-*.tar.gz >/dev/null 2>&1; then
     fail "(aj) backup archived the default path past an unreadable ./.env"
   fi
-  if [ "$RC_AJ_RESTORE" -eq 0 ] || ! printf '%s' "$OUT_AJ_RESTORE" | grep -q 'cannot be read'; then
+  if [ "$RC_AJ_RESTORE" -eq 0 ] || ! grep -q 'cannot be read' <<< "$OUT_AJ_RESTORE"; then
     fail "(aj) restore went on past an unreadable ./.env (rc $RC_AJ_RESTORE): $OUT_AJ_RESTORE"
   fi
   if [ -e "$AJ/dst/data" ]; then
@@ -2391,7 +2391,7 @@ refused_restore() {
   if [ "$RC" -ne 1 ]; then
     fail "($label) restore exited $RC instead of refusing: $OUT"
   fi
-  if ! printf '%s' "$OUT" | grep -qF -- "$message"; then
+  if ! grep -qF -- "$message" <<< "$OUT"; then
     fail "($label) the refusal does not say '$message': $OUT"
   fi
   if [ "$(tree_digest "$root")" != "$before" ]; then
@@ -2432,7 +2432,7 @@ AM_WORKSPACE='must not be the workspace or one of its parent directories'
 # its first line of progress.
 am_refused() {
   refused_restore "$@"
-  if printf '%s' "$OUT" | grep -q 'Extracting'; then
+  if grep -q 'Extracting' <<< "$OUT"; then
     fail "($2) the restore read the archive before it refused: $OUT"
   fi
 }
@@ -2869,7 +2869,7 @@ at_refused() {
   local label="$1" message="$2" archive="$3"
   shift 3
   refused_restore "$AT" "$label" "$message" "$AT/work" "$archive" OPENWA_DATA_DIR="$AT/work/data" "$@"
-  if printf '%s' "$OUT" | grep -q 'Snapshotting' || [ -n "$(find "$AT" -name '*.pre-restore-*' -print -quit)" ]; then
+  if grep -q 'Snapshotting' <<< "$OUT" || [ -n "$(find "$AT" -name '*.pre-restore-*' -print -quit)" ]; then
     fail "($label) the restore took a snapshot before it refused: $OUT"
   fi
 }
@@ -3419,7 +3419,7 @@ az_restore "$AZ/state.tar.gz" PLUGIN_STATE_DIR=
 az_refused "a plugin-state path outside the data dir with PLUGIN_STATE_DIR exported empty" \
   "PLUGIN_STATE_DIR from the archive's .env.generated is not inside the data directory"
 # The blanks are the ones the app's trim() takes, matched as bytes: in a UTF-8 locale as in the C locale.
-az_loc="$(locale -a 2>/dev/null | grep -m 1 -ixE 'C\.UTF-?8|en_US\.UTF-?8')" || true
+az_loc="$(grep -m 1 -ixE 'C\.UTF-?8|en_US\.UTF-?8' < <(locale -a 2>/dev/null))" || true
 if [ -n "$az_loc" ]; then
   az_restore "$AZ/sessions.tar.gz" "LC_ALL=$az_loc" "SESSION_DATA_PATH=$(printf '\302\240\343\200\200')"
   az_refused "a sessions path outside the data dir under a SESSION_DATA_PATH of Unicode blanks, with LC_ALL=$az_loc" \
@@ -3449,10 +3449,10 @@ set -e
 if [ "$RC_BA" -eq 0 ]; then
   fail "(ba) backup.sh exited 0 without sqlite3 despite a non-empty -wal sidecar"
 fi
-if ! printf '%s' "$OUT_BA" | grep -q -- '-wal'; then
+if ! grep -q -- '-wal' <<< "$OUT_BA"; then
   fail "(ba) refusal message does not name the -wal sidecar: $OUT_BA"
 fi
-if ! printf '%s' "$OUT_BA" | grep -q 'sqlite3'; then
+if ! grep -q 'sqlite3' <<< "$OUT_BA"; then
   fail "(ba) refusal message does not advise installing sqlite3: $OUT_BA"
 fi
 if [ -n "$(ls "$BA/refuse-out" 2>/dev/null || true)" ]; then
@@ -3472,7 +3472,7 @@ set -e
 if [ "$RC_BA_SYM" -eq 0 ]; then
   fail "(ba) backup.sh exited 0 without sqlite3 despite a symlinked DB with non-empty target -wal"
 fi
-if ! printf '%s' "$OUT_BA_SYM" | grep -q -- '-wal'; then
+if ! grep -q -- '-wal' <<< "$OUT_BA_SYM"; then
   fail "(ba) symlinked WAL refusal message does not name the -wal sidecar: $OUT_BA_SYM"
 fi
 if [ -n "$(ls "$BA/symlink-out" 2>/dev/null || true)" ]; then
@@ -4312,7 +4312,7 @@ fi
 if ! grep -Fq "$BJ/snaps/openwa-restore-stage." "$BJ/mktemp.log"; then
   fail "(bj) restore.sh did not stage under nearest existing writable ancestor of not-yet-created OPENWA_RESTORE_SNAPSHOT_DIR: $(cat "$BJ/mktemp.log")"
 fi
-if find "$BJ/snaps" -name 'openwa-restore-stage.*' | grep -q .; then
+if [ -n "$(find "$BJ/snaps" -name 'openwa-restore-stage.*' -print -quit)" ]; then
   fail "(bj) restore.sh leaked staging directory inside snapshot tree"
 fi
 # Explicit TMPDIR pointing inside OPENWA_DATA_DIR must be refused before staging or extracting anything.
