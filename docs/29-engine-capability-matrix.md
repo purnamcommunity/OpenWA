@@ -371,7 +371,7 @@ can stop reaching the gateway until the session is restarted.
 
 | Method                           | Baileys adapter | wwjs adapter | OpenWA REST     |
 | -------------------------------- | --------------- | ------------ | --------------- |
-| `createGroup`                    | ✅              | ✅🔧²⁵       | ✅              |
+| `createGroup`                    | ✅              | ✅           | ✅              |
 | `getGroups`                      | ✅              | ✅           | ✅              |
 | `getGroupInfo`                   | ✅              | ✅           | ✅              |
 | `addParticipants`                | ✅              | ✅           | ✅              |
@@ -1717,7 +1717,7 @@ adapter sources — re-derive the same way when anything changes:
   cross-cutting Baileys patches (🔧¹² pairing guards, 🔧¹⁵ status stanza ack, 🔧¹⁶ event buffer merges, 🔧³² receipts,
   🔧³⁵ AI agent mark)
   apply across sessions rather than to single interface rows.
-- REST caller's view: **93** engine-neutral (91 + 2 store-backed status reads), **15** Baileys-only,
+- REST caller's view: **95** engine-neutral (93 + 2 store-backed status reads), **15** Baileys-only,
   **17** wwjs-only; `sendCatalog` (unavailable on both engines) is not exposed; three of the 95
   (`probeLiveness`, `getPhoneNumber`, `getPushName`) are ⚙️ internal and have no route.
 - Full engine inventory (29.5), split by the exposure legend rather than lumped: Baileys **185**
