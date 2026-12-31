@@ -9,7 +9,7 @@ import { HttpsProxyAgent } from 'https-proxy-agent';
 import { SocksProxyAgent } from 'socks-proxy-agent';
 import { type Dispatcher } from 'undici';
 import type * as BaileysLib from '@whiskeysockets/baileys';
-import type { BaileysEventMap, CacheStore, Chat, WAMessage, WASocket } from '@whiskeysockets/baileys';
+import type { BaileysEventMap, BinaryNode, CacheStore, Chat, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import type { ILogger } from '@whiskeysockets/baileys/lib/Utils/logger.js';
 import {
   type ConnectionCloseStage,
@@ -30,6 +30,8 @@ import {
 } from './baileys-auth-store';
 import { createBaileysLogger } from './baileys-logger';
 import { GroupMetadataCache, groupMetadataCacheTtlMs } from './baileys-group-metadata-cache';
+import type { PostedStatus } from './baileys-status';
+import { BaileysResendGuard } from './baileys-resend-guard';
 import { BaileysVersionResolver } from './baileys-version-resolver';
 import { parseBaileysNumber } from './baileys-number';
 import { unappliedPatches, unappliedPatchesMessage } from './engine-patch-status';
@@ -63,19 +65,22 @@ import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
  */
 const STORED_PREVIEWS_READ_TIMEOUT_MS = 10_000;
 
-/** The read, or an error once it has taken {@link STORED_PREVIEWS_READ_TIMEOUT_MS}: a late answer is dropped. */
-async function withinStoredReadBudget<T>(read: Promise<T>): Promise<T> {
+/**
+ * How long a stop waits for the unread counts to be written: well under the ten seconds a teardown gets before it counts
+ * as failed, so a database that does not answer cannot fail the stop. The store goes on writing them.
+ */
+const UNREAD_FLUSH_WAIT_MS = 4_000;
+
+/** The work, or an error once it has taken `budgetMs`: a late answer is dropped. */
+async function withinBudget<T>(work: Promise<T>, budgetMs = STORED_PREVIEWS_READ_TIMEOUT_MS): Promise<T> {
   // Suppress late rejections if the timeout wins the race.
-  void read.catch(() => undefined);
+  void work.catch(() => undefined);
   let giveUp: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      read,
+      work,
       new Promise<never>((_, reject) => {
-        giveUp = setTimeout(
-          () => reject(new Error(`no answer within ${STORED_PREVIEWS_READ_TIMEOUT_MS} ms`)),
-          STORED_PREVIEWS_READ_TIMEOUT_MS,
-        );
+        giveUp = setTimeout(() => reject(new Error(`no answer within ${budgetMs} ms`)), budgetMs);
       }),
     ]);
   } finally {
@@ -172,6 +177,9 @@ const SOCKET_EVENTS = [
 
 /** The events scripts/patch-baileys-sync-actions.js adds to the socket's emitter, which Baileys' types do not name. */
 const SYNC_ACTION_EVENTS = ['openwa.sync-action', 'openwa.sync-actions.done'] as const;
+
+/** Whether a session announces the account as online when it connects (`BAILEYS_MARK_ONLINE_ON_CONNECT`). */
+const marksOnlineOnConnect = (): boolean => process.env.BAILEYS_MARK_ONLINE_ON_CONNECT !== 'false';
 
 type UntypedListener = (...args: never[]) => void;
 
@@ -341,6 +349,15 @@ export interface BaileysLifecycleHost {
   noteUnreadStoredMessage?(key: BaileysLib.WAMessageKey): void;
   /** Whether the session keeps the copy of a message the store refused, to write it once it answers. */
   isStoredCopyKept?(messageId: string): boolean;
+  /** A status this session posted, or the deletion of one, for as long as a status is up. */
+  postedStatus?(id: string): PostedStatus | undefined;
+  /** A change this session sent lately (see BaileysMessagingHost.rememberOwnChange). */
+  sentChange?(id: string): BaileysLib.WAMessage | undefined;
+  /**
+   * Whether `id` is that of a message that was deleted for everyone, or of an edit this session sent of one. The answer
+   * to a deletion that is out is waited for.
+   */
+  isWithdrawn?(id: string): Promise<boolean>;
   /** The stored messages of the unlinked account are about to be cleared (see EngineEventCallbacks). */
   onStoredAccountCleared?(): void;
   /** How many times the account was unlinked and its stored state cleared: a read begun before one is not the new account's. */
@@ -366,12 +383,18 @@ export interface BaileysLifecycleHost {
   setLinkedAt?: BaileysSessionStore['setLinkedAt'];
   /** End the wait for the replay of a chat's mark-read write: a count the filter took out was that replay. */
   endReadEcho?: BaileysSessionStore['endReadEcho'];
+  /** Apply a deletion of the chat the library dropped for an update of which the filter leaves nothing. */
+  weighDeletion?: BaileysSessionStore['weighDeletion'];
   /** Forget the replays the session awaits of its own mark-read writes: the socket that held them is replaced. */
   dropReadEchoes?: BaileysSessionStore['dropReadEchoes'];
   /** Drop cached send-path recipient number-id lookups when a socket is replaced or torn down. */
   clearNumberIdCache?: () => void;
   /** List the chats the gateway stored messages of (once, before the first socket opens). */
   seedStoredPreviews: BaileysSessionStore['seedStoredPreviews'];
+  /** Take up what the chats held unread when the last engine stopped (once, after the stored chats are listed). */
+  seedUnread: BaileysSessionStore['seedUnread'];
+  /** Note nothing of the unread counts any more: they were written for the next engine, here or elsewhere. */
+  closeUnread?: BaileysSessionStore['closeUnread'];
   /** Learn lid<->phone mappings pushed by the socket (messaging-history.set, lid-mapping.update). */
   addLidMappings: BaileysSessionStore['addLidMappings'];
   handleMessagesUpsert: BaileysEvents['handleMessagesUpsert'];
@@ -473,12 +496,15 @@ export class BaileysLifecycle {
    * Public so the groups delegate can forget a group right after it changes its membership.
    */
   readonly groupMetadata = new GroupMetadataCache(groupMetadataCacheTtlMs());
+  /** Whom a group message or a status went to, kept across sockets like the ids of the messages themselves. */
+  readonly resendGuard: BaileysResendGuard;
 
-  /** The scheduled messages still sealed. */
-  private readonly scheduledMessages: ScheduledMessageCache;
+  /** The scheduled messages still sealed. Public so the history delegate can add those the history sync brings. */
+  readonly scheduledMessages: ScheduledMessageCache;
 
   constructor(private readonly host: BaileysLifecycleHost) {
     this.scheduledMessages = createScheduledMessageCache(this.host.authPath, this.host.logger);
+    this.resendGuard = new BaileysResendGuard(this.host, this.groupMetadata);
     this.versionResolver = new BaileysVersionResolver({
       authDir: this.host.config.authDir || path.dirname(this.host.authPath),
       sessionId: this.host.config.sessionId,
@@ -744,6 +770,7 @@ export class BaileysLifecycle {
         this.storedPreviewsRead = true;
         if (me) {
           await this.seedStoredPreviews(userPart(me));
+          await this.seedUnread();
           if (this.intentionalClose) {
             return;
           }
@@ -820,7 +847,7 @@ export class BaileysLifecycle {
         // send (a product card image) and the catalog changes.
         // Without it they leave direct from the host IP even on a proxied session. `{}` is Baileys' own
         // default for the key, and is what an unproxied session gets.
-        options: (fetchDispatcher ? { dispatcher: fetchDispatcher } : {}) as RequestInit,
+        options: fetchDispatcher ? { dispatcher: fetchDispatcher } : {},
         // Enable the initial sync. Baileys defaults `shouldSyncHistoryMessage` to `() => !!syncFullHistory`,
         // so leaving both unset disables ALL history + app-state sync - no contacts, chats, recent history,
         // or lid->phone mappings ever arrive (the address-book app-state sync only runs once history sync is
@@ -835,7 +862,7 @@ export class BaileysLifecycle {
         // BAILEYS_MARK_ONLINE_ON_CONNECT=false to stay invisible; the default preserves prior
         // behavior. Note this only gates the on-connect presence: the typing / chat-state API still
         // sends per-chat presence for that call regardless.
-        markOnlineOnConnect: process.env.BAILEYS_MARK_ONLINE_ON_CONNECT !== 'false',
+        markOnlineOnConnect: marksOnlineOnConnect(),
         scheduledMessageCache: this.scheduledMessages,
         // Baileys defaults this to `async () => undefined` (Defaults/index.js). Without a real
         // implementation, WhatsApp's message-retry protocol — triggered whenever a recipient's client
@@ -852,13 +879,20 @@ export class BaileysLifecycle {
           if (!key.id) {
             return undefined;
           }
+          // The store holds no status posted here, and Baileys forgets its own copy when the connection ends. Asked for
+          // under another chat, a status stays unknown: it would reach people it was not posted to.
+          const posted = chatKind(key.remoteJid ?? '') === 'status' && this.host.postedStatus?.(key.id)?.message;
+          if (posted) return posted;
+          // Nor does it hold a change sent here, of which Baileys forgets its copy at the first request outside a group.
           // A read that fails is noted, so an RSVP the library cannot decrypt for it is kept instead of lost.
-          const stored = await this.host.config.messageStore
-            ?.getMessage(this.host.config.dbSessionId, key.id)
-            .catch((error: unknown) => {
-              this.host.noteUnreadStoredMessage?.(key);
-              throw error;
-            });
+          const stored =
+            this.host.sentChange?.(key.id) ??
+            (await this.host.config.messageStore
+              ?.getMessage(this.host.config.dbSessionId, key.id)
+              .catch((error: unknown) => {
+                this.host.noteUnreadStoredMessage?.(key);
+                throw error;
+              }));
           if (!stored) {
             // Not written yet, its copy kept: what the library could not read for it is kept as for a failed read.
             if (this.host.isStoredCopyKept?.(key.id)) this.host.noteUnreadStoredMessage?.(key);
@@ -867,6 +901,8 @@ export class BaileysLifecycle {
           if (key.fromMe && stored.key.fromMe !== true) {
             return undefined;
           }
+          // The store keeps the message as JSON, where the library's encoder takes the name of an enum value for 0.
+          const message = stored.message ? b.proto.Message.fromObject(stored.message) : undefined;
           // An RSVP to an event this account posted in a 1:1 chat names the event by its key as the guest
           // sees it, so its remoteJid is this account. Baileys 7.1 rewrites that key to our side, but one left as
           // the guest wrote it is asked for so: our own 1:1 message asked for under our own jid is that same chat.
@@ -879,7 +915,7 @@ export class BaileysLifecycle {
             chatKind(stored.key.remoteJid ?? '') === 'individual' &&
             [me?.id, me?.lid].some(own => !!own && bare(own) === asked);
           if (askedByGuest) {
-            return stored.message ?? undefined;
+            return message;
           }
           const neutral = (jid: string): string => this.host.toNeutralJid(jid);
           const chat = keyChatIds(stored.key);
@@ -899,13 +935,19 @@ export class BaileysLifecycle {
               return undefined;
             }
           }
-          return stored.message ?? undefined;
+          return message;
         },
         // Every group send needs the group's participant list, and without this Baileys queries it for each
         // message. Read through the cache, on a miss with the same query Baileys would have made; a failure
         // surfaces as the send's own, exactly as before. 0 in BAILEYS_GROUP_METADATA_CACHE_TTL_MS switches it
         // off, and Baileys then queries on its own.
         cachedGroupMetadata: jid => this.groupMetadata.read(jid, () => sock.groupMetadata(jid)),
+        // Read by scripts/patch-baileys-receipts.js, so Baileys' own type does not name them.
+        ...({
+          openwaSentTo: (chat: string, id: string, to: string[]) => this.resendGuard.record(chat, id, to),
+          openwaMayResend: (chat: string, ids: string[], by: string) => this.resendGuard.allowed(sock, chat, ids, by),
+          openwaIsWithdrawn: (id: string) => this.host.isWithdrawn?.(id),
+        } as object),
         logger: baileysLogger,
       });
 
@@ -924,6 +966,10 @@ export class BaileysLifecycle {
         // before any frame is exchanged, and says nothing about the login: it is reported as such.
         sock.ws.on('open', () => {
           progress.wsOpened = true;
+        });
+        // The library tells of a refusal without its device, and joins those of one message that come close together.
+        sock.ws.on('CB:ack,class:message', ({ attrs: { error, from, id, participant } }: BinaryNode) => {
+          if (error && from && id) this.resendGuard.noteRefused(from, id, participant);
         });
 
         // WhatsApp asks some accounts for a passkey before it completes a link: a WebAuthn assertion the new
@@ -967,6 +1013,15 @@ export class BaileysLifecycle {
           const name = update.me?.name;
           if (name && name !== this.pushName && this.sock === sock && this.status === EngineStatus.READY) {
             this.pushName = name;
+            // The library announces the name in a presence without a type, which WhatsApp takes for `available`.
+            if (!marksOnlineOnConnect()) {
+              void sock.sendPresenceUpdate('unavailable').catch(error => {
+                this.host.logger.warn('Could not stay offline after the account name changed', {
+                  sessionId: this.host.config.sessionId,
+                  error: error instanceof Error ? error.message : String(error),
+                });
+              });
+            }
             this.host.getOnPushNameChanged()?.(name);
           }
         });
@@ -1054,12 +1109,14 @@ export class BaileysLifecycle {
           }
           // History sync copies conversation.displayName into `name`, which is a chat title, not the
           // address-book saved name (that arrives via contacts.upsert from app-state contactAction).
-          // Fold the title into notify so chat-name fallback still works, and leave `name` unset so
+          // Keep it as the title so chat-name fallback still works, and leave `name` unset so
           // GET /contacts stays the agenda rather than every 1:1 the account has ever opened.
+          // A push name entry with nothing in it says nothing of the contact's.
           this.host.upsertContacts(
             (history.contacts ?? []).map(c => ({
               ...c,
-              notify: c.notify ?? c.name,
+              title: c.name,
+              notify: c.notify || undefined,
               name: undefined,
             })),
           );
@@ -1236,6 +1293,7 @@ export class BaileysLifecycle {
         if (update.id && Object.hasOwn(update, 'unreadCount') && !(kept && Object.hasOwn(kept, 'unreadCount'))) {
           this.host.endReadEcho?.(update.id);
         }
+        if (update.id && !kept) this.host.weighDeletion?.(update.id);
         return kept ?? [];
       }),
     );
@@ -1353,6 +1411,7 @@ export class BaileysLifecycle {
     }
 
     if (isNewLogin) {
+      this.forgetUnread();
       // WhatsApp accepted the QR scan or pairing code. It asks for a restart next (a 515 close, which
       // the branch below turns into INITIALIZING) and the reconnect opens READY. Left at QR_READY, a
       // repeat pairing request in that window would pass the guard and overwrite the just-linked
@@ -1685,6 +1744,8 @@ export class BaileysLifecycle {
     if (!sock?.ev?.isBuffering?.()) return false;
     try {
       sock.ev.flush?.();
+      // The microtask that settles the chats this flush held back finds the teardown under way, and leaves them.
+      if (on === 'teardown') this.settleHeldChats();
     } catch (error) {
       this.host.logger.warn(`Failed to flush buffered Baileys events on ${on}`, {
         sessionId: this.host.config.sessionId,
@@ -1717,7 +1778,7 @@ export class BaileysLifecycle {
     // not-found instead of acting on a closed connection.
     this.dropConnectionState();
     this.setStatus(EngineStatus.DISCONNECTED);
-    return this.drainAuthStates();
+    return Promise.all([this.drainAuthStates(), this.flushUnread()]).then(() => undefined);
   }
 
   disconnect(): Promise<void> {
@@ -1747,6 +1808,7 @@ export class BaileysLifecycle {
     if (options.refusedLink) {
       this.detachSocketListeners(sourceSock, ['connection.update', 'creds.update']);
       this.host.fenceStoredWrites();
+      this.forgetUnread();
       this.setStatus(EngineStatus.DISCONNECTED);
     }
 
@@ -1809,6 +1871,7 @@ export class BaileysLifecycle {
       // retry. Hand on any buffered events before fencing when WhatsApp did not acknowledge the unlink.
       if (!acknowledged && !options.refusedLink) this.releaseBufferedEvents(sourceSock, 'teardown');
       this.localSocketShutdown(sourceSock, { settle: !options.refusedLink });
+      if (!acknowledged && !options.refusedLink) await this.flushUnread();
       // Not a refused link's credentials: kept, they would link that account again at the next start, and an unlink
       // WhatsApp sent it later would clear the session's stores, which are the bound account's. That phone may list the
       // device until it is removed there.
@@ -1991,9 +2054,7 @@ export class BaileysLifecycle {
       SESSION_STORE_MAP_CAP_DEFAULT,
     );
     try {
-      const rows = await withinStoredReadBudget(
-        source.latestPerChat(this.host.config.dbSessionId, ownAccountIds(phone), limit),
-      );
+      const rows = await withinBudget(source.latestPerChat(this.host.config.dbSessionId, ownAccountIds(phone), limit));
       this.host.seedStoredPreviews(rows);
     } catch (err) {
       this.host.logger.warn('Could not read the stored chats; the chat list fills as messages arrive', {
@@ -2001,6 +2062,47 @@ export class BaileysLifecycle {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  }
+
+  /**
+   * Take up what the chats held unread when the last engine stopped, which nothing delivers again. For an account that was
+   * linked by then, as the stored chats are: {@link forgetUnread} drops what an earlier link left.
+   */
+  private async seedUnread(): Promise<void> {
+    const { chatStateStore, sessionId } = this.host.config;
+    if (!chatStateStore?.unreadCounts) return;
+    try {
+      this.host.seedUnread(await withinBudget(chatStateStore.unreadCounts(sessionId)));
+    } catch (err) {
+      this.host.logger.warn('Could not read the unread counts of the chats; each starts from none', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** Write what the chats hold unread before a stop or a handover ends: the next engine, here or elsewhere, reads it. */
+  private async flushUnread(): Promise<void> {
+    const { chatStateStore, sessionId } = this.host.config;
+    const flushed = chatStateStore?.flushUnread?.(sessionId, true);
+    this.host.closeUnread?.();
+    await withinBudget(Promise.resolve(flushed), UNREAD_FLUSH_WAIT_MS).catch((err: unknown) =>
+      this.host.logger.warn('The unread counts were not written before the session went down', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+  }
+
+  /** Drop the unread counts another link of the session left: the history sync of the new one tells its own. */
+  private forgetUnread(): void {
+    const { chatStateStore, sessionId } = this.host.config;
+    void chatStateStore?.forgetUnread?.(sessionId).catch((err: unknown) =>
+      this.host.logger.warn('Could not drop the unread counts of an earlier link', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
   }
 
   /**
@@ -2017,7 +2119,7 @@ export class BaileysLifecycle {
     const clears = this.host.accountClears?.();
     let over = false;
     try {
-      const rows = await withinStoredReadBudget(
+      const rows = await withinBudget(
         source.latestOf(
           this.host.config.dbSessionId,
           ownAccountIds(phone),

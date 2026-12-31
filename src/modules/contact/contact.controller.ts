@@ -90,8 +90,8 @@ export class ContactController {
     summary: 'Batch-resolve profile picture URLs for up to 50 contacts',
     description:
       'Resolve a chat sidebar in one request to avoid bursts of per-contact HTTP calls. ' +
-      'Engine lookups run 5 at a time; per-id failures return null. After a lookup times out, ' +
-      'later chunks are skipped and their ids are absent from the response.',
+      'Engine lookups run 5 at a time; per-id failures return null, as does an id the single route refuses, ' +
+      'without a lookup. After a lookup times out, later chunks are skipped and their ids are absent from the response.',
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiQuery({ name: 'ids', required: false, type: String, description: 'Comma-separated contact ids (max 50 used)' })
@@ -259,13 +259,18 @@ export class ContactController {
     description: 'Profile picture URL',
     type: ProfilePictureResponseDto,
   })
-  @ApiResponse({ status: 400, description: 'Session is not started' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Session is not started, or the id is malformed, such as a number written with a leading 0 instead of its ' +
+      'country code. WhatsApp leaves a lookup for most such ids unanswered.',
+  })
   @ApiResponse({
     status: 503,
     description:
       'WhatsApp did not answer the lookup. Deliberately not reported as `url: null` — that is the ' +
-      'same answer a contact with no picture gives, and a caller cannot tell them apart. On Baileys, also ' +
-      'answered when WhatsApp rate-limits, times out or fails on its side (code 429, 408 or 5xx); retry after a pause.',
+      'same answer a contact with no picture gives, and a caller cannot tell them apart. Also answered when ' +
+      'WhatsApp rate-limits the lookup, times it out or fails on its side (code 429, 408 or 5xx); retry after a pause.',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async getProfilePicture(@Param('sessionId') sessionId: string, @Param('contactId') contactId: string) {
@@ -362,9 +367,11 @@ export class ContactController {
   @ApiResponse({
     status: 400,
     description:
-      'Session is not started, or the id does not name an individual. On Baileys also an id the session ' +
-      'cannot map between phone and privacy-id form (a `@lid` with no known phone to block, a phone-based ' +
-      'id with no known `@lid`). On whatsapp-web.js also a number WhatsApp, asked for it, holds no privacy id for.',
+      'Session is not started, or the id does not name an individual (a group, channel or broadcast id, free ' +
+      'text, a phone id starting with 0 or 10 or holding more than 20 digits, a privacy id starting with 0 or ' +
+      'holding more than 15 digits). On Baileys also an id the session cannot map between phone and privacy-id ' +
+      'form (a `@lid` with no known phone to block, a phone-based id with no known `@lid`). On whatsapp-web.js ' +
+      'also a number WhatsApp, asked for it, holds no privacy id for.',
   })
   @ApiResponse({
     status: 503,
@@ -393,9 +400,10 @@ export class ContactController {
   @ApiResponse({
     status: 400,
     description:
-      'Session is not started, or the id does not name an individual. On Baileys also a phone-based id ' +
-      'the session cannot map to its privacy id (`@lid`). On whatsapp-web.js also a number WhatsApp, asked for ' +
-      'it, holds no privacy id for.',
+      'Session is not started, or the id does not name an individual (a group, channel or broadcast id, free ' +
+      'text, a phone id starting with 0 or 10 or holding more than 20 digits, a privacy id starting with 0 or ' +
+      'holding more than 15 digits). On Baileys also a phone-based id the session cannot map to its privacy ' +
+      'id (`@lid`). On whatsapp-web.js also a number WhatsApp, asked for it, holds no privacy id for.',
   })
   @ApiResponse({
     status: 503,

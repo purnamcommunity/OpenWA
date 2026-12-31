@@ -146,6 +146,7 @@ describe('role of every message and session route', () => {
     sendComment: ApiKeyRole.OPERATOR,
     getReceipts: OPEN,
     getChatMedia: OPEN,
+    storeChatMedia: ApiKeyRole.OPERATOR,
     deleteMessage: ApiKeyRole.OPERATOR,
     votePoll: ApiKeyRole.OPERATOR,
     pinMessage: ApiKeyRole.OPERATOR,

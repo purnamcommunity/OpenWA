@@ -289,6 +289,25 @@ describe('a whatsapp-web.js system notice', () => {
       expect(onMessageAck).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ['with its text', 'chat', 'see you at nine'],
+      ['sealed until its time', 'unknown', ''],
+    ])('drops a message still scheduled, %s, and its ack', async (_what, type, body) => {
+      const { client, admitInbound, onMessage, onMessageCreate, onMessageAck } = wired();
+      const data = { viewMode: 'SCHEDULED_MESSAGE' };
+      const own = model(type, { body, data, fromMe: true });
+
+      client.emit('message', model(type, { body, data }));
+      client.emit('message_create', own);
+      client.emit('message_ack', own, 0);
+      await settle();
+
+      expect(admitInbound).not.toHaveBeenCalled();
+      expect(onMessage).not.toHaveBeenCalled();
+      expect(onMessageCreate).not.toHaveBeenCalled();
+      expect(onMessageAck).not.toHaveBeenCalled();
+    });
+
     it('delivers a contentless entry of a listed kind the gateway does not map, and logs its raw type', async () => {
       const { client, logger, onMessage, onMessageCreate } = wired();
 
@@ -312,7 +331,7 @@ describe('a whatsapp-web.js system notice', () => {
     it('logs nothing for a kept entry that carries something, or whose kind the gateway maps', async () => {
       const { client, logger, onMessage } = wired();
 
-      client.emit('message', model('interactive', { body: 'Pick one' }));
+      client.emit('message', model('interactive', { data: { caption: 'Pick one' } }));
       client.emit('message', model('unknown', { hasMedia: true }));
       client.emit('message', model('chat'));
       client.emit('message', model('revoked'));

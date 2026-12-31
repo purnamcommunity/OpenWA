@@ -1,7 +1,7 @@
 import { BadRequestException, HttpException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DataSource, Repository } from 'typeorm';
-import { markNothingSent } from '../../common/errors/engine-not-sent.error';
+import { markNeverWritten, markNothingSent } from '../../common/errors/engine-not-sent.error';
 import { closeSessionWrites } from '../../common/utils/session-write-scope';
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { HookManager, type HookContext } from '../../core/hooks';
@@ -188,6 +188,131 @@ describe('MessageSendService.sendAlbum', () => {
     await sender.sendAlbum('s1', album(3));
 
     expect(pending).toEqual([1, 1, 1]);
+  });
+
+  it('is one send to the minimum gap, which counts from its last photo, also when that one fails', async () => {
+    pacingConfig.minGapMs = 4_000;
+    const refused: string[] = [];
+    // Each photo takes longer than the gap, and another send is tried while it uploads.
+    beforeSent = async () => {
+      jest.setSystemTime(Date.now() + 5_000);
+      const error = await expectError(pacing.assertSendAllowed('s1', 'other@c.us'));
+      refused.push((error.getResponse() as { reason: string }).reason);
+    };
+    await sender.sendAlbum('s1', album(3));
+    expect(refused).toEqual(['min_gap', 'min_gap', 'min_gap']);
+    expect(pacing.minGapWaitMs('s1')).toBe(4_000);
+
+    // It waits for the gap itself, as any send does.
+    const early = await expectError(sender.sendAlbum('s1', album(2)));
+    expect((early.getResponse() as { reason: string }).reason).toBe('min_gap');
+    expect(engine.sendAlbumMessage).toHaveBeenCalledTimes(1);
+
+    // The header is out before the first photo fails, whatever that failure proves about the photo.
+    jest.setSystemTime(Date.now() + 4_000);
+    failAt = 0;
+    failure = markNothingSent(new HttpException('the photo cannot be read', 400));
+    await expectError(sender.sendAlbum('s1', album(2)));
+    expect(pacing.minGapWaitMs('s1')).toBe(4_000);
+  });
+
+  it('leaves the minimum gap alone when it is refused before anything goes out', async () => {
+    pacingConfig.minGapMs = 4_000;
+    onHook('message:sending', () => ({ continue: false }));
+    await expectError(sender.sendAlbum('s1', album(2)));
+    expect(pacing.minGapWaitMs('s1')).toBe(0);
+  });
+
+  describe.each([false, true])('under an hourly cap (caps on: %p)', enabled => {
+    beforeEach(() => {
+      pacingConfig = { ...pacingConfig, enabled, warmupSchedule: [100], maxPerHour: 1 };
+    });
+    /** Whether the album before took the one place of the hour. */
+    const counted = async (): Promise<boolean> => {
+      failAt = undefined;
+      const answer = await sender.sendAlbum('s1', album(2)).then(
+        () => undefined,
+        (error: HttpException) => (error.getResponse() as { reason?: string }).reason,
+      );
+      return answer === 'hourly_cap';
+    };
+
+    it('is one send, however many photos it has', async () => {
+      await sender.sendAlbum('s1', album(4));
+      await expect(counted()).resolves.toBe(true);
+    });
+
+    it.each([0, 1])('counts when photo %d fails, whatever the failure proves about the photo', async index => {
+      failAt = index;
+      failure = markNothingSent(new HttpException('the photo cannot be read', 400));
+      await expectError(sender.sendAlbum('s1', album(3)));
+      await expect(counted()).resolves.toBe(true);
+    });
+
+    it.each([
+      ['may have gone out', new Error('timeout'), true],
+      ['proves not to have', markNothingSent(new HttpException('not connected', 409)), false],
+      ['was never written', markNeverWritten(new Error('forbidden')), false],
+    ])('counts by its header, which %s', async (_label, error, isCounted) => {
+      engine.sendAlbumMessage.mockRejectedValueOnce(error);
+      await expectError(sender.sendAlbum('s1', album(2)));
+      await expect(counted()).resolves.toBe(isCounted);
+    });
+
+    it('does not count when a hook refuses a photo', async () => {
+      onHook('message:sending', () => ({ continue: false }));
+      await expectError(sender.sendAlbum('s1', album(2)));
+      hooks.unregisterPlugin('test');
+      await expect(counted()).resolves.toBe(false);
+    });
+
+    it('counts when the database refuses the row of the first photo, as the header is out', async () => {
+      jest.spyOn(messages, 'save').mockRejectedValueOnce(new Error('disk full'));
+      await expectError(sender.sendAlbum('s1', album(2)));
+      await expect(counted()).resolves.toBe(true);
+    });
+
+    describe('when the session is about to be deleted, and stays after all', () => {
+      const almostDelete = () => closeSessionWrites(ds, 's1').release();
+
+      it('counts once the row of the first photo is being written, for the gap too, as the header is out', async () => {
+        const save = messages.save.bind(messages) as (...args: unknown[]) => Promise<unknown>;
+        jest.spyOn(messages, 'save').mockImplementationOnce((async (...args: unknown[]) => {
+          const saved = await save(...args);
+          almostDelete();
+          return saved;
+        }) as never);
+        pacingConfig.minGapMs = 4_000;
+        await expectError(sender.sendAlbum('s1', album(2)));
+        expect(pacing.minGapWaitMs('s1')).toBe(4_000);
+        pacingConfig.minGapMs = null;
+        await expect(counted()).resolves.toBe(true);
+      });
+
+      it('counts once a photo goes out', async () => {
+        beforeSent = index => Promise.resolve(index === 0 ? almostDelete() : undefined);
+        await expectError(sender.sendAlbum('s1', album(2)));
+        beforeSent = () => Promise.resolve();
+        await expect(counted()).resolves.toBe(true);
+      });
+
+      it('gives its place back at once while its photos are still with the hooks', async () => {
+        const taken: boolean[] = [];
+        onHook('message:sending', async () => {
+          const isTaken = () =>
+            pacing.assertSendAllowed('s1', CHAT).then(
+              settle => settle?.(),
+              () => true,
+            );
+          taken.push((await isTaken()) === true);
+          almostDelete();
+          taken.push((await isTaken()) === true);
+          return { continue: true };
+        });
+        await expectError(sender.sendAlbum('s1', album(2)));
+        expect(taken).toEqual([true, false]);
+      });
+    });
   });
 
   it('admits every photo with the pacing governor before any hook, and releases all when one is refused', async () => {

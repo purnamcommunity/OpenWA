@@ -45,11 +45,14 @@ import { EventsGateway } from '../events/events.gateway';
 import { StatusStoreService } from '../status-store/status-store.service';
 import { SessionLidResolver } from './session-lid-resolver.service';
 import { LoggerService } from '../../common/services/logger.service';
+import { waitUntil } from '../../../test/helpers/wait-until';
 import type { IncomingMessage, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 
 const CHAT = '628111@c.us';
 const OTHER_CHAT = '628999@c.us';
 const LID = '999555@lid';
+// The lid WhatsApp moved the chat to; it is not reported as a pair with the phone number.
+const MOVED_TO = '777444@lid';
 const GROUP = '120363000000000001@g.us';
 const MEMBER = '628333@c.us';
 const MEMBER_LID = '999666@lid';
@@ -342,6 +345,48 @@ describe('Changes to a stored message and the copies its deliveries hold (SQLite
       expect(postedBodies()).toEqual([]);
     });
 
+    // The message was announced under the id that names the phone number, an edit made since the chat moved under the
+    // one that names the lid.
+    const idIn = (chat: string): string => `false_${chat}_3EB0`;
+    const deleteMoved = (): Promise<void> =>
+      projector.recordRevoke(sessionId, idIn(MOVED_TO), { kind: 'revoke', chatId: MOVED_TO, callerChatId: CHAT });
+    const revokeMoved = (): void =>
+      projector.handleMessageRevoked(sessionId, engine, {
+        id: `false_${MOVED_TO}_REVOKE`,
+        revokedId: idIn(MOVED_TO),
+        chatId: MOVED_TO,
+        from: CHAT,
+        to: '628222@c.us',
+        type: 'revoked',
+        body: '',
+        timestamp: 1_700_000_002,
+      });
+
+    it.each([
+      ['a revoke that names the lid', true, revokeMoved],
+      ['a delete through the API that names it', true, deleteMoved],
+      ['such a delete of a message that is not stored', false, deleteMoved],
+    ] as const)(
+      'are withdrawn, and those of the message from before its chat moved, by %s',
+      async (_l, stored, revoke) => {
+        if (stored) await storeRow(idIn(CHAT));
+        await openDelivery(idIn(CHAT), 'pending');
+        await keepFailedCopy(idIn(CHAT));
+        await openEdit(idIn(MOVED_TO), 'o6', 'secret edit', MOVED_TO);
+        const textsHeld = async (): Promise<unknown[]> => {
+          const [, ...ofEdit] = await editCopies('o6', idIn(MOVED_TO));
+          const ofMessage = [(await delivered(idIn(CHAT)))?.payload, await keptCopy(idIn(CHAT))];
+          return [...ofEdit, ...ofMessage.map(payload => payload?.body)].filter(Boolean);
+        };
+        expect(await textsHeld()).toEqual(['secret edit', 'secret edit', 'first text', 'first text']);
+
+        await revoke();
+        await waitUntil(async () => !(await textsHeld()).length, 5_000);
+
+        expect(await textsHeld()).toEqual([]);
+      },
+    );
+
     it("leave the edits of another chat's message, and of a message whose id only starts with it, alone", async () => {
       await storeRow('E_2');
       await openEdit('E_2', 'o2', 'kept edit', OTHER_CHAT);
@@ -417,6 +462,66 @@ describe('Changes to a stored message and the copies its deliveries hold (SQLite
       // No queue is wired here, so the sweep reads the job as lost and replays the row as the change left it.
       await sweep();
       expect(postedBodies()).toEqual([expect.objectContaining({ body: '', type: 'revoked' })]);
+    });
+  });
+
+  // WhatsApp moved the chat of a person to a lid, and the row and its delivery keep the id that names the number.
+  describe('a message whose id names another chat than its row', () => {
+    const SELF = '628222@c.us';
+    const idIn = (chat: string): string => `true_${chat}_3EB0`;
+    const storeSent = async (chat: string): Promise<void> => {
+      await storeRow(idIn(chat), chat);
+      await openDelivery(idIn(chat), 'pending', chat);
+    };
+    const rowIn = (chat: string): Promise<Message | null> =>
+      ds.getRepository(Message).findOneBy({ sessionId, waMessageId: idIn(chat) });
+    const revokeOnPhone = async (to: string): Promise<void> => {
+      const id = idIn(LID);
+      projector.handleMessageRevoked(sessionId, engine, {
+        id,
+        revokedId: id,
+        chatId: LID,
+        from: SELF,
+        to,
+        type: 'revoked',
+        body: '',
+        timestamp: 1_700_000_001,
+      });
+      for (let turn = 0; turn < 60; turn++) await new Promise(resolve => setImmediate(resolve));
+    };
+
+    it('takes its delivery back when it is revoked on the phone', async () => {
+      await storeSent(CHAT);
+
+      await revokeOnPhone(CHAT);
+
+      expect(await rowIn(CHAT)).toMatchObject({ type: 'revoked', body: '' });
+      expect(await delivered(idIn(CHAT))).toMatchObject({ state: 'dispatched', payload: null });
+      await sweep();
+      expect(mockFetch).not.toHaveBeenCalled();
+    });
+
+    // The copies of a message sent to a broadcast list have one key, and the number on file for the lid can be wrong.
+    it('is left alone, its delivery too, by a revoke that names no number', async () => {
+      await storeSent(CHAT);
+
+      await revokeOnPhone(LID);
+
+      expect(await rowIn(CHAT)).toMatchObject({ type: 'text', body: 'first text' });
+      expect(await delivered(idIn(CHAT))).toMatchObject({ state: 'pending', payload: { body: 'first text' } });
+    });
+
+    it.each([
+      ['the number the engine found it by', CHAT, OTHER_CHAT, CHAT],
+      ['the number its caller named', CHAT, OTHER_CHAT, OTHER_CHAT],
+      ['the number its caller wrote another way', MOVED_TO, '628111@s.whatsapp.net', CHAT],
+    ])('is deleted through the API when it is stored under %s', async (_what, chatId, callerChatId, stored) => {
+      await storeSent(stored);
+
+      await projector.recordRevoke(sessionId, idIn(MOVED_TO), { kind: 'revoke', chatId, callerChatId });
+
+      expect(await rowIn(stored)).toMatchObject({ type: 'revoked', body: '' });
+      expect((await delivered(idIn(stored)))?.payload).toMatchObject({ body: '', type: 'revoked' });
     });
   });
 
@@ -496,6 +601,26 @@ describe('Changes to a stored message and the copies its deliveries hold (SQLite
       expect((await delivered('M-7'))?.payload).toMatchObject({ body: 'edited text', edited: true });
       await sweep();
       expect(postedBodies()).toEqual([expect.objectContaining({ body: 'edited text', edited: true })]);
+    });
+
+    it('rewrites the deliveries of a message announced before its chat moved, on an edit that names the lid', async () => {
+      const before = `false_${CHAT}_3EB1`;
+      await storeRow(before);
+      await openDelivery(before, 'pending');
+      await keepFailedCopy(before);
+
+      projector.applyMessageEditQueued(sessionId, {
+        messageId: `false_${MOVED_TO}_3EB1`,
+        chatId: MOVED_TO,
+        from: CHAT,
+        to: '628222@c.us',
+        body: 'edited text',
+        fromMe: false,
+      } as never);
+      await waitUntil(async () => (await keptCopy(before))?.body === 'edited text', 5_000);
+
+      expect((await delivered(before))?.payload).toMatchObject({ body: 'edited text', edited: true });
+      expect(await keptCopy(before)).toMatchObject({ body: 'edited text', edited: true });
     });
 
     it('rewrites a delivery handed to the queue and the copy a failed delivery keeps, on an edit through the API', async () => {
@@ -945,6 +1070,95 @@ describe('Changes to a stored message and the copies its deliveries hold (SQLite
     });
   });
 
+  // message.sent leaves through the deliveries its row was committed with, and an ack through a dispatch of its own:
+  // what a receiver sees is the order of the two requests.
+  it('posts the ack of an own message that came while its hooks ran after its message.sent', async () => {
+    await ds.getRepository(Webhook).update(webhook.id, { events: ['message.sent', 'message.ack'] });
+    let endHooks: (() => void) | undefined;
+    hookManager.register('slow', 'message:sent', async (ctx: { data: unknown }) => {
+      await new Promise<void>(r => (endHooks = r));
+      return { continue: true, data: ctx.data };
+    });
+    const posted = (): Array<{ event: string; timestamp: string }> =>
+      mockFetch.mock.calls.map(
+        ([, init]) => JSON.parse((init as { body: string }).body) as { event: string; timestamp: string },
+      );
+    const settle = async (until: () => boolean): Promise<void> => {
+      for (let turn = 0; turn < 200 && !until(); turn++) await new Promise(r => setImmediate(r));
+    };
+
+    projector.handleOwnSendEcho(sessionId, engine, {
+      id: 'M-40',
+      chatId: CHAT,
+      from: '628222@c.us',
+      to: CHAT,
+      fromMe: true,
+      type: 'text',
+      body: 'first text',
+      timestamp: 1_700_000_000,
+    } as never);
+    await settle(() => endHooks !== undefined);
+    projector.handleMessageAck(sessionId, engine, 'M-40', 'delivered', CHAT);
+    await settle(() => false);
+    expect(posted()).toEqual([]);
+
+    endHooks!();
+    await settle(() => mockFetch.mock.calls.length >= 2);
+    await settle(() => false);
+    expect(posted().map(body => body.event)).toEqual(['message.sent', 'message.ack']);
+    expect(posted()[1].timestamp >= posted()[0].timestamp).toBe(true);
+    expect(await ds.getRepository(Message).findOneByOrFail({ waMessageId: 'M-40' })).toMatchObject({
+      status: 'delivered',
+    });
+    // The ack found no row when it came, and its one later try would outlive this database.
+    projector.onModuleDestroy();
+  });
+
+  // The commit of a message a hook sent runs inside that hook, where the ack's own hook would count as re-entrant.
+  it('runs the message:ack hook of a message a message:ack hook sent, for an ack that waited for it', async () => {
+    const acked: string[] = [];
+    let endAck: (() => void) | undefined;
+    let endSent: (() => void) | undefined;
+    hookManager.register('sender', 'message:ack', async (ctx: { data: unknown }) => {
+      const { messageId } = ctx.data as { messageId: string };
+      acked.push(messageId);
+      if (messageId === 'M-41') {
+        projector.handleOwnSendEcho(sessionId, engine, {
+          id: 'M-42',
+          chatId: CHAT,
+          from: '628222@c.us',
+          to: CHAT,
+          fromMe: true,
+          type: 'text',
+          body: 'sent by the hook',
+          timestamp: 1_700_000_000,
+        } as never);
+        await new Promise<void>(r => (endAck = r));
+      }
+      return { continue: true };
+    });
+    hookManager.register('slow', 'message:sent', async (ctx: { data: unknown }) => {
+      await new Promise<void>(r => (endSent = r));
+      return { continue: true, data: ctx.data };
+    });
+    const settle = async (until: () => boolean): Promise<void> => {
+      for (let turn = 0; turn < 200 && !until(); turn++) await new Promise(r => setImmediate(r));
+    };
+
+    projector.handleMessageAck(sessionId, engine, 'M-41', 'delivered');
+    await settle(() => endSent !== undefined);
+    projector.handleMessageAck(sessionId, engine, 'M-42', 'delivered');
+    await settle(() => false);
+    expect(acked).toEqual(['M-41']);
+
+    endSent!();
+    await settle(() => acked.length > 1);
+    expect(acked).toEqual(['M-41', 'M-42']);
+    endAck!();
+    // Neither ack found a row when it came, and the later try of each would outlive this database.
+    projector.onModuleDestroy();
+  });
+
   // Note-to-Self: a message the account sends itself is announced as message.received and message.sent, under one key.
   describe('the two deliveries of a Note-to-Self message whose outbox rows could not be written', () => {
     beforeEach(() => {
@@ -1091,6 +1305,28 @@ describe('Changes to a stored message and the copies its deliveries hold (SQLite
         expect(await rowOf('M-19')).toMatchObject({ chatId: CHAT, ...changed[change] });
       },
     );
+
+    it.each([
+      ['a deletion', 2, { type: 'revoked', body: '' }],
+      ['an edit', 1, { body: 'edited text' }],
+    ] as const)('lands on a channel post whoever made it (%s)', async (change, reads, expected) => {
+      const channel = '120363000000000002@newsletter';
+      storedAfterTheJudgingRead('M-21', channel, reads);
+
+      if (change === 'a deletion') {
+        await projector.recordRevoke(sessionId, 'M-21', { kind: 'revoke', chatId: channel, fromMe: true }, true);
+      } else {
+        projector.applyMessageEditQueued(sessionId, {
+          messageId: 'M-21',
+          chatId: channel,
+          body: 'edited text',
+          fromMe: true,
+        } as never);
+        await settle();
+      }
+
+      expect(await rowOf('M-21')).toMatchObject({ direction: MessageDirection.INCOMING, ...expected });
+    });
 
     // An API send stores its row before the engine sends and gives it the message id after: a change of the send that
     // arrives in between finds no row, and the row it then names is the send's own.

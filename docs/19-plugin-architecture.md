@@ -370,6 +370,7 @@ export interface PluginMessagingCapability {
 
 // ctx.engine — requires 'engine:read'. Read-only, scoped engine queries.
 export interface PluginEngineReadCapability {
+  // `null` when the account reads no such group, and for an id that is no well-formed group id, which is not asked about.
   getGroupInfo(sessionId: string, groupId: string): Promise<...>;
   getContacts(sessionId: string): Promise<...>;
   getContactById(sessionId: string, contactId: string): Promise<...>;
@@ -531,7 +532,9 @@ reads `input.chatId` on a single send reads it here too. A handler may rewrite t
 rewritten `chatId` is ignored: the item always goes to its own recipient. On a single send the rewritten
 `input` is what gets sent, but not where it goes: the gate puts back the caller's `chatId`, `toChatId`,
 `fromChatId`, `quotedMessageId` and `messageId` (and a status post's `options.recipients`), and drops any of
-them the caller did not send, so a handler can rewrite content but never retarget a send.
+them the caller did not send, so a handler can rewrite content but never retarget a send. A text message, a
+reply, an edit or a text status that a handler leaves without its text is refused with `400`; answer `false`
+to stop a send.
 
 An album send (`POST /api/sessions/:sessionId/messages/send-album`) runs `message:sending` once per photo,
 with type `image` and the `input` a single `send-image` has, all of them before anything goes out, so a veto of
@@ -547,16 +550,20 @@ A product send (`POST /api/sessions/:sessionId/messages/send-product`) runs `mes
 with a bulk item, a rewritten `chatId` is ignored: the product goes to the chat the request named.
 
 > **`message:sending` does not see every attempted send.** With send pacing enabled
-> (`SEND_PACING_ENABLED`) or quiet hours set, the pacing governor runs _before_ this hook, so a send it refuses never
+> (`SEND_PACING_ENABLED`), or quiet hours, a minimum gap or an hourly cap set, the pacing governor runs
+> _before_ this hook, so a send it refuses never
 > fires `message:sending` — plugins are not asked to moderate, and cannot rewrite, traffic that
 > policy already forbids. Treat the hook as a complete record of sends **actually attempted against
 > WhatsApp**, not of send _requests_. A paced-out request surfaces to the caller as `429` with
-> `code: SEND_PACING_LIMITED`; a plugin veto stays `400`. Both are off by default, so a deployment
+> `code: SEND_PACING_LIMITED`; a plugin veto stays `400`. All of these are off by default, so a deployment
 > that has not opted in sees the hook fire exactly as before.
 >
-> A plugin's own send refused this way rejects with the refusal's text only, without its `code` or wait. An
+> A plugin's own send refused this way rejects with the refusal's text only, without its `code` or wait. With a
+> minimum gap set, the second of two sends a plugin makes back to back is refused, and so is a send made from inside a
+> `message:sending` handler, because the message it handles is still on its way: rewrite that message instead. An
 > ingress handler that lets the error through fails its delivery, which is retried and then dead-lettered like
-> any other (docs/25 §25.7): redrive it once the session accepts sends again.
+> any other (docs/25 §25.7): redrive it once the session accepts sends again. A retry and a redrive run the handler from
+> its start, so what it sent before the refusal goes out again unless the handler keeps note of it.
 
 > Until 0.10.5, `continue: false` on the two notification events also skipped persistence, the webhook
 > and the websocket emit. An auto-reply plugin returning it for its ordinary purpose therefore erased

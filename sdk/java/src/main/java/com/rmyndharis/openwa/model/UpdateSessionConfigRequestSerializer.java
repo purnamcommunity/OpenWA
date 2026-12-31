@@ -54,6 +54,16 @@ public final class UpdateSessionConfigRequestSerializer implements JsonSerialize
             }
             out.add("quietHours", window);
         }
+        if (src.clearMinGapMs()) {
+            out.add("minGapMs", null);
+        } else if (src.minGapMs() != null) {
+            out.addProperty("minGapMs", src.minGapMs());
+        }
+        if (src.clearMaxPerHour()) {
+            out.add("maxPerHour", null);
+        } else if (src.maxPerHour() != null) {
+            out.addProperty("maxPerHour", src.maxPerHour());
+        }
         return out;
     }
 }

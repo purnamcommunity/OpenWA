@@ -20,6 +20,7 @@ import {
 import { warmFind } from '../../database/off-thread-reads';
 import { SessionService, linkPreviewDefault } from '../session/session.service';
 import { MessageProjector } from '../session/message-projector.service';
+import { quotedText } from '../session/message-projector-types';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { AlbumPartialSendError } from './album-partial-send.error';
 import {
@@ -41,9 +42,9 @@ import {
   IWhatsAppEngine,
   MessageResult,
 } from '../../engine/interfaces/whatsapp-engine.interface';
-import { Message, MessageDirection, MessageEngineRef, MessageStatus } from './entities/message.entity';
+import { Message, MessageDirection, MessageEngineRef, MessageStatus, isRequestedRow } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
-import { SendPacingService, SettleAdmission, countsTowardSendBreaker } from './send-pacing.service';
+import { SendPacingService, SettleAdmission, countsTowardSendBreaker, neverWentOut } from './send-pacing.service';
 import type { AlbumProgress } from '../../engine/interfaces/whatsapp-engine.interface';
 import { TemplateService } from '../template/template.service';
 import { renderedLength, renderTemplate, TemplateRenderError } from '../../common/utils/template-render';
@@ -287,6 +288,8 @@ export class MessageSendService {
   private readonly recovery?: RecoveryQueue;
   // The rows whose SENT write is kept to run again: the pending reaper leaves them alone meanwhile.
   private readonly rerunRows = new Set<string>();
+  // The settle of each single send by its row: a failure that proves it never went out frees its place in the hour.
+  private readonly settles = new WeakMap<Message, SettleAdmission>();
 
   constructor(
     @InjectRepository(Message, 'data')
@@ -343,8 +346,18 @@ export class MessageSendService {
     sessionId: string,
     initiatedDuringMessageSent: boolean,
     invoke: () => Promise<T>,
+    by?: 'album',
   ): Promise<T> {
-    // Every sender reaches the engine here, so a keyed send's claim records the hand-over at this one point.
+    // Every sender reaches the engine here, so the minimum gap and a keyed send's claim record the hand-over at this
+    // one point.
+    return this.pacing.handOver(sessionId, () => this.askEngine(sessionId, initiatedDuringMessageSent, invoke), by);
+  }
+
+  private async askEngine<T extends MessageResult | { albumId: string }>(
+    sessionId: string,
+    initiatedDuringMessageSent: boolean,
+    invoke: () => Promise<T>,
+  ): Promise<T> {
     await handOverSend();
     if (!initiatedDuringMessageSent) {
       return invoke();
@@ -509,6 +522,7 @@ export class MessageSendService {
       );
       lifetime.assertCurrent();
       persisted = true;
+      if (release) this.settles.set(message, release);
       return { finalDto, engine, prepared, message, sessionLinkPreview, initiatedDuringMessageSent };
     } catch (error) {
       // Nothing was handed to the engine yet, whatever failed: a keyed send frees its key for it.
@@ -533,6 +547,7 @@ export class MessageSendService {
     input: unknown,
     error: unknown,
   ): Promise<never> {
+    if (neverWentOut(error)) this.settles.get(message)?.();
     // A keyed send whose claim refused the hand-over never reached the engine: nothing failed there to record or tell
     // plugins about. Its row is failed at once all the same, not left PENDING for the reaper; a database that refuses
     // this write as well leaves it to the reaper.
@@ -716,10 +731,15 @@ export class MessageSendService {
     admissions: Array<SettleAdmission | undefined>,
   ): Promise<{ engine: IWhatsAppEngine; photos: AlbumPhoto[] }> {
     const opts = writtenAs === dto.chatId ? { whilePreparing: true } : { whilePreparing: true, writtenAs };
+    const subscriptions: Array<() => void> = [];
     for (const index of dto.items.keys()) {
-      const release = await this.pacing.assertSendAllowed(sessionId, dto.chatId, opts);
+      const release = await this.pacing.assertSendAllowed(
+        sessionId,
+        dto.chatId,
+        index === 0 ? opts : { ...opts, sameSend: true },
+      );
       admissions[index] = release;
-      if (release) lifetime.onRetire(release);
+      if (release) subscriptions.push(lifetime.onRetire(release));
       lifetime.assertCurrent();
     }
     // Each photo is gated as a single image send would be; the gate keeps every one in the album's chat.
@@ -730,7 +750,10 @@ export class MessageSendService {
       lifetime.assertCurrent();
     }
     const engine = this.getEngine(sessionId);
-    return { engine, photos: inputs.map(input => ({ input, media: this.buildMediaInput(input) })) };
+    const photos = inputs.map(input => ({ input, media: this.buildMediaInput(input) }));
+    // From here on the album is handed over, and what became of it settles the admissions.
+    for (const unsubscribe of subscriptions) unsubscribe();
+    return { engine, photos };
   }
 
   private async deliverAlbum(
@@ -748,6 +771,7 @@ export class MessageSendService {
     const progress: AlbumProgress = {
       beforeTile: async (index, albumId) => {
         state.albumId = albumId;
+        this.pacing.noteAlbumPhoto(sessionId);
         const { input, media } = photos[index];
         releaseEcho = initiatedDuringMessageSent ? this.hookManager?.beginEchoOriginSend?.(sessionId) : undefined;
         try {
@@ -773,6 +797,7 @@ export class MessageSendService {
         spend(index);
       },
       tileSent: async (index, result) => {
+        this.pacing.noteAlbumPhoto(sessionId);
         if (releaseEcho) {
           this.hookManager?.markEchoOrigin?.(sessionId, result.id);
           releaseEcho();
@@ -786,11 +811,16 @@ export class MessageSendService {
     };
     try {
       const media = photos.map(photo => photo.media);
-      const { albumId } = await this.runEngineSend(sessionId, false, () =>
-        engine.sendAlbumMessage(chatId, media, progress),
+      const { albumId } = await this.runEngineSend(
+        sessionId,
+        false,
+        () => engine.sendAlbumMessage(chatId, media, progress),
+        'album',
       );
       return { albumId, messages };
     } catch (error) {
+      // Its header may be out with no row to show for it.
+      if (state.albumId !== undefined || !neverWentOut(error)) spend(0);
       return await this.failAlbum(sessionId, chatId, photos, state, error);
     } finally {
       releaseEcho?.();
@@ -1307,9 +1337,9 @@ export class MessageSendService {
           ? { sessionId, chatId: In([...new Set([chatId, ...expanded])]), waMessageId: quotedMessageId }
           : { sessionId, waMessageId: quotedMessageId },
         // Only what is stored ahead of the inline media, so the media is not read.
-        select: { id: true, body: true },
+        select: { id: true, type: true, body: true },
       });
-      return quoted?.body || '';
+      return quoted ? quotedText(quoted) : '';
     } catch (err) {
       this.logger.warn(`Failed to resolve quoted message ${quotedMessageId}`, { error: String(err) });
       return '';
@@ -1781,6 +1811,8 @@ export class MessageSendService {
         );
         return claimed?.affected ? await this.messageRepository.findOne({ where: { id: twin.id } }) : undefined;
       }
+      // Ahead of the merge: a row that a request for the file of this message wrote is this send's from here on.
+      await this.messageRepository.update({ ...where, engineRef: isRequestedRow() }, { engineRef: null });
       const metadata = twin.metadata;
       if (echo.type !== 'revoked' && metadata && !isUrlPointerMetadata(metadata)) {
         // Null: the echo row was revoked or removed since it was read, which the next sweep tells apart.

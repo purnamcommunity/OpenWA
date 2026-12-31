@@ -182,6 +182,7 @@ export interface BatchMessageErrorDto {
   message: string;
   reason?: string;
   retryAfterSeconds?: number;
+  outcomeUnknown?: boolean;
 }
 
 export interface BatchMessageResultDto {
@@ -342,6 +343,7 @@ export interface ChatHistoryMessageDto {
   mentionedIds?: string[];
   isForwarded?: boolean;
   forwardingScore?: number;
+  isAiGenerated?: boolean;
   call?: ChatHistoryCallDto;
   isLidSender?: boolean;
   senderPhone?: string | null;
@@ -397,6 +399,7 @@ export interface ChatSummaryDto {
   timestamp: number;
   lastMessage?: string;
   lastMessageType?: 'text' | 'image' | 'video' | 'audio' | 'voice' | 'document' | 'sticker' | 'location' | 'contact' | 'poll' | 'call' | 'revoked' | 'order' | 'product' | 'masked' | 'unknown';
+  lastMessageFromMe?: boolean;
   archived: boolean;
   pinned: boolean;
   muted: boolean;
@@ -1022,6 +1025,8 @@ export interface SessionConfigResponseDto {
   reconnectBaseDelay: number;
   linkPreview: boolean | null;
   quietHours: QuietHoursSettingDto | false | null;
+  minGapMs: number | null;
+  maxPerHour: number | null;
 }
 
 export interface SessionGroupSummaryDto {
@@ -1144,6 +1149,13 @@ export interface StatusResultDto {
   expiresAt: string;
 }
 
+export interface StoreMessageMediaResponseDto {
+  mimetype: string;
+  sizeBytes?: number;
+  filename?: string;
+  fetched: boolean;
+}
+
 export interface SubscribeChannelDto {
   inviteCode: string;
 }
@@ -1178,6 +1190,8 @@ export interface UpdateSessionConfigDto {
   reconnectBaseDelay?: number | null;
   linkPreview?: boolean | null;
   quietHours?: QuietHoursSettingDto | false | null;
+  minGapMs?: number | null;
+  maxPerHour?: number | null;
 }
 
 export interface UpdateSessionProxyDto {

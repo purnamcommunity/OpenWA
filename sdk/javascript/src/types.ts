@@ -96,11 +96,7 @@ export interface SuccessResult {
 export interface ParticipantResult {
   /** Neutral participant id the outcome belongs to. */
   id: string;
-  /**
-   * True only when the engine confirmed the change for this participant. Engines that confirm the
-   * batch rather than each member report one success entry per requested id, so `true` does not
-   * always mean the engine spoke about that participant individually.
-   */
+  /** True only when the engine confirmed the change for this participant. */
   success: boolean;
   /** The engine's own status code, when it gave one. */
   status?: number;
@@ -273,6 +269,16 @@ export interface SessionConfig {
    * `null` when it follows `SEND_QUIET_HOURS`.
    */
   quietHours: QuietHoursSetting | false | null;
+  /**
+   * This session's own minimum gap between two sends, in milliseconds: `0` for none even when
+   * `SEND_PACING_MIN_GAP_MS` sets one, or `null` when it follows `SEND_PACING_MIN_GAP_MS`.
+   */
+  minGapMs: number | null;
+  /**
+   * This session's own hourly cap, the most sends in any 60 minutes: `0` for none even when
+   * `SEND_PACING_MAX_PER_HOUR` sets one, or `null` when it follows `SEND_PACING_MAX_PER_HOUR`.
+   */
+  maxPerHour: number | null;
 }
 
 /**
@@ -303,6 +309,16 @@ export interface UpdateSessionConfigRequest {
   linkPreview?: boolean | null;
   /** Quiet hours of this session: a window, `false` to opt out of `SEND_QUIET_HOURS`, `null` to follow it again. */
   quietHours?: QuietHoursSetting | false | null;
+  /**
+   * Minimum gap between two sends of this session, in whole milliseconds up to 3600000. A send that comes sooner is
+   * refused with `429 SEND_PACING_LIMITED`. `0` opts out of `SEND_PACING_MIN_GAP_MS`, `null` follows it again.
+   */
+  minGapMs?: number | null;
+  /**
+   * The most sends of this session in any 60 minutes, a whole number up to 10000. One more is refused with
+   * `429 SEND_PACING_LIMITED`. `0` opts out of `SEND_PACING_MAX_PER_HOUR`, `null` follows it again.
+   */
+  maxPerHour?: number | null;
 }
 
 /** Masked per-session proxy configuration — credentials are never returned. */
@@ -766,6 +782,8 @@ export interface ChatHistoryMessage {
   isForwarded?: boolean;
   /** How many times the message has been forwarded. Set with `isForwarded`. */
   forwardingScore?: number;
+  /** True when WhatsApp marks the message as written by a business's AI agent. Absent otherwise. */
+  isAiGenerated?: boolean;
   /** On a copy sent beside a photo or video (in HD, for instance): the id of the message it copies. */
   hdCopyOf?: string;
   /** For group messages, the participant who sent it (`from` is the group JID). */
@@ -889,6 +907,16 @@ export interface MessageReceiptsResponse {
   playedRemaining?: number;
 }
 
+/** The stored file of a message, as `messages.storeMedia` answers it. */
+export interface StoreMessageMediaResponse {
+  mimetype: string;
+  /** Left out for a file stored already when the storage does not tell its size. */
+  sizeBytes?: number;
+  filename?: string;
+  /** `true` when the file was fetched from WhatsApp now, `false` when it was stored already. */
+  fetched: boolean;
+}
+
 // ── Bulk ──────────────────────────────────────────────────────────
 
 export type BulkMessageType = 'text' | 'image' | 'video' | 'audio' | 'document';
@@ -947,8 +975,12 @@ export interface BatchMessageResult {
   status: BatchMessageStatus;
   messageId?: string;
   sentAt?: string;
-  /** With `SEND_PACING_LIMITED`, `reason` is the rule that refused and `retryAfterSeconds` the wait from then on. */
-  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number };
+  /**
+   * With `SEND_PACING_LIMITED`, `reason` is the rule that refused and `retryAfterSeconds` the wait from then on.
+   * With `SEND_FAILED`, `outcomeUnknown: true` says that the message may have gone out all the same: check the
+   * chat before sending to this recipient again.
+   */
+  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number; outcomeUnknown?: boolean };
 }
 
 /** Lifecycle of one recipient's send inside a batch — the `status` of {@link BatchMessageResult}. */
@@ -1432,6 +1464,8 @@ export interface ChatSummary {
   /** Set when the chat's newest activity is an add-on rather than a message. */
   lastActivity?: ChatActivityPreview;
   lastMessageType?: MessageType;
+  /** Whether this account sent the last message, on any of its devices. Absent means unknown, not `false`. */
+  lastMessageFromMe?: boolean;
   /** Unix seconds of the last activity. */
   timestamp: number;
   kind: ChatKind;

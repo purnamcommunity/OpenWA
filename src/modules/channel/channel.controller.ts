@@ -89,7 +89,7 @@ export class ChannelController {
       'the account does not follow, because the lookup scans the subscribed-channel list; the Baileys ' +
       'engine resolves any channel by id.',
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async findOne(@Param('sessionId') sessionId: string, @Param('channelId') channelId: string) {
     return this.channelService.getChannelById(sessionId, channelId);
@@ -117,7 +117,7 @@ export class ChannelController {
       'On whatsapp-web.js, answered when the page died mid-read or WhatsApp Web did not answer within the protocol timeout, ' +
       'so nothing could be read. Retry shortly.',
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or on whatsapp-web.js a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: CHANNEL_NOT_FOUND_404 })
   async getMessages(
@@ -149,8 +149,14 @@ export class ChannelController {
   @ApiResponse({
     status: 503,
     description:
-      'WhatsApp rate-limited the create (code 429, Baileys); nothing was created, so retrying after a pause is ' +
-      'safe. A timed-out create is not answered 503, because the channel may have been created.',
+      'WhatsApp rate-limited the create (code 429, Baileys); nothing was created, so retrying after a pause is safe.',
+  })
+  @ApiResponse({
+    status: 500,
+    description:
+      'WhatsApp answered the create with a timeout or a server error (code 408 or 5xx), or on whatsapp-web.js with a ' +
+      'rate limit (code 429 or 423), where WhatsApp Web repeats the request by itself and tells only the last answer. ' +
+      'The channel may exist, so check before retrying.',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async create(@Param('sessionId') sessionId: string, @Body() dto: CreateChannelDto) {
@@ -179,7 +185,7 @@ export class ChannelController {
       WWJS_STATUS_503 +
       WWJS_GONE_403,
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 403, description: 'The engine refused — not found, or this account does not own it' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: CHANNEL_ID_INVALID_404 })
@@ -210,7 +216,7 @@ export class ChannelController {
       THROTTLED_503 +
       WWJS_STATUS_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({ status: 400, description: 'Session not started, validation failed, or a malformed channel id' })
   @ApiResponse({ status: 403, description: 'The engine refused' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
@@ -248,7 +254,10 @@ export class ChannelController {
     description:
       'WhatsApp did not answer within the request budget — the operation may or may not have applied.' + THROTTLED_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({
+    status: 400,
+    description: 'Session not started, validation failed, or a malformed channel or user id',
+  })
   @ApiResponse({ status: 403, description: 'The engine refused — not the owner, or the user is not an admin' })
   @ApiResponse({
     status: 501,
@@ -289,7 +298,10 @@ export class ChannelController {
     description:
       'WhatsApp did not answer within the request budget — the transfer may or may not have applied.' + THROTTLED_503,
   })
-  @ApiResponse({ status: 400, description: 'Session not started, or validation failed' })
+  @ApiResponse({
+    status: 400,
+    description: 'Session not started, validation failed, or a malformed channel or user id',
+  })
   @ApiResponse({
     status: 403,
     description:
@@ -353,7 +365,7 @@ export class ChannelController {
       WWJS_STATUS_503 +
       WWJS_UNFOLLOWED,
   })
-  @ApiResponse({ status: 400, description: 'Session not started' })
+  @ApiResponse({ status: 400, description: 'Session not started, or a malformed channel id' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 403, description: ENGINE_REFUSED_403 })
   @ApiResponse({ status: 404, description: CHANNEL_ID_INVALID_404 })

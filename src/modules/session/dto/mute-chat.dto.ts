@@ -15,8 +15,8 @@ export const MUTE_UNTIL_MAX = Number.MAX_SAFE_INTEGER;
 export class MuteChatDto {
   @ApiProperty({
     maxLength: CHAT_ID_MAX_LENGTH,
-    description: 'Chat ID in the neutral form the gateway returns, on either engine (e.g. 1234567890-123@g.us)',
-    example: '1234567890-123@g.us',
+    description: 'Chat ID in the neutral form the gateway returns, on either engine (e.g. 120363401234567890@g.us)',
+    example: '120363401234567890@g.us',
   })
   @ToStrictString()
   @IsString()
@@ -37,7 +37,7 @@ export class MuteChatDto {
       'than 9007199254740991 (Number.MAX_SAFE_INTEGER, the largest integer a JSON number carries exactly). ' +
       'Milliseconds, not seconds: a seconds-scale value is an instant in 1970, so the mute expires ' +
       'immediately while the request still answers 200.',
-    example: 1800000000000,
+    example: 4102444800000,
     type: 'integer',
     nullable: true,
     minimum: 1,

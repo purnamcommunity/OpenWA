@@ -12,7 +12,8 @@ import { boundPollOptions, boundPollText } from './message-mapper';
 import { toUnixSeconds, type BaileysTimestamp } from './baileys-history';
 import { parseBaileysNumber } from './baileys-number';
 import { bytesOf, hasSecretPayloadBounds, messageSecretOf } from './baileys-secret-payload';
-import { chatKind } from '../identity/wa-id';
+import { isEphemeralStorageEnabled } from './inbound-media-cap';
+import { chatKind, parseWaId } from '../identity/wa-id';
 import {
   DELETED_FOR_EVERYONE_LIMIT,
   StoreUnreadable,
@@ -21,6 +22,7 @@ import {
   keepUnreadFor,
   keptBehindFor,
   keyChatIds,
+  librarySecretFor,
   ownBareJidsFor,
   toEditUnixSeconds,
   type BaileysEventResponse,
@@ -130,9 +132,10 @@ export class BaileysPollEventResponses {
   }
 
   /**
-   * Report a poll vote. The library exports `decryptPollVote` and no longer reads a vote itself, so the
-   * adapter does, with the secret of the stored poll creation message, and names each selected option by
-   * its SHA-256 hash. A vote it cannot read is skipped; the caller drops the message either way.
+   * Report a poll vote. The adapter reads it itself with the library's `decryptPollVote` and the secret of
+   * the stored poll creation message, and names each selected option by the SHA-256 of its text, as
+   * WhatsApp Web does for every kind of poll. A vote it cannot read is skipped; the caller drops the
+   * message either way.
    */
   async processPollVote(
     b: typeof BaileysLib,
@@ -193,13 +196,21 @@ export class BaileysPollEventResponses {
         return;
       }
 
-      const decrypted = this.decryptPollVoteWithCandidates(
-        b,
-        { encPayload, encIv },
-        { pollMsgId: targetId, pollEncKey: secret },
-        original.key,
-        msg.key,
-      );
+      const read = (
+        pollKey: WAMessageKey,
+        voteKey: WAMessageKey,
+      ): BaileysLib.proto.Message.IPollVoteMessage | undefined =>
+        this.decryptPollVoteWithCandidates(
+          b,
+          { encPayload, encIv },
+          { pollMsgId: targetId, pollEncKey: secret },
+          pollKey,
+          voteKey,
+        );
+      const decrypted =
+        read(original.key, msg.key) ??
+        read(await this.withSenderTwin(original.key), await this.withSenderTwin(msg.key));
+      if (generation !== this.guard.getStoredWriteGeneration()) return;
       if (!decrypted) {
         this.host.logger.debug('A poll vote did not authenticate against its poll', {
           action: 'baileys_poll_vote_unauthentic',
@@ -372,10 +383,10 @@ export class BaileysPollEventResponses {
 
   /**
    * An RSVP to a WhatsApp event. Baileys decrypts it itself while processing the inbound
-   * `encEventResponseMessage` (whose upsert the live path drops as non-content): it reads the event
-   * creation message's `messageSecret` through the socket's getMessage, which this adapter backs
-   * with the message store, and re-emits the plaintext as a `messages.update` of the CREATION
-   * message's key. An RSVP to an event the store does not hold cannot be decrypted and never
+   * `encEventResponseMessage` (whose upsert the live path drops as non-content), with the event
+   * creation message's `messageSecret`: the one it keeps itself (see librarySecretFor), or the one
+   * of the stored event, which the socket's getMessage answers. It re-emits the plaintext as a
+   * `messages.update` of the CREATION message's key. An RSVP to an event neither holds never
    * arrives here. Decryption authenticates the responder, since the key is derived from their jid.
    */
   private async emitEventResponse(
@@ -398,6 +409,12 @@ export class BaileysPollEventResponses {
     // revoke or reaction aimed at a message of another chat is. Fails open like those: a store that
     // cannot be read, or ids that cannot be compared, report the RSVP as before.
     const stored = await this.guard.readStoredMessage(eventKey.id, 'reading the event an RSVP answers');
+    // The session dropped the event with its disappearing-messages chat, but the library still reads the answers to it.
+    if (!stored && !isEphemeralStorageEnabled()) {
+      const { remoteJid, remoteJidAlt } = envelope;
+      const key = { ...eventKey, remoteJid, remoteJidAlt: envelope.fromMe ? undefined : remoteJidAlt };
+      if ((await librarySecretFor(this.host, await this.host.loadLib(), key)) === null) return;
+    }
     if (generation !== this.guard.getStoredWriteGeneration()) return;
     if (stored && differentWaIds(keyChatIds(stored.key), keyChatIds(envelope), jid => this.host.toNeutralJid(jid))) {
       this.host.logger.warn('Dropping an event response sent in a chat other than its event', {
@@ -451,6 +468,20 @@ export class BaileysPollEventResponses {
     }
     if (redelivered?.out) redelivered.out.done = true;
     callback(event);
+  }
+
+  /**
+   * The key of a poll or of a vote with the other id the library knows its sender by. A vote is encrypted for the ids the
+   * voter's device goes by, and the session can know the others alone: the library does not tell of every pair it learns.
+   */
+  private async withSenderTwin(key: WAMessageKey): Promise<WAMessageKey> {
+    const sender = keyParticipant(key) ?? key.remoteJid ?? '';
+    const mapping = this.host.getSocketOrNull()?.signalRepository?.lidMapping;
+    const twin =
+      (await (parseWaId(sender).kind === 'lid'
+        ? mapping?.getPNForLID(sender)
+        : mapping?.getLIDForPN(sender, { useUSync: false }))) ?? undefined;
+    return { ...key, participantAlt: twin ?? key.participantAlt, remoteJidAlt: twin ?? key.remoteJidAlt };
   }
 
   private decryptPollVoteWithCandidates(

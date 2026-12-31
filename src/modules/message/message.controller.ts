@@ -49,6 +49,7 @@ import {
   MessageReactionDto,
   PollVoteDto,
   MessageReceiptsResponseDto,
+  StoreMessageMediaResponseDto,
 } from './dto/message-responses.dto';
 import {
   SendLocationDto,
@@ -95,6 +96,8 @@ import {
   SEND_503,
   CHANNEL_CHANGE_503,
   CHANNEL_POST_ID_503,
+  MESSAGE_CHANGE_409,
+  MESSAGE_CHANGE_503,
 } from '../../common/openapi/engine-status-responses';
 import { IdempotentSend } from './idempotency/idempotent-send.decorator';
 
@@ -111,6 +114,14 @@ const WWJS_STICKER_CONVERSION_400 =
   'On whatsapp-web.js, also a video that ffmpeg refused (its reason is included): nothing was sent.';
 const WWJS_STICKER_CONVERSION_503 =
   'On whatsapp-web.js, also when the ffmpeg of the host is missing or cannot run the video conversion: nothing was sent.';
+
+// whatsapp-web.js posts to a channel through a job of WhatsApp Web that answers with WhatsApp's own code.
+const WWJS_CHANNEL_POST_403 =
+  'On whatsapp-web.js, WhatsApp refused a post to a channel: nothing was published, and a keyed send frees its ' +
+  '`Idempotency-Key`.';
+const WWJS_CHANNEL_POST_503 =
+  'On whatsapp-web.js, also when WhatsApp answers a post to a channel with a rate limit, a timeout or a server error: ' +
+  'nothing was published, and a keyed send frees its `Idempotency-Key`.';
 
 @ApiTags('messages')
 @Controller('sessions/:sessionId/messages')
@@ -275,7 +286,8 @@ export class MessageController {
   @ApiResponse({ status: 404, description: QUOTED_MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: `${CUSTOM_LINK_PREVIEW_501} ${QUOTED_SEND_501}` })
   @ApiResponse({ status: 413, description: PREVIEW_IMAGE_TOO_LARGE_413 })
-  @ApiResponse({ status: 503, description: `${PREVIEW_IMAGE_PROXY_503} ${SEND_503}` })
+  @ApiResponse({ status: 403, description: WWJS_CHANNEL_POST_403 })
+  @ApiResponse({ status: 503, description: `${PREVIEW_IMAGE_PROXY_503} ${SEND_503} ${WWJS_CHANNEL_POST_503}` })
   async sendText(@Param('sessionId') sessionId: string, @Body() dto: SendTextMessageDto): Promise<MessageResponseDto> {
     return this.messageService.sendText(sessionId, dto);
   }
@@ -298,7 +310,8 @@ export class MessageController {
   })
   @ApiResponse({ status: 404, description: 'Template not found' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
-  @ApiResponse({ status: 503, description: SEND_503 })
+  @ApiResponse({ status: 403, description: WWJS_CHANNEL_POST_403 })
+  @ApiResponse({ status: 503, description: `${SEND_503} ${WWJS_CHANNEL_POST_503}` })
   async sendTemplate(
     @Param('sessionId') sessionId: string,
     @Body() dto: SendTemplateMessageDto,
@@ -554,7 +567,8 @@ export class MessageController {
       'a poll to a status or broadcast list (`@broadcast`), nor one with `quotedMessageId` to a channel (`<id>@newsletter`)',
     ),
   })
-  @ApiResponse({ status: 503, description: SEND_503 })
+  @ApiResponse({ status: 403, description: WWJS_CHANNEL_POST_403 })
+  @ApiResponse({ status: 503, description: `${SEND_503} ${WWJS_CHANNEL_POST_503}` })
   async sendPoll(@Param('sessionId') sessionId: string, @Body() dto: SendPollDto): Promise<MessageResponseDto> {
     return this.messageService.sendPoll(sessionId, dto);
   }
@@ -576,7 +590,13 @@ export class MessageController {
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({ status: 501, description: wwebjsRefuses501(`a reply to ${CHANNEL_OR_BROADCAST}`) })
-  @ApiResponse({ status: 503, description: SEND_503 })
+  @ApiResponse({
+    status: 503,
+    description:
+      SEND_503 +
+      ' On whatsapp-web.js, also when WhatsApp Web does not answer the lookup of the quoted message in time: nothing ' +
+      'was sent, and a keyed send frees its `Idempotency-Key`.',
+  })
   async reply(@Param('sessionId') sessionId: string, @Body() dto: ReplyMessageDto): Promise<MessageResponseDto> {
     return this.messageService.reply(sessionId, dto);
   }
@@ -632,7 +652,26 @@ export class MessageController {
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 400, description: RECIPIENT_UNREACHABLE_400 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
-  @ApiResponse({ status: 503, description: SEND_503 })
+  @ApiResponse({
+    status: 501,
+    description:
+      'On whatsapp-web.js, answered when the WhatsApp Web build the session runs has no function to forward a message ' +
+      'with. Nothing was sent.',
+  })
+  @ApiResponse({
+    status: 500,
+    description:
+      'On whatsapp-web.js, `ENGINE_PAGE_ERROR` with the name `ForwardFailed` when WhatsApp Web did not add the copy to ' +
+      'the chat: nothing was sent, and a keyed send frees its `Idempotency-Key`.',
+  })
+  @ApiResponse({
+    status: 503,
+    description:
+      SEND_503 +
+      ' On whatsapp-web.js, also when WhatsApp Web does not answer the lookup of the message in time, or when the ' +
+      "page's forward message bundle fails to load or stays pending for ten seconds: nothing was sent, and a keyed " +
+      'send frees its `Idempotency-Key`.',
+  })
   async forward(@Param('sessionId') sessionId: string, @Body() dto: ForwardMessageDto): Promise<MessageResponseDto> {
     return this.messageService.forward(sessionId, dto);
   }
@@ -658,20 +697,22 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      "On Baileys, WhatsApp refused the reaction to a channel post, which waits for WhatsApp's acknowledgement.",
+      'WhatsApp refused the reaction. On whatsapp-web.js this is answered for a channel post only: in a chat a reaction ' +
+      'that WhatsApp Web could not send is a `500`.',
   })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   @ApiResponse({
     status: 503,
     description:
-      SEND_503 +
+      MESSAGE_CHANGE_503 +
       ' ' +
       CHANNEL_POST_ID_503 +
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The change may or may not have been applied; ' +
-      'repeating the request is safe, since it converges on the same state.',
+      'repeating the request is safe, since it converges on the same state. On whatsapp-web.js, also when WhatsApp did ' +
+      'not take a reaction to a channel post, or has not given the post its server id yet (nothing was sent).',
   })
   async react(@Param('sessionId') sessionId: string, @Body() dto: ReactMessageDto): Promise<{ success: boolean }> {
     await this.messageService.reactToMessage(sessionId, dto);
@@ -777,7 +818,7 @@ export class MessageController {
   })
   @ApiResponse({
     status: 200,
-    description: 'Chat history (most recent messages, oldest first)',
+    description: 'Chat history (most recent messages, oldest first), none for a number the session has no chat with',
     type: [ChatHistoryMessageDto],
   })
   @ApiResponse({ status: 400, description: 'Session not active' })
@@ -1032,6 +1073,63 @@ export class MessageController {
     return storedFileAttachment(res, source, mimetype);
   }
 
+  @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_READ)
+  @Post(':chatId/:messageId/media')
+  @HttpCode(HttpStatus.OK)
+  @RequireRole(ApiKeyRole.OPERATOR)
+  @ApiOperation({
+    summary: 'Fetch the file of a message from WhatsApp and store it',
+    description:
+      'For a message whose file the gateway does not hold: it arrived while downloads were off, its file was over the ' +
+      'cap or did not download, or, on whatsapp-web.js, it came with a history sync. The file is stored as if the ' +
+      'message had just arrived, and `GET` on this path serves it from then on. A file stored already is answered ' +
+      'without asking WhatsApp.',
+  })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiParam({ name: 'chatId', description: 'Chat ID containing the message' })
+  @ApiParam({ name: 'messageId', description: 'WhatsApp message ID whose file to fetch' })
+  @ApiResponse({ status: 200, description: 'The file is stored.', type: StoreMessageMediaResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Session not active, or a status, which has a media route of its own. With `code: "NO_MEDIA"` the message has no ' +
+      'file.',
+  })
+  @ApiResponse({
+    status: 404,
+    description:
+      'No such message in this chat, or it was deleted for everyone. whatsapp-web.js looks among everything WhatsApp ' +
+      'Web holds; Baileys among the messages it keeps, the newest `BAILEYS_MESSAGE_STORE_LIMIT` the session received ' +
+      'or sent, so one that came with a history sync is not found. With `code: "MEDIA_GONE"` the message is there, but ' +
+      'WhatsApp no longer has its file.',
+  })
+  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 413, description: 'The file is larger than `MEDIA_DOWNLOAD_MAX_BYTES`.' })
+  @ApiResponse({
+    status: 422,
+    description:
+      'A setting refuses the file, and a retry gets the same answer. `code` is `REFUSED_BY_SETTING` and `setting` ' +
+      'names it: `MEDIA_DOWNLOAD_ENABLED` (downloads are off), `MESSAGE_RETENTION_DAYS` (the message is older), ' +
+      '`STORE_EPHEMERAL_MESSAGES` (a disappearing message, and those are not kept) or `CHAT_MEDIA_ARCHIVE_TTL_DAYS` ' +
+      '(the message is older, and `MESSAGE_INLINE_MEDIA=archive` keeps no other copy).',
+  })
+  @ApiResponse({
+    status: 503,
+    description:
+      'Finding the message or downloading its file took longer than `MEDIA_DOWNLOAD_TIMEOUT_MS`, the download failed, the ' +
+      'phone has not uploaded an expired file again yet, the whatsapp-web.js page connection died, or a restore of the ' +
+      'database is running. Retry shortly. On S3 storage also, with `Retry-After: 1`, while 50 media downloads are open.',
+  })
+  async storeChatMedia(
+    @Param('sessionId') sessionId: string,
+    @Param('chatId') chatId: string,
+    @Param('messageId') messageId: string,
+    @Res({ passthrough: true }) res: Response,
+  ): Promise<StoreMessageMediaResponseDto> {
+    return this.messageService.storeChatMedia(sessionId, chatId, messageId).catch(retryAfterWhenBusy(res));
+  }
+
   // ========== Delete Message ==========
 
   @ChatScoped('fenced')
@@ -1043,7 +1141,10 @@ export class MessageController {
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({
     status: 200,
-    description: 'Message deleted',
+    description:
+      "Message deleted. A message that cannot be deleted for everyone any more (one that is neither the account's own " +
+      'nor in a group or a channel it administers, or that was sent more than 2.5 days ago, longer for a channel ' +
+      'post, whose age Baileys leaves to WhatsApp) is deleted for this account alone.',
     type: MessageActionResponseDto,
   })
   @ApiResponse({
@@ -1052,19 +1153,19 @@ export class MessageController {
   })
   @ApiResponse({
     status: 403,
-    description:
-      "On Baileys, WhatsApp refused the deletion of a channel message, which waits for WhatsApp's acknowledgement.",
+    description: 'WhatsApp refused the deletion.',
   })
   @ApiResponse({
     status: 503,
     description:
-      SEND_503 +
+      MESSAGE_CHANGE_503 +
       ' ' +
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came. ' +
+      'the gateway stopped waiting for a confirmation that never came. On whatsapp-web.js, also when WhatsApp Web ' +
+      'could not complete the deletion. ' +
       CHANNEL_POST_ID_503,
   })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
   async deleteMessage(
     @Param('sessionId') sessionId: string,
@@ -1085,18 +1186,33 @@ export class MessageController {
   @ApiResponse({
     status: 400,
     description:
-      'Session not active, the target message is not a poll, or `POLL_OPTION_NOT_FOUND`: none of the ' +
-      'option texts match the poll (the body lists `validOptions`). Nothing is sent, so the current vote stays.',
+      'Session not active, the target message is not a poll, the poll has ended (in a chat or a group), or ' +
+      '`POLL_OPTION_NOT_FOUND`: none of the option texts match the poll (the body lists `validOptions`). On Baileys, ' +
+      'also when the options are more than the poll lets a voter select. Nothing is sent, so the current vote stays.',
   })
-  @ApiResponse({ status: 404, description: 'Poll not found in the chat’s recent history' })
-  @ApiResponse({ status: 501, description: 'Not supported on the Baileys engine' })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
+  @ApiResponse({
+    status: 501,
+    description:
+      'On Baileys, the poll is in a channel, a status or a broadcast list: that engine votes in one-to-one chats and ' +
+      'groups only. Nothing was sent.',
+  })
+  @ApiResponse({
+    status: 403,
+    description:
+      'WhatsApp refused the vote. On whatsapp-web.js this is answered for a channel poll only, where WhatsApp Web ' +
+      'does not allow the vote: nothing was sent.',
+  })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({
     status: 503,
     description:
+      MESSAGE_CHANGE_503 +
+      ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The change may or may not have been applied; ' +
-      'repeating the request is safe, since it converges on the same state.',
+      'repeating the request is safe, since it converges on the same state. For a channel poll, also when WhatsApp did ' +
+      'not take the vote, or has not given the poll its server id yet (nothing was sent: retry shortly after the post).',
   })
   async votePoll(@Param('sessionId') sessionId: string, @Body() dto: VotePollDto): Promise<{ success: boolean }> {
     return this.messageService.votePoll(sessionId, dto);
@@ -1119,12 +1235,12 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The whatsapp-web.js engine refused the pin (in a group only admins may pin, or the chat is with a contact ' +
-      'the account blocked). Also answered when WhatsApp Web reports the send as failed, which its sender says no more ' +
-      'about, so a rate limit of the send reads the same. The Baileys engine has no acceptance signal and answers 200.',
+      'WhatsApp refused the pin, such as one of an account that may not pin in the group. On whatsapp-web.js, also ' +
+      'answered in a chat with a contact the account blocked, and when WhatsApp Web reports the send as failed, which ' +
+      'its sender says no more about, so a rate limit of the send reads the same.',
   })
   @ApiResponse({ status: 404, description: 'Message not found in the chat' })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({
     status: 501,
     description:
@@ -1134,7 +1250,7 @@ export class MessageController {
   @ApiResponse({
     status: 503,
     description:
-      SEND_503 +
+      MESSAGE_CHANGE_503 +
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The pin may or may not have been applied; a ' +
@@ -1158,12 +1274,12 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The whatsapp-web.js engine refused the unpin (in a group only admins may unpin, or the chat is with a contact ' +
-      'the account blocked). Also answered when WhatsApp Web reports the send as failed, which its sender says no more ' +
-      'about, so a rate limit of the send reads the same. The Baileys engine has no acceptance signal and answers 200.',
+      'WhatsApp refused the unpin, such as one of an account that may not unpin in the group. On whatsapp-web.js, also ' +
+      'answered in a chat with a contact the account blocked, and when WhatsApp Web reports the send as failed, which ' +
+      'its sender says no more about, so a rate limit of the send reads the same.',
   })
   @ApiResponse({ status: 404, description: 'Message not found in the chat' })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({
     status: 501,
     description:
@@ -1173,7 +1289,7 @@ export class MessageController {
   @ApiResponse({
     status: 503,
     description:
-      SEND_503 +
+      MESSAGE_CHANGE_503 +
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The change may or may not have been applied; ' +
@@ -1198,17 +1314,19 @@ export class MessageController {
   @ApiResponse({
     status: 200,
     description:
-      'Instruction delivered. On whatsapp-web.js the engine silently ignores a message it will not ' +
-      'star, so this does not guarantee the star is set.',
+      'Star set or removed. A WhatsApp Web build whose functions the gateway cannot call falls back to the ' +
+      "whatsapp-web.js library's own call, which says nothing: there it means that the instruction was delivered.",
     type: MessageActionResponseDto,
   })
   @ApiResponse({ status: 400, description: 'Session not active' })
+  @ApiResponse({ status: 403, description: 'On whatsapp-web.js, WhatsApp Web does not let the message be starred.' })
   @ApiResponse({ status: 404, description: 'Message not found in the chat' })
   @ApiResponse({
     status: 503,
     description:
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came.',
+      'the gateway stopped waiting for a confirmation that never came. On whatsapp-web.js, also when WhatsApp Web ' +
+      'could not store the change.',
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   async starMessage(@Param('sessionId') sessionId: string, @Body() dto: StarMessageDto): Promise<{ success: boolean }> {
@@ -1238,21 +1356,21 @@ export class MessageController {
   @ApiResponse({
     status: 403,
     description:
-      'The engine refused the edit. Both engines refuse a message the account did not send and one with no ' +
-      'text or caption to edit (a location, sticker, poll, contact card or audio); whatsapp-web.js reads the ' +
-      'refusal from the page. Past its own guards the Baileys engine has no acceptance signal for a chat ' +
-      "message and answers 200, while it waits for WhatsApp's acknowledgement of a channel message edit and " +
-      'answers 403 when WhatsApp refuses it.',
+      'The engine refused the edit, or WhatsApp did. Both engines refuse a message the account did not send, a ' +
+      'forwarded one, one sent more than 20 minutes ago, and one with no text or caption to edit (a location, sticker, ' +
+      'poll, contact card or audio): WhatsApp acknowledges such an edit, but recipients drop it. A channel post can ' +
+      'be edited for 30 days: whatsapp-web.js refuses a later edit, and the edit of a forwarded post, itself, and ' +
+      'Baileys leaves both to WhatsApp.',
   })
   @ApiResponse({ status: 404, description: 'Message not found' })
-  @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
+  @ApiResponse({ status: 409, description: MESSAGE_CHANGE_409 })
   @ApiResponse({
     status: 503,
     description:
-      SEND_503 +
+      MESSAGE_CHANGE_503 +
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
-      'request budget. The change may or may not have been applied; ' +
+      'request budget, or it could not send the edit. The change may or may not have been applied; ' +
       'repeating the request is safe, since it converges on the same state. ' +
       CHANNEL_CHANGE_503,
   })
@@ -1268,6 +1386,31 @@ export class MessageController {
   @RequireRole(ApiKeyRole.OPERATOR)
   @HttpCode(HttpStatus.ACCEPTED)
   @ApiOperation({ summary: 'Send messages to multiple recipients (async batch processing)' })
+  // Stated whole: a body built from the schema holds all five kinds of content in one message, and a fixed batchId.
+  @ApiBody({
+    type: SendBulkMessageDto,
+    examples: {
+      textAndImage: {
+        summary: 'A text with a variable and an image from a URL',
+        value: {
+          messages: [
+            {
+              chatId: '628123456789@c.us',
+              type: 'text',
+              content: { text: 'Hi {{name}}' },
+              variables: { name: 'Alice' },
+            },
+            {
+              chatId: '628987654321@c.us',
+              type: 'image',
+              content: { image: { url: 'https://example.com/promo.jpg' }, caption: 'Promo' },
+            },
+          ],
+          options: { delayBetweenMessages: 3000, randomizeDelay: true, stopOnError: false },
+        },
+      },
+    },
+  })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiResponse({
     status: 202,
@@ -1295,7 +1438,7 @@ export class MessageController {
     @Body() dto: SendBulkMessageDto,
   ): Promise<BulkMessageResponseDto> {
     const batch = await this.bulkMessageService.createBatch(sessionId, dto);
-    const estimatedTime = new Date(Date.now() + batch.messages.length * (batch.options?.delayBetweenMessages || 3000));
+    const estimatedTime = new Date(Date.now() + this.bulkMessageService.leastDurationMs(batch));
 
     return {
       batchId: batch.batchId,

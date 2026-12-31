@@ -1,4 +1,6 @@
 import { quietHoursEnvError } from '../common/utils/quiet-hours';
+import { maxPerHourEnvError, minGapEnvError } from '../modules/message/send-pacing.config';
+import { isIP } from 'net';
 import { resolve } from 'path';
 import { normalizeS3KeyPrefix } from '../common/storage/s3-key-prefix';
 import { MAX_RETENTION_DAYS, MAX_RETENTION_HOURS, MAX_RETENTION_MS } from '../common/utils/env-int';
@@ -353,6 +355,12 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     const value = config[key];
     return typeof value === 'string' && value !== '' ? value : undefined;
   });
+  // Read untrimmed like PORT: main.ts passes it to listen(). A host name is refused because what it
+  // resolves to, 127.0.0.1 or ::1 for `localhost`, depends on the machine.
+  const bindHost = config.BIND_HOST;
+  if (typeof bindHost === 'string' && bindHost !== '' && !isIP(bindHost)) {
+    errors.push(`BIND_HOST must be an IP address of this machine, such as 127.0.0.1 or 0.0.0.0 (got "${bindHost}")`);
+  }
   checkPort('DATABASE_PORT');
   checkPort('MAIN_DATABASE_PORT');
   checkPort('REDIS_PORT');
@@ -825,6 +833,8 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'MAIN_DATABASE_SYNCHRONIZE',
     // Same for the data connection: on SQLite a typo silently runs the migration chain instead.
     'DATABASE_SYNCHRONIZE',
+    // `=== 'true'`: a typo starts on the file as it is, and the operator waits for space that never comes back.
+    'SQLITE_COMPACT_ON_START',
     // Read with `=== 'true'` by the plugin ingress gate: a typo turns an intentional
     // `ALLOW_UNSIGNED_INGRESS=true` back off, and a route the operator meant to open stops loading.
     'ALLOW_UNSIGNED_INGRESS',
@@ -885,6 +895,13 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     config.SEND_QUIET_HOURS_TZ as string | undefined,
   );
   if (quietHoursError) errors.push(quietHoursError);
+
+  // A malformed SEND_PACING_MIN_GAP_MS or SEND_PACING_MAX_PER_HOUR would otherwise read as "none" and send as fast as
+  // callers ask.
+  const minGapError = minGapEnvError(config.SEND_PACING_MIN_GAP_MS as string | undefined);
+  if (minGapError) errors.push(minGapError);
+  const maxPerHourError = maxPerHourEnvError(config.SEND_PACING_MAX_PER_HOUR as string | undefined);
+  if (maxPerHourError) errors.push(maxPerHourError);
 
   // MEDIA_DOWNLOAD_ENABLED is the one boolean whose read site NORMALISES before comparing
   // (`inbound-media-cap.ts` trims and lowercases, then treats 'false'/'0'/'no' as off), so the strict

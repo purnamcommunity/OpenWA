@@ -48,6 +48,7 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 import { ACTIVE_STATUSES, Session, SessionStatus } from './entities/session.entity';
 import { STOP_MOVES, type SessionRowWrite } from './session-row-park';
 import { notifySessionQuietHoursChanged, sessionQuietHoursError } from '../../common/utils/quiet-hours';
+import { sessionMaxPerHour, sessionMinGap } from '../message/send-pacing.config';
 import {
   CreateSessionDto,
   QuietHoursSettingDto,
@@ -103,6 +104,9 @@ import { ownAccountIds } from '../../engine/adapters/baileys-stored-chat-preview
 // Type-only: the module binds this class to PLUGIN_SESSION_PORT with a `useExisting` alias, which
 // TypeScript does not check, so `implements` is what keeps the two in step.
 import type { PluginSessionPort } from '../../core/plugins/plugin-host-ports';
+
+/** The keys of a session's config the send pacing governor keeps in memory, so it is told of a change. */
+const PACED_CONFIG_KEYS = ['quietHours', 'minGapMs', 'maxPerHour'] as const;
 
 /** Stagger before the single transient-launch retry; short - the claim is held while it waits. */
 const SESSION_START_RETRY_DELAY_MS = 2_000;
@@ -642,7 +646,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       }
       const session = eligible[i];
       try {
-        await this.start(session.id);
+        // Nothing starts a session again after this run, so a launch that fails (no network yet at boot) goes to
+        // the reconnect backoff.
+        await this.start(session.id, { reconnectOnFailure: true });
         // A launch shutdown tore down mid-init is refused with ServerShuttingDownException (caught
         // below). One already past the engine's post-init checks resolves, but shutdown can still
         // destroy its engine during the start's last row read or its claim bookkeeping, so
@@ -654,10 +660,18 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
           });
           return;
         }
-        this.logger.log(`Auto-started session: ${session.name}`, {
-          sessionId: session.id,
-          action: 'auto_start_success',
-        });
+        const failure = this.engines.get(session.id) ? undefined : this.sessionErrors.get(session.id);
+        if (failure) {
+          this.logger.error(`Auto-start failed for session: ${session.name}`, failure, {
+            sessionId: session.id,
+            action: 'auto_start_failed',
+          });
+        } else {
+          this.logger.log(`Auto-started session: ${session.name}`, {
+            sessionId: session.id,
+            action: 'auto_start_success',
+          });
+        }
       } catch (error: unknown) {
         if (error instanceof SessionCredentialsMissingException) {
           this.logger.warn(
@@ -804,7 +818,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       sessionId: saved.id,
       action: 'create',
     });
-    if (saved.config?.quietHours !== undefined) notifySessionQuietHoursChanged(saved.id, saved.config);
+    if (PACED_CONFIG_KEYS.some(key => saved.config?.[key] !== undefined)) {
+      notifySessionQuietHoursChanged(saved.id, saved.config);
+    }
 
     // Execute hook after session created (outside transaction since hooks do external I/O). Plugins get
     // the session as the REST API returns it, not the entity: the entity carries proxyUrl (credentials
@@ -869,7 +885,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   /**
-   * Project the opaque `config` column onto the five keys the gateway actually reads, resolved
+   * Project the opaque `config` column onto the seven keys the gateway actually reads, resolved
    * through the same clamp the engine uses — so a legacy row holding an out-of-range value reports
    * what will really happen rather than what someone once wrote.
    */
@@ -883,6 +899,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       reconnectBaseDelay: baseDelay,
       linkPreview: linkPreviewDefault(config),
       quietHours: storedQuietHours(config),
+      minGapMs: sessionMinGap(config),
+      maxPerHour: sessionMaxPerHour(config),
     };
   }
 
@@ -933,6 +951,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         'reconnectBaseDelay',
         'linkPreview',
         'quietHours',
+        'minGapMs',
+        'maxPerHour',
       ] as const) {
         const value = dto[key];
         if (value === undefined) continue;
@@ -950,9 +970,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         { config: config as QueryDeepPartialEntity<Record<string, unknown>> },
       );
       if (affected !== 0) {
-        // The pacing governor keeps each session's quiet hours in memory; update its copy so the change
+        // The pacing governor keeps these settings of each session in memory; update its copy so the change
         // applies from the next send rather than at its next reload.
-        if (dto.quietHours !== undefined) notifySessionQuietHoursChanged(id, config);
+        if (PACED_CONFIG_KEYS.some(key => dto[key] !== undefined)) notifySessionQuietHoursChanged(id, config);
         return this.projectConfig(config);
       }
       if (attempt >= 5) {
@@ -1343,10 +1363,16 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
    * `explicit` marks an operator's POST /start: only that clears a stop (desiredState), and only once
    * the engine start is past its refusals. Boot auto-start and the takeover sweep never clear it, and
    * the engine start refuses them a row still marked stopped when it reads it.
+   *
+   * `reconnectOnFailure`: see SessionEngineControls.start().
    */
   async start(
     id: string,
-    { explicit = false, relink = false }: { explicit?: boolean; relink?: boolean } = {},
+    {
+      explicit = false,
+      relink = false,
+      reconnectOnFailure = false,
+    }: { explicit?: boolean; relink?: boolean; reconnectOnFailure?: boolean } = {},
   ): Promise<Session> {
     // Refused before the claim, the stop clear and the session:starting hook: none of them should run
     // for a start the exiting process will not keep.
@@ -1412,7 +1438,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     // Counted per start, so a duplicate start of the same id keeps the reservation after the first returns.
     this.startReservations.set(id, (this.startReservations.get(id) ?? 0) + 1);
     try {
-      return await this.claimAndStart(id, explicit, relink);
+      return await this.claimAndStart(id, explicit, relink, reconnectOnFailure);
     } finally {
       const left = (this.startReservations.get(id) ?? 1) - 1;
       if (left > 0) {
@@ -1430,7 +1456,12 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     if (this.stopping) throw new ServerShuttingDownException();
   }
 
-  private async claimAndStart(id: string, explicit: boolean, relink = false): Promise<Session> {
+  private async claimAndStart(
+    id: string,
+    explicit: boolean,
+    relink: boolean,
+    reconnectOnFailure: boolean,
+  ): Promise<Session> {
     // Read before the claim, so a stop that lands while the claim is pending counts against this start.
     const stopRequestsBefore = this.stopRequestSeq;
     // Claimed before the engine is launched, never after: launching first and discovering the
@@ -1438,7 +1469,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     if (this.ownership) await this.claimForStart(id, this.ownership);
     let session: Session;
     try {
-      session = await this.startWithTransientRetry(id, explicit, relink, stopRequestsBefore);
+      session = await this.startWithTransientRetry(id, explicit, relink, reconnectOnFailure, stopRequestsBefore);
     } catch (error) {
       await this.keepDownIfStoppedDuringStart(id, explicit, stopRequestsBefore);
       // A failed or refused start must not leave the claim here: until its lease lapsed, no other node
@@ -1494,6 +1525,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     id: string,
     explicit: boolean,
     relink: boolean,
+    reconnectOnFailure: boolean,
     stopRequestsBefore: number,
   ): Promise<Session> {
     // A stop that finished during the claim answered 200 and left the claim to this start; the engine's own
@@ -1505,7 +1537,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     this.refuseIfShuttingDown();
     const stoppedSince = (): boolean => this.stoppedSince(id, stopRequestsBefore);
     try {
-      return await this.engineLifecycle.start(id, { explicit, relink, stoppedSince });
+      return await this.engineLifecycle.start(id, { explicit, relink, reconnectOnFailure, stoppedSince });
     } catch (error) {
       if (!isTransientLaunchFailure(error)) throw error;
       this.logger.warn(`Transient launch failure for session ${id}; retrying once`, {
@@ -1534,7 +1566,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
         }
         // And shutdown may have begun during the re-claim; the stop clear and the hook must not run.
         this.refuseIfShuttingDown();
-        return await this.engineLifecycle.start(id, { explicit, relink, stoppedSince });
+        return await this.engineLifecycle.start(id, { explicit, relink, reconnectOnFailure, stoppedSince });
       } catch (retryError) {
         // The first attempt may have left FAILED, which the boot reset, auto-start and the takeover
         // sweep all skip, and shutdown refused the retry that would have overwritten it. Handed back
@@ -2142,9 +2174,9 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
 
   /**
    * Publish the account's own global presence (appear online/offline). A successful call is
-   * remembered for the life of this engine and re-applied once each time the connection opens.
-   * The intent is stored only after the publish succeeds, so a refusal (Baileys has no push name
-   * yet) does not get replayed as if the caller had been told it applied.
+   * remembered for the life of this engine and re-applied once each time the connection opens, and
+   * when the account's push name changes. The intent is stored only after the publish succeeds, so
+   * a failed one does not get replayed as if the caller had been told it applied.
    */
   async setOnlinePresence(id: string, available: boolean): Promise<void> {
     await this.findOne(id);
@@ -2245,7 +2277,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
    * message names the account in `to`, a sent one in `from`; with no account known, none is answered.
    *
    * A received group message counts only with its sender, which the key needs; `receivedOnly` asks
-   * for the newest received message, the one a read receipt acknowledges.
+   * for the newest received message, the one a read receipt acknowledges, unless the engine asks for the
+   * newest `whoever` sent it, which the undo of an unread mark is keyed to.
    */
   private storedLastMessage(
     sessionId: string,
@@ -2253,7 +2286,7 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
     engine: IWhatsAppEngine,
     { receivedOnly = false }: { receivedOnly?: boolean } = {},
   ): StoredChatMessageLookup {
-    return async () => {
+    return async (whoever = !receivedOnly) => {
       const linkedPhone = engine.getPhoneNumber();
       if (!linkedPhone) return null;
       const own = In(ownAccountIds(linkedPhone));
@@ -2271,10 +2304,10 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       const sent = { ...base, direction: MessageDirection.OUTGOING, from: own };
       const where: FindOptionsWhere<Message>[] =
         parseWaId(chatId).kind === 'group'
-          ? [{ ...received, author: Not(IsNull()) }, ...(receivedOnly ? [] : [sent])]
-          : receivedOnly
-            ? [received]
-            : [received, sent];
+          ? [{ ...received, author: Not(IsNull()) }, ...(whoever ? [sent] : [])]
+          : whoever
+            ? [received, sent]
+            : [received];
       const newest: FindOneOptions<Message> = {
         where,
         order: { timestamp: 'DESC', createdAt: 'DESC' },
@@ -2361,8 +2394,8 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
   }
 
   /**
-   * Pin or unpin a chat. Resolves false only when the engine declined — whatsapp-web.js reports
-   * WhatsApp's three-pin cap; Baileys cannot see it and always resolves true.
+   * Pin or unpin a chat. Resolves false when the chat is not as asked, on whatsapp-web.js alone: WhatsApp's
+   * three-pin cap refused it, or the change was not stored. Baileys can see neither and always resolves true.
    */
   async pinChat(id: string, chatId: string, pin: boolean): Promise<boolean> {
     await this.findOne(id); // Verify session exists

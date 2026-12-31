@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Loader2, X } from 'lucide-react';
+import { AlertCircle, Loader2, X } from 'lucide-react';
 import { contactApi, sessionApi } from '../../services/api';
 import { useDeniedPermissions, useRole } from '../../hooks/useRole';
 import { useToast } from '../../hooks/useToast';
@@ -219,9 +219,8 @@ function StatusComposeModal({ sessionId, onClose, onPosted }: Props) {
     if (!sessionId || !composeCanSubmit || composePostingRef.current) return;
     composePostingRef.current = true;
     setComposePosting(true);
-    // whatsapp-web.js ignores `recipients` entirely (it broadcasts to status@broadcast), so none
-    // are sent — the backend DTO treats the list as optional and only the Baileys engine requires
-    // (and honors) it. The picker is hidden on wwjs since it has no effect there.
+    // whatsapp-web.js cannot limit a status to a list and refuses a request that names one, so none
+    // is sent there. Only the Baileys engine takes the list, and requires it.
     const recipients = isBaileysEngine ? composeRecipients : undefined;
     const textBody = composeText.trim();
     const bgColor = composeBgColor || undefined;
@@ -402,12 +401,19 @@ function StatusComposeModal({ sessionId, onClose, onPosted }: Props) {
                 value={composeRecipientSearch}
                 onChange={e => setComposeRecipientSearch(e.target.value)}
               />
+              {/* A failed refetch keeps the contacts on screen, which can be out of date. */}
+              {composeContactsQuery.isError && composeContacts.length > 0 && (
+                <div className="error-banner" role="alert">
+                  <AlertCircle size={20} />
+                  <span className="error-banner-text">{t('dashboard.loadError')}</span>
+                </div>
+              )}
               <div className="compose-recipients">
                 {composeContactsQuery.isLoading ? (
                   <div className="compose-recipients-empty">
                     <Loader2 className="animate-spin" size={16} />
                   </div>
-                ) : composeContactsQuery.isError ? (
+                ) : composeContactsQuery.isError && composeContacts.length === 0 ? (
                   <div className="compose-recipients-empty">{t('dashboard.loadError')}</div>
                 ) : filteredComposeContacts.length === 0 ? (
                   <div className="compose-recipients-empty">{t('chats.status.noContacts')}</div>

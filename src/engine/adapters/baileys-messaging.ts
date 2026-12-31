@@ -1,4 +1,4 @@
-import { queryLidPhone } from './baileys-identity-query';
+import { assertBuildableId, queryLidPhone } from './baileys-identity-query';
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import type { StoredChange } from './baileys-events';
 import type { OwnChatWriteField } from './baileys-session-store';
@@ -19,15 +19,18 @@ import {
   ChatState,
   ContactCard,
   EngineEventCallbacks,
+  FoundMessageMedia,
   IncomingMessage,
   LocationInput,
   MediaInput,
+  MessageMediaFile,
   MessageResult,
   MessageType,
   PollInput,
   Product,
   Quotable,
 } from '../interfaces/whatsapp-engine.interface';
+import { wmexRefusalCode } from './baileys-channels';
 import { refusedStatusCode, toEngineParticipants } from './baileys-groups';
 import { findSelfParticipant } from './baileys-group-mapper';
 import { buildVCard, stripLineBreaks } from './vcard';
@@ -35,9 +38,13 @@ import {
   BAILEYS_NON_CONTENT_TYPES,
   PROTOCOL_NOISE_KEYS,
   baileysChatJid,
+  contentTypeOf,
+  extractBaileysContext,
+  extractBaileysRawPoll,
   isBaileysAlbumHeader,
   isBaileysCatalogShare,
   mapBaileysMessageType,
+  mapBaileysStatus,
   normalizeBaileysContent,
   UNOPENED_WRAPPERS,
   resolveBaileysButtonClick,
@@ -45,6 +52,8 @@ import {
   storedKeyInChatPersisted,
   withoutFastRatchetDistribution,
 } from './baileys-message-mapper';
+import { assertPollOpen, pollOptionNotFoundError } from './message-mapper';
+import { messageSecretOf } from './baileys-secret-payload';
 import { LINK_PREVIEW_THUMBNAIL_MAX_BYTES, loadRemoteMediaBuffer } from '../../common/media/load-remote-media';
 import { filenameFromUrl } from '../../common/media/media-url';
 import {
@@ -53,8 +62,10 @@ import {
   PayloadTooLargeException,
   ServiceUnavailableException,
 } from '@nestjs/common';
-import { inboundMediaMaxBytes } from './inbound-media-cap';
+import { hasBaileysFile } from './baileys-inbound-media';
+import { inboundMediaMaxBytes, noFileError } from './inbound-media-cap';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
+import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { MessageNotFoundError } from '../../common/errors/message-not-found.error';
 import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
@@ -63,16 +74,28 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import {
   EngineNotSentError,
+  markNeverWritten,
   markNothingSent,
   markOutcomeUnknown,
   provesNothingSent,
 } from '../../common/errors/engine-not-sent.error';
-import { canBePhoneNumber, isIndividualWid, parseWaId, phoneDigits, userPart } from '../identity/wa-id';
+import {
+  canBePhoneNumber,
+  isChannelJid,
+  parseWaId,
+  phoneDigits,
+  sendChatId,
+  toNeutralJid,
+  userPart,
+  whatsappWebBuildsWid,
+} from '../identity/wa-id';
 import {
   BAILEYS_QUERY_BUDGET_MS,
+  acceptedByWhatsApp,
   confirmedWrite,
   guardLookup,
   isUnansweredQuery,
+  listenForAnswer,
   withQueryDeadline,
 } from './baileys-query-deadline';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
@@ -110,6 +133,12 @@ export interface BaileysMessagingHost {
   recordMessageEdit(chatId: string, messageId: string, text: string, type?: MessageType): void;
   /** Record the id of a message this session just sent, so its library echo is recognised as ours. */
   rememberOwnSend(id: string | null | undefined): void;
+  /** An id for a change that is about to go out, recorded so that its library echo and its receipts are skipped. */
+  newChangeId(): Promise<string>;
+  /** Keep a change that went out, for a device that cannot read it and asks again: the store holds messages alone. */
+  rememberOwnChange?(change: WAMessage): void;
+  /** Announce a change WhatsApp accepted, as one the account makes on another device is announced. */
+  announceOwnChange(change: WAMessage): void;
   /** Look up a previously-seen message from the store (the reply/forward/react/delete handle). */
   getStoredMessage(messageId: string): Promise<WAMessage | null> | undefined;
   /** Rewrite a stored message in place (see BaileysMessageStore.update); undefined without a store. */
@@ -124,6 +153,8 @@ export interface BaileysMessagingHost {
   wasDeletedForEveryone(messageId: string): boolean;
   /** Record a delete for everyone this session just made (see wasDeletedForEveryone). */
   markDeletedForEveryone(messageId: string): void;
+  /** Give this message to nobody any more, unless its deletion fails (see BaileysResendGuard.withdraw). */
+  withdraw?(messageId: string, deletion: Promise<unknown>): void;
   /** The text of an edit of this message the stored copy with key `target` does not show yet, if any. */
   pendingEditOf(messageId: string, target: WAMessageKey): string | undefined;
   /** Remember a lid<->phone pair the socket resolved, so later reads do not have to ask again. */
@@ -136,6 +167,8 @@ export interface BaileysMessagingHost {
     contentType: string | undefined,
     opts?: { skipMediaDownload?: boolean },
   ): Promise<IncomingMessage>;
+  /** Download the file of a stored message (see BaileysInboundMedia.downloadFile). */
+  downloadFile(msg: WAMessage, declared: IncomingMessage['media']): Promise<MessageMediaFile>;
 }
 
 /** RIFF….WEBP magic. Sniffed from the bytes, because the declared label may be the DTO's placeholder. */
@@ -389,6 +422,9 @@ export async function resolveMediaBuffer(
 /** Baileys' DisconnectReason.connectionClosed, read without loading the library. */
 const CONNECTION_CLOSED = 428;
 
+/** What Baileys says, before writing anything, of a message it could encrypt for no device of the recipient. */
+export const ALL_ENCRYPTIONS_FAILED = 'All encryptions failed';
+
 /**
  * What a send answers 409 when its socket was replaced or stopped while the message was being written. The frame may
  * already be on the wire, so unlike the refusal of a send that sent nothing, it does not say to send it again.
@@ -407,10 +443,16 @@ export const CONNECTION_LOST_DURING_STATUS_REVOKE =
   'The WhatsApp connection was replaced or stopped while the status was being revoked, and it may or may not have ' +
   'been removed. Check your status before deleting it again.';
 
-/** The same window for a reaction to a message, an edit, a delete or a pin, which is a change to a message. */
+/** The same window for a reaction to a message, an edit, a delete, a pin or a vote, which is a change to a message. */
 export const CONNECTION_LOST_DURING_MESSAGE_CHANGE =
   'The WhatsApp connection was replaced or stopped while the change was being written, and it may or may not have ' +
   'been applied. Check the chat before repeating it.';
+
+/** How long after it was sent WhatsApp applies an edit of a message. */
+const EDIT_WINDOW_SECONDS = 20 * 60;
+
+/** How long after it was sent WhatsApp deletes a message for everyone. */
+const REVOKE_WINDOW_SECONDS = 2.5 * 24 * 60 * 60;
 
 /**
  * Give a WhatsApp throttle or timeout answer (WA code 429 or 408) its retryable 503 instead of letting
@@ -423,11 +465,13 @@ export const CONNECTION_LOST_DURING_MESSAGE_CHANGE =
  * Baileys refuses a write on a socket that is not open with `Boom('Connection Closed', 428)` before
  * encoding anything, and a query still pending when the WebSocket closes rejects with the bare close
  * code. Either way nothing reached WhatsApp, so it is EngineNotSentError, which a retry may repeat.
- * Every other failure is returned untouched: a write the socket itself failed may have left.
+ * Every other failure keeps its answer: a write the socket itself failed may have left. Two are known to come before the
+ * write (markNeverWritten): one with a code, the 408 included, which is WhatsApp's no to a lookup, such as the 403 or
+ * 404 for a group the account has left, and a message that could be encrypted for no device.
  *
- *
- * So is a query WhatsApp never answered (isUnansweredQuery): every query a send makes is one of those awaited before
- * the stanza is written, so the lookup of the recipient's devices, keys or group members failed and nothing went out.
+ * A query WhatsApp never answered (isUnansweredQuery) is EngineNotSentError too: every query a send makes is one of those
+ * awaited before the stanza is written, so the lookup of the recipient's devices, keys or group members failed and
+ * nothing went out.
  */
 export function mapSendRefusal(error: unknown): unknown {
   if (isUnansweredQuery(error)) {
@@ -435,12 +479,14 @@ export function mapSendRefusal(error: unknown): unknown {
   }
   const code = refusedStatusCode(error);
   if (code === 429) return new EngineThrottledError('WhatsApp rate-limited the send (code 429)');
-  if (code === 408) return new EngineTransportError('WhatsApp timed out a query the send depends on (code 408)');
-  const boom = error as { isBoom?: unknown; output?: { statusCode?: unknown } } | null;
+  if (code === 408) {
+    return markNeverWritten(new EngineTransportError('WhatsApp timed out a query the send depends on (code 408)'));
+  }
+  const boom = error as { isBoom?: unknown; message?: unknown; output?: { statusCode?: unknown } } | null;
   if (typeof error === 'number' || (boom?.isBoom === true && boom.output?.statusCode === CONNECTION_CLOSED)) {
     return new EngineNotSentError('The WhatsApp connection closed before the message was sent');
   }
-  return error;
+  return code !== undefined || boom?.message === ALL_ENCRYPTIONS_FAILED ? markNeverWritten(error) : error;
 }
 
 /**
@@ -887,8 +933,16 @@ export class BaileysMessaging {
     this.host.ensureReady();
     const presence = state === 'typing' ? 'composing' : state === 'recording' ? 'recording' : 'paused';
     try {
-      await this.sock().sendPresenceUpdate(presence, await this.toDeliverableJid(chatId));
+      const jid = await this.toDeliverableJid(chatId);
+      this.assertNamedRecipient(jid);
+      // A phone id WhatsApp Web builds no account from (a number in national form) names nobody typing can be shown
+      // to: a chat state addressed to it reaches no account. A send asks WhatsApp which number it is; this does not.
+      if (parseWaId(chatId).kind === 'user' && !whatsappWebBuildsWid(toNeutralJid(chatId))) return;
+      await this.sock().sendPresenceUpdate(presence, jid);
     } catch (error) {
+      // An id a send refuses as malformed is refused here as well, as on whatsapp-web.js: it is the caller's 400 and no
+      // failure of presence, and the typing a send simulates first must not hold that send's own refusal.
+      if (error instanceof BadRequestException) throw error;
       // Presence is best-effort — a failure here must never surface as a 500 on the direct typing
       // endpoint or MCP tool (mirrors the whatsapp-web.js adapter; #583 R4). A migrated contact can
       // yield `No LID for user` on the presence path even when the actual send succeeds.
@@ -903,18 +957,9 @@ export class BaileysMessaging {
    * addresses the whole account rather than a chat (`<presence>`, not a per-chat `<chatstate>`).
    * Not best-effort, unlike sendChatState: the caller asked for a specific visibility, so a
    * failure surfaces instead of leaving the account silently online (#871).
-   *
-   * Baileys resolves this call without sending anything when `creds.me.name` is unset (it logs
-   * "no name present, ignoring presence update request" and returns). Reading the live credentials
-   * keeps PUT /presence from reporting success for an update that never left.
    */
   async setOnlinePresence(available: boolean): Promise<void> {
     this.host.ensureReady();
-    if (!this.sock().authState?.creds?.me?.name) {
-      throw new EngineNotReadyError(
-        'The account push name is not available yet, so this presence update would be ignored. Retry once the session has synced its profile name.',
-      );
-    }
     await this.sock().sendPresenceUpdate(available ? 'available' : 'unavailable');
   }
 
@@ -925,6 +970,16 @@ export class BaileysMessaging {
    */
   async subscribeToPresence(chatId: string): Promise<void> {
     this.host.ensureReady();
+    // The library asks WhatsApp for the LID of a phone id before it subscribes, and WhatsApp left that unanswered
+    // for every id tried that WhatsApp Web builds no account from. For a leading 0, `00@c.us` or `1@c.us` the request
+    // was held for a minute and then reported a subscription to nobody; for a number written with a `+` it failed
+    // when the lookup before it had waited out its 30 seconds. A subscription takes the id as it is, with no number
+    // check that could read another number from it. `0@c.us` is WhatsApp's own account, and is answered.
+    if (parseWaId(chatId).kind === 'user' && !whatsappWebBuildsWid(toNeutralJid(chatId))) {
+      throw new BadRequestException(
+        `${chatId} is not an id WhatsApp accepts: a phone id is the number with its country code in digits, as in 628123456789@c.us`,
+      );
+    }
     await this.sock().presenceSubscribe(await this.toDeliverableJid(chatId));
   }
 
@@ -941,6 +996,7 @@ export class BaileysMessaging {
     expected?: WASocket,
   ): Promise<MessageResult> {
     const socket = this.ensureReadyToSend(expected);
+    this.assertRecipientForm(chatId);
     if (!product.imageUrl) {
       throw markNothingSent(
         new BadRequestException(`Product ${product.id} has no image — a product card requires one`),
@@ -972,6 +1028,7 @@ export class BaileysMessaging {
 
   async sendImageMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), 'image/jpeg');
     await assertReadableImage(data);
     return this.sendContent(
@@ -989,6 +1046,7 @@ export class BaileysMessaging {
 
   async sendVideoMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), 'video/mp4');
     return this.sendContent(
       chatId,
@@ -1008,6 +1066,7 @@ export class BaileysMessaging {
 
   async sendAudioMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl(), 'audio/mpeg');
     const ptt = media.ptt ?? false;
     return this.sendContent(
@@ -1032,6 +1091,7 @@ export class BaileysMessaging {
 
   async sendDocumentMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     const { data, mimetype, filename } = await resolveMediaBuffer(
       media,
       this.host.sessionProxyUrl(),
@@ -1065,6 +1125,7 @@ export class BaileysMessaging {
         new BadRequestException('send-album goes to a contact or a group, not a channel, status or broadcast list'),
       );
     }
+    this.assertRecipientForm(chatId);
     const photos = await this.resolveAlbumPhotos(media);
     const header: { sent?: WAMessage; route?: SendRoute } = {};
     const announcement = { album: { expectedImageCount: photos.length, expectedVideoCount: 0 } };
@@ -1172,6 +1233,7 @@ export class BaileysMessaging {
 
   async sendStickerMessage(chatId: string, media: MediaInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     const { data, mimetype } = await resolveMediaBuffer(media, this.host.sessionProxyUrl());
     // A sticker has neither text nor caption, but stickerMessage carries a contextInfo like every
     // other content type, so a mention still tags the participant. The route accepts the field
@@ -1187,6 +1249,7 @@ export class BaileysMessaging {
 
   async sendLocationMessage(chatId: string, location: LocationInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     return this.sendContent(
       chatId,
       {
@@ -1204,6 +1267,7 @@ export class BaileysMessaging {
 
   async sendContactMessage(chatId: string, contact: ContactCard): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     return this.sendContent(
       chatId,
       {
@@ -1220,6 +1284,7 @@ export class BaileysMessaging {
 
   async sendPollMessage(chatId: string, poll: PollInput): Promise<MessageResult> {
     const socket = this.ensureReadyToSend();
+    this.assertRecipientForm(chatId);
     // selectableCount 1 = single choice; 0 = no limit, which is how WhatsApp expresses
     // "allow multiple answers". Baileys generates the poll's messageSecret itself.
     return this.sendContent(
@@ -1261,8 +1326,8 @@ export class BaileysMessaging {
    *
    * Classic prompts (`buttonsMessage` / `templateMessage` / `listMessage`) go through Baileys'
    * `buttonReply` / `listReply` helpers via {@link sendContent}, so the send inherits
-   * `withEphemeral`, the store put and the own-send echo. Native-flow `interactiveMessage` has no
-   * helper; it uses the template `buttonReply` shape, which is unverified against a live business
+   * `withEphemeral`, the store put and the own-send echo. Native-flow `interactiveMessage` takes the
+   * template `buttonReply` shape, as WhatsApp Web sends it, which is unverified against a live business
    * native-flow prompt.
    */
   async clickButton(chatId: string, messageId: string, buttonId: string, text?: string): Promise<MessageResult> {
@@ -1320,12 +1385,59 @@ export class BaileysMessaging {
     const target = await this.requireStored(messageId);
     await this.assertStoredInChat(target, chatId, messageId, socket);
     // Resolved like any other send: a lid-migrated contact rejects PN-addressed sends (ack 463).
-    await this.send(
+    const sent = await this.send(
       await this.toDeliverableJid(chatId, socket),
       { react: { text: emoji, key: target.key } },
       undefined,
       socket,
     );
+    if (sent) this.host.announceOwnChange(sent);
+  }
+
+  async votePoll(chatId: string, pollMessageId: string, options: string[]): Promise<void> {
+    this.host.ensureReady();
+    const socket = this.sock();
+    const { kind } = parseWaId(chatId);
+    if (kind === 'newsletter' || kind === 'status' || kind === 'broadcast') {
+      throw new EngineNotSupportedError('votePoll(a poll outside a one-to-one chat or a group)');
+    }
+    const target = await this.requireStored(pollMessageId);
+    await this.assertStoredInChat(target, chatId, pollMessageId, socket);
+    const { normalizeMessageContent } = await this.host.loadLib();
+    const poll = extractBaileysRawPoll(normalizeBaileysContent(target.message, normalizeMessageContent));
+    // What a vote is encrypted with. A poll that came without one takes no vote.
+    const messageSecret = messageSecretOf(target.message);
+    if (!poll || messageSecret?.length !== 32) {
+      throw new BadRequestException(`Message ${pollMessageId} is not a poll that can be voted on`);
+    }
+    assertPollOpen(pollMessageId, poll.endsAt);
+    // A vote names its options by their texts, so two of one text are one choice.
+    const chosen = new Set(poll.options.filter(option => option && options.includes(option)));
+    // Sent, the empty selection would take the vote back, as an empty list asks for.
+    if (options.length > 0 && chosen.size === 0) throw pollOptionNotFoundError(pollMessageId, poll.options);
+    // The library would send them all.
+    if (poll.selectableCount > 0 && chosen.size > poll.selectableCount) {
+      throw new BadRequestException(
+        `Poll ${pollMessageId} lets a voter select ${poll.selectableCount} option(s) at most, not ${chosen.size}`,
+      );
+    }
+    const jid = await this.toDeliverableJid(chatId, socket);
+    const sent = await this.send(
+      jid,
+      {
+        pollVote: {
+          // The key has to name the chat the vote goes to. The stored one can name the broadcast list the poll came
+          // from, or the account itself (remoteJidAlt) beside a contact who goes by another id here: the library
+          // refuses such a vote, or encrypts it so that nobody can read it. Only a group names the author beside it.
+          key: { ...target.key, remoteJid: jid, participant: kind === 'group' ? target.key.participant : undefined },
+          selectedOptions: [...chosen],
+          messageSecret,
+        },
+      },
+      undefined,
+      socket,
+    );
+    if (sent) this.host.announceOwnChange(sent);
   }
 
   async deleteMessage(chatId: string, messageId: string, forEveryone = true): Promise<{ engineChatId: string }> {
@@ -1335,26 +1447,29 @@ export class BaileysMessaging {
     // A message already deleted for everyone can still be deleted for me: that clears its placeholder.
     const target = await this.requireStored(messageId, true);
     await this.assertStoredInChat(target, chatId, messageId, socket);
-    // Only the sender, or a group admin, can delete a message for everyone. WhatsApp ignores any other
-    // revoke, yet the send resolves, so it would report a deletion that never happened. WhatsApp Web
-    // deletes such a message for the account alone instead, and so does this. A group whose member
-    // list shows no row for the account proves nothing either way, so the revoke still goes out there.
+    // Only the sender, or an admin of the group or the channel, can delete a message for everyone, and only within 2.5
+    // days (a channel post has a longer window). Recipients ignore any other revoke, so it would report a deletion that
+    // never happened. WhatsApp Web deletes such a message for the account alone instead, and so does this. A group whose
+    // member list shows no row for the account proves nothing either way, so the revoke still goes out there.
     // Whichever branch runs, the text leaves this account's view, so clear the preview immediately.
     const chatJid = target.key.remoteJid ?? chatId;
     // The preview of a received broadcast-list message is kept in its sender's chat, and its events report it there.
     const previewJid = baileysChatJid(chatJid, target.key.participant, target.key.fromMe === true);
     if (
       forEveryone &&
-      (target.key.fromMe === true || (await this.selfIsGroupAdmin(target.key.remoteJid, socket)) !== false)
+      (chatJid.endsWith('@newsletter') || !this.sentLongerAgoThan(REVOKE_WINDOW_SECONDS, target)) &&
+      (target.key.fromMe === true || (await this.selfIsAdmin(target.key.remoteJid, socket)) !== false)
     ) {
-      const sent = await this.send(
+      const deletion = this.send(
         await this.toDeliverableJid(chatId, socket),
         { delete: target.key },
         undefined,
         socket,
       );
+      this.host.withdraw?.(messageId, deletion);
+      const sent = await deletion;
       this.host.recordMessageEdit(previewJid, messageId, '', 'revoked');
-      // Clear the stored copy before the buffered echo arrives. Record the deletion first so it
+      // Clear the stored copy before the delete is announced. Record the deletion first so it
       // survives a failed store write or a repeat delivery of the original.
       this.host.markDeletedForEveryone(messageId);
       await this.changeStored(
@@ -1368,6 +1483,7 @@ export class BaileysMessaging {
         },
         clears,
       );
+      if (sent) this.host.announceOwnChange(sent);
       return { engineChatId: this.host.toNeutralJid(previewJid) };
     }
     // Delete-for-me (revoke on this device only): Baileys exposes it as a chat modification, not a
@@ -1394,20 +1510,42 @@ export class BaileysMessaging {
     return { engineChatId: this.host.toNeutralJid(previewJid) };
   }
 
+  /** Whether a message is that old by now; one stored without its time is not taken to be. */
+  private sentLongerAgoThan(seconds: number, message: WAMessage): boolean {
+    const sentAt = this.host.toUnixSeconds(message.messageTimestamp);
+    return sentAt > 0 && Date.now() / 1000 - sentAt > seconds;
+  }
+
   /**
-   * Whether the account is an admin of this chat: false for anything that is not a group (or a
-   * group WhatsApp refuses metadata for, such as one the account left or was removed from), and
-   * undefined when no participant row can be identified as the account.
+   * Whether the account is an admin of this group or channel, the owner of a channel included: false for any other
+   * chat (or one WhatsApp refuses metadata for, such as a group the account left or was removed from), and
+   * undefined when no participant row of a group can be identified as the account.
    */
-  private async selfIsGroupAdmin(jid: string | null | undefined, socket?: WASocket): Promise<boolean | undefined> {
+  private async selfIsAdmin(jid: string | null | undefined, socket?: WASocket): Promise<boolean | undefined> {
+    if (jid && isChannelJid(jid)) {
+      const channel = await this.metadataOf('channel', sock => sock.newsletterMetadata('jid', jid), socket);
+      return /^(admin|owner)$/i.test(channel?.viewer_metadata?.role ?? '');
+    }
     if (!jid?.endsWith('@g.us')) return false;
+    const group = await this.metadataOf('group', sock => sock.groupMetadata(jid), socket);
+    if (!group) return false;
+    const self = findSelfParticipant(group, this.host.normalizedSelfJid(), id => this.host.toNeutralJid(id));
+    return self === undefined ? undefined : self.admin === 'admin' || self.admin === 'superadmin';
+  }
+
+  /** The metadata of a group or channel a change is about to be sent to; undefined when WhatsApp refuses them. */
+  private async metadataOf<T>(
+    kind: 'group' | 'channel',
+    query: (sock: WASocket) => Promise<T>,
+    socket?: WASocket,
+  ): Promise<T | undefined> {
     const sock = this.sock(socket);
-    let metadata: Awaited<ReturnType<WASocket['groupMetadata']>>;
+    let metadata: T;
     try {
       metadata = await withQueryDeadline(
-        sock.groupMetadata(jid),
+        query(sock),
         this.queryBudgetMs,
-        'WhatsApp did not answer the group metadata query in time',
+        `WhatsApp did not answer the ${kind} metadata query in time`,
       );
     } catch (error) {
       // A stop, logout, or reconnect while the lookup was out sent nothing: surface the 409.
@@ -1415,25 +1553,30 @@ export class BaileysMessaging {
       if (error instanceof EngineNotReadyError || error instanceof EngineThrottledError) {
         throw markNothingSent(error);
       }
-      const code = refusedStatusCode(error);
+      const code = wmexRefusalCode(error);
       if (code === 429) {
         throw markNothingSent(
-          new EngineThrottledError('The group metadata query was rate-limited by WhatsApp (code 429)'),
+          new EngineThrottledError(`The ${kind} metadata query was rate-limited by WhatsApp (code 429)`),
         );
       }
-      if (code === 401 || code === 403 || code === 404) {
-        return false;
+      // Of a channel any refusal reads so, as in BaileysChannels.lookup: one that names no code comes as a 400.
+      const refused = kind === 'channel' && code !== undefined && code >= 400 && code < 500 && code !== 408;
+      if (refused || code === 401 || code === 403 || code === 404) {
+        this.host.logger.warn(`WhatsApp refused to describe the ${kind}, so the account is taken for no admin of it`, {
+          code,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return undefined;
       }
       if (error instanceof EngineTransportError) {
         throw new EngineNotSentError(error.message);
       }
       throw new EngineNotSentError(
-        `The group metadata query could not be answered by WhatsApp${typeof code === 'number' ? ` (code ${code})` : ''}`,
+        `The ${kind} metadata query could not be answered by WhatsApp${typeof code === 'number' ? ` (code ${code})` : ''}`,
       );
     }
     this.sock(sock);
-    const self = findSelfParticipant(metadata, this.host.normalizedSelfJid(), id => this.host.toNeutralJid(id));
-    return self === undefined ? undefined : self.admin === 'admin' || self.admin === 'superadmin';
+    return metadata;
   }
 
   async editMessage(chatId: string, messageId: string, body: string, mentions?: string[]): Promise<MessageResult> {
@@ -1465,20 +1608,42 @@ export class BaileysMessaging {
         `the edit of message ${messageId} was rejected: only a text or a caption can be edited`,
       );
     }
+    const inChannel = target.key.remoteJid?.endsWith('@newsletter');
+    // WhatsApp acknowledges these edits like any other, and recipients drop them.
+    if (!inChannel) {
+      if (extractBaileysContext(content).isForwarded) {
+        throw new EngineRefusedError(
+          `the edit of message ${messageId} was rejected: a forwarded message cannot be edited`,
+        );
+      }
+      if (this.sentLongerAgoThan(EDIT_WINDOW_SECONDS, target)) {
+        throw new EngineRefusedError(
+          `the edit of message ${messageId} was rejected: a message can be edited for 20 minutes after it was sent`,
+        );
+      }
+    }
     // An edit keeps the original message id, so it is neither re-persisted nor echoed as a new send.
     // The destination is resolved like any other send: a lid-migrated contact rejects PN-addressed
     // sends with ack error 463 (see toDeliverableJid).
     const jid = await this.toDeliverableJid(chatId, socket);
+    // WhatsApp Web takes a new caption only from content of the message's own kind: a text leaves a photo with no
+    // caption at all. The library makes such content of a message to forward, without uploading the file again. A
+    // channel publishes the edited post anew, so there the file goes with it.
+    const kind = (['imageMessage', 'videoMessage', 'documentMessage'] as const).find(name => content?.[name]);
+    const media = kind && { [kind]: { ...(inChannel ? content?.[kind] : {}), caption: body } };
     // Same guard as sendContent: an edit carries text, so without it the library would fetch
     // every URL in the new body through its own vulnerable generator.
     // Tags are applied to the inner message's contextInfo BEFORE the library wraps it in the
     // protocolMessage edit envelope, so an edit can re-tag participants. An edit REPLACES the
     // content, so omitting mentions drops whatever tags the original carried.
-    const editContent = { text: body, ...this.withMentions(mentions), edit: target.key };
+    const editContent = {
+      ...(media ? { forward: { key: target.key, message: media } } : { text: body }),
+      ...this.withMentions(mentions),
+      edit: target.key,
+    };
     const sent = await this.send(jid, this.previewSafe(editContent), this.previewSafeOptions(editContent), socket);
-    // Update the preview and raw copy immediately, ahead of the buffered echo.
+    // Update the preview and raw copy before the edit is announced.
     this.host.recordMessageEdit(target.key.remoteJid ?? chatId, messageId, body);
-    // A later quote must carry the updated text even before the edit's echo arrives.
     await this.changeStored(
       messageId,
       sent?.key?.id,
@@ -1489,6 +1654,7 @@ export class BaileysMessaging {
       { kind: 'text', envelope: target.key, anyAuthor: false, body },
       clears,
     );
+    if (sent) this.host.announceOwnChange(sent);
     // Both fields describe the EDITED MESSAGE, not the protocol envelope that carried the edit.
     // That envelope has an id and a send time of its own; answering with either would name something
     // no route can address and no stored row is keyed by, and would disagree with the
@@ -1520,11 +1686,13 @@ export class BaileysMessaging {
    */
   private async toDeliverableJid(chatId: string, expected?: WASocket): Promise<string> {
     const sock = this.sock(expected);
+    this.assertRecipientForm(chatId);
     const { kind, userPart: user } = parseWaId(chatId);
     if (kind === 'lid') return `${user}@lid`;
     // Baileys reads a group by its exact server, and relays one written `@G.US` as a one-to-one chat.
     if (kind === 'group') return `${user}@g.us`;
-    if (kind !== 'user') return this.host.toEngineJid(chatId);
+    // A channel, a broadcast list or an id on another host, as the id was checked.
+    if (kind !== 'user') return sendChatId(chatId);
     const pn = this.host.toEngineJid(chatId);
     // WhatsApp leaves the LID query unanswered for digits that can be no phone number, holding the caller for the
     // whole budget; the recipient check that follows answers for them at once.
@@ -1553,6 +1721,49 @@ export class BaileysMessaging {
   }
 
   /**
+   * Refuses a recipient for the form of its id alone, with a 400 that proves nothing was sent. Nothing is asked of
+   * WhatsApp for it, so a send runs it before what it looks up for its content: the media it carries, the product it
+   * shows, the message its `quotedMessageId` names. A request that cannot go out costs no download and no catalog
+   * read, and is answered for its id rather than for a link that could not be read or a message that was not found.
+   * A reply, a forward, a button click and a reaction are keyed to a stored message and answer for that one first.
+   */
+  assertRecipientForm(chatId: string): void {
+    const { kind, userPart: user } = parseWaId(chatId);
+    // An id that is no phone number goes to WhatsApp as it is handed on. A send to a group starts with a query for
+    // its members, and one to a privacy id, a broadcast list or a server nobody knows with one for the devices behind
+    // it; WhatsApp left a group query unanswered for a malformed id (`0@g.us`, `abc@g.us`).
+    if (kind !== 'user') {
+      assertBuildableId(chatId);
+      return;
+    }
+    const digits = phoneDigits(chatId);
+    // A phone id written with anything but its digits. WhatsApp left the LID query unanswered for a number with its
+    // country code written so (a `+`, a hyphen, parentheses, a stray letter): a send was held for a minute and then
+    // failed. And the recipient check asks about the digits alone, which a letter, a digit of another script or a sign
+    // that is no separator can make another number, in whatever form the number is written. A separator cannot: a
+    // dash, a slash, a space, or a mark nobody sees that a pasted number carries.
+    if (digits && digits !== user && (canBePhoneNumber(digits) || /[^\d\s+()/\p{Pd}\p{Cf}]/u.test(user))) {
+      throw markNothingSent(
+        new BadRequestException(
+          `${chatId} is not an id WhatsApp accepts: a phone id is the number with its country code in digits, as in 628123456789@c.us`,
+        ),
+      );
+    }
+    this.assertNamedRecipient(chatId);
+  }
+
+  /**
+   * Refuses, with a 400 that proves nothing was sent, a phone `jid` that names no account: one with no number in it,
+   * or naming an agent other than `.0`, leaves the registered-recipient check of a send nothing to ask about. An id of
+   * any other kind was held to WhatsApp Web's id rule when it was resolved ({@link toDeliverableJid}).
+   */
+  private assertNamedRecipient(jid: string): void {
+    if (parseWaId(jid).kind === 'user' && !phoneDigits(jid)) {
+      throw markNothingSent(new BadRequestException(`Recipient ${jid} is not a valid WhatsApp id`));
+    }
+  }
+
+  /**
    * After a send addressed to a phone id went out to the contact's LID, ask WhatsApp which LID it holds for that
    * phone, and record the pair as reported only when the answer names the LID the send used. The phone is the one
    * the number check answered when that is not the one the caller wrote. The resolution above
@@ -1564,8 +1775,7 @@ export class BaileysMessaging {
   private confirmLidAfterSend(chatId: string, jid: string, expected?: WASocket): void {
     const { kind, userPart: phone } = parseWaId(chatId);
     const { kind: sentTo, userPart: lid } = parseWaId(jid);
-    // A user part that is not a number (an agent suffix, a '+') is not what WhatsApp would answer under.
-    if (kind !== 'user' || sentTo !== 'lid' || !isIndividualWid(chatId)) return;
+    if (kind !== 'user' || sentTo !== 'lid') return;
     const now = Date.now();
     // Not entered below either: a contact skipped while WhatsApp is turning the query away is asked about later.
     if (now < this.lidConfirmationPausedUntil) return;
@@ -1755,6 +1965,9 @@ export class BaileysMessaging {
    * reached (failureAfterSwap). The send is not moved to the new socket: a logout followed by a relink to another
    * account looks the same.
    *
+   * A reaction, edit, delete, pin or vote returns once WhatsApp accepted it (acceptedByWhatsApp). The library hands
+   * over its echo of the change before that answer is in, so the echo is skipped and the caller announces the change.
+   *
    * `content` may be a function, for content that costs work to build (a link preview image): it is
    * called after the recipient check, and its own errors are not send refusals.
    *
@@ -1772,14 +1985,8 @@ export class BaileysMessaging {
     recipientChecked = false,
   ): Promise<WAMessage | undefined> {
     const sock = this.sock(expected);
+    this.assertNamedRecipient(jid);
     const recipient = parseWaId(jid);
-    // An id with a stray '@' or no user before it parses as unknown with no user part, which would skip the
-    // registered-recipient check below and hand the raw id to the socket. A phone id with no number in it, or naming
-    // an agent other than `.0`, names no account for that check to ask about.
-    const unnamed = recipient.kind === 'unknown' && !recipient.userPart && jid.includes('@');
-    if (unnamed || (recipient.kind === 'user' && !phoneDigits(jid))) {
-      throw markNothingSent(new BadRequestException(`Recipient ${jid} is not a valid WhatsApp id`));
-    }
     let numberIdCacheKey: string | undefined;
     let resolvedCacheKey: string | undefined;
     if (recipient.kind === 'user' && !recipientChecked) {
@@ -1810,10 +2017,19 @@ export class BaileysMessaging {
       }
     }
     const message = typeof content === 'function' ? await content() : content;
-    this.sock(sock);
     const mediaUploadTimeoutMs = this.uploadTimeoutMs();
+    // Of these changes of a channel post the library reads the answer itself (mapChannelChangeFailure).
+    const channelChange =
+      jid.endsWith('@newsletter') && ('edit' in message || 'delete' in message || 'react' in message);
+    const change =
+      'react' in message || 'delete' in message || 'edit' in message || 'pin' in message || 'pollVote' in message;
+    const messageId = change ? await this.host.newChangeId() : undefined;
+    this.sock(sock);
+    const answer = messageId && !channelChange ? listenForAnswer(sock, messageId) : undefined;
+    const lost = change ? CONNECTION_LOST_DURING_MESSAGE_CHANGE : CONNECTION_LOST_DURING_SEND_MESSAGE;
     const sendOptions = {
       ...options,
+      ...(messageId ? { messageId } : {}),
       upload: uploadBeforeRelay(sock),
       ...(mediaUploadTimeoutMs ? { mediaUploadTimeoutMs } : {}),
     };
@@ -1831,21 +2047,17 @@ export class BaileysMessaging {
           this.numberIdInFlight.delete(resolvedCacheKey);
         }
       }
-      const mapped =
-        jid.endsWith('@newsletter') && ('edit' in message || 'delete' in message || 'react' in message)
-          ? mapChannelChangeFailure(error)
-          : mapSendRefusal(error);
+      const mapped = channelChange ? mapChannelChangeFailure(error) : mapSendRefusal(error);
       if (this.host.getSocketOrNull() === sock) throw mapped;
-      throw failureAfterSwap(
-        error,
-        mapped,
-        'react' in message || 'delete' in message || 'edit' in message || 'pin' in message
-          ? CONNECTION_LOST_DURING_MESSAGE_CHANGE
-          : CONNECTION_LOST_DURING_SEND_MESSAGE,
+      throw failureAfterSwap(error, mapped, lost);
+    }
+    if (!change) this.host.rememberOwnSend(sent?.key?.id);
+    else if (sent) this.host.rememberOwnChange?.(sent);
+    if (answer) {
+      await acceptedByWhatsApp(answer, this.queryBudgetMs, 'the message change', () =>
+        this.host.getSocketOrNull() === sock ? undefined : new EngineNotReadyError(lost),
       );
     }
-    // Mutations are announced by their library echo; no local callback replaces it.
-    if (!('react' in message || 'delete' in message || 'edit' in message)) this.host.rememberOwnSend(sent?.key?.id);
     return sent;
   }
 
@@ -1916,13 +2128,16 @@ export class BaileysMessaging {
         throw markNothingSent(new MessageNotFoundError(messageId));
       }
       if (isBaileysAlbumHeader(found.message)) throw markNothingSent(new MessageNotFoundError(messageId));
+      if (!found.message) return found;
       const edited = deleted ? undefined : this.host.pendingEditOf(messageId, found.key);
-      if (edited === undefined) return found;
-      const b = await this.host.loadLib();
-      const copy = JSON.parse(JSON.stringify(found, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
-      const content = normalizeBaileysContent(copy.message, b.normalizeMessageContent);
-      if (content) setBaileysText(content, edited);
-      return copy;
+      const { proto, normalizeMessageContent } = await this.host.loadLib();
+      // The store keeps the message as JSON, where the library's encoder takes the name of an enum value for 0.
+      const message = proto.Message.fromObject(found.message);
+      if (edited !== undefined) {
+        const content = normalizeBaileysContent(message, normalizeMessageContent);
+        if (content) setBaileysText(content, edited);
+      }
+      return { ...found, message };
     } catch (error) {
       throw markNothingSent(error);
     }
@@ -2017,6 +2232,31 @@ export class BaileysMessaging {
       }
     }
     throw markNothingSent(new MessageNotFoundError(messageId, chatId));
+  }
+
+  /** One message with a file, found where every action on a message finds it: in the messages this session keeps. */
+  async findMessageMedia(chatId: string, messageId: string): Promise<FoundMessageMedia> {
+    this.host.ensureReady();
+    const socket = this.sock();
+    const stored = await this.requireStored(messageId);
+    await this.assertStoredInChat(stored, chatId, messageId, socket);
+    const { getContentType, normalizeMessageContent } = await this.host.loadLib();
+    const content = normalizeBaileysContent(stored.message, normalizeMessageContent);
+    const contentType = contentTypeOf(content, getContentType);
+    if (!hasBaileysFile(content, contentType)) throw noFileError(messageId);
+    const message = await this.host.mapMessage(stored, contentType, { skipMediaDownload: true });
+    if (message.fromMe) message.deliveryStatus = mapBaileysStatus(stored.status) ?? undefined;
+    const download = async (): Promise<MessageMediaFile> => {
+      this.host.ensureReady();
+      try {
+        return await this.host.downloadFile(stored, message.media);
+      } catch (error) {
+        // A connection that closed or was replaced ends a download too, and says nothing of the message.
+        this.sock(socket);
+        throw error;
+      }
+    };
+    return { message, download };
   }
 
   async starMessage(chatId: string, messageId: string, star: boolean): Promise<void> {

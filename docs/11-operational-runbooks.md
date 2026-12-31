@@ -227,7 +227,9 @@ curl -H "X-API-Key: $API_KEY" \
 # (about 4/3 of the file size) until its row is stored, in one of INBOUND_MEDIA_CONCURRENCY
 # slots per session, so a session holds at most INBOUND_MEDIA_CONCURRENCY x 4 x
 # ceil(MEDIA_DOWNLOAD_MAX_BYTES / 3) bytes (about 267 MiB at the defaults) even while inserts
-# stall. Lower either setting to shrink that bound (MEDIA_DOWNLOAD_MAX_BYTES also caps outbound
+# stall. A file asked for with POST .../messages/{chatId}/{messageId}/media comes on top, one
+# download at a time per session.
+# Lower either setting to shrink that bound (MEDIA_DOWNLOAD_MAX_BYTES also caps outbound
 # media sends), or set MEDIA_DOWNLOAD_ENABLED=false to hold none. Media logged as "No room for
 # inbound media" arrived with the omitted marker because no slot was freed for 2 x
 # MEDIA_DOWNLOAD_TIMEOUT_MS. A slot is held until its message's commit settles: the
@@ -448,7 +450,7 @@ curl -H "X-API-Key: $ADMIN_API_KEY" \
 | `message_row_kept`                 | A received message (or an own send composed on the phone) is kept until its row can be stored.                                                                                     | Restore the database.                                                                                                                      |
 | `message_row_lost`                 | A kept received message was given up (`reason`): its announcement went out, but it is not in history or search.                                                                    | Re-sync the chat history from the phone if the message matters.                                                                            |
 | `baileys_inbound_kept`             | A Baileys encrypted edit or reaction, poll vote or RSVP is kept: the message it changes could not be read.                                                                         | Restore the database; it is read then as on arrival.                                                                                       |
-| `baileys_inbound_kept_behind`      | A later edit or reaction of that message is kept behind it, so the older one cannot undo it.                                                                                       | None; it lands after the kept one.                                                                                                         |
+| `baileys_inbound_kept_behind`      | A later edit or reaction of that message, or a delete of a kept message, is kept behind it, so it is not undone.                                                                   | None; it lands after the kept one.                                                                                                         |
 | `baileys_inbound_kept_at_teardown` | A Baileys message a stop, shutdown or terminal close cut short is kept for the session's next engine.                                                                              | None; it lands once the session is READY again.                                                                                            |
 | `message_inbound_lost`             | A kept message, or an edit, reaction, vote or RSVP, was given up (`reason`).                                                                                                       | Make the change again where it matters.                                                                                                    |
 | `message_copy_lost`                | A kept Baileys copy of a message was given up (`reason`); later changes of it cannot be read.                                                                                      | Its later edits, reactions, votes and RSVPs are dropped as unreadable.                                                                     |
@@ -1535,13 +1537,20 @@ find /backups -name "*.tar.gz" -mtime +30 -delete
 #    which leaves rows pointing at missing files; let CHAT_MEDIA_ARCHIVE_TTL_DAYS expire them.
 #    Under production Compose, data lives in the openwa_openwa-data volume, not ./data in checkout.
 
-# E. SQLite space reclamation (no automatic VACUUM):
-#    OpenWA does NOT run automatic SQLite VACUUM after MESSAGE_RETENTION_DAYS pruning or chat/session
-#    deletion; freed pages stay inside openwa.sqlite/main.sqlite for reuse. To shrink the file on
-#    disk, stop OpenWA completely and run VACUUM offline (requires free disk space >= DB file size):
-#    docker compose stop openwa-api
-#    sqlite3 /path/to/data/openwa.sqlite "VACUUM;"
-#    docker compose start openwa-api
+# E. SQLite space reclamation:
+#    A SQLite file keeps the space of deleted rows for new ones. OpenWA looks every 15 minutes and gives
+#    it back to the disk, while it runs, once more than 64 MiB of a file is free. A file created by
+#    OpenWA 0.43.0 or older cannot shrink that way: OpenWA logs how much of it is free, and
+#    Dashboard > Infrastructure shows it. Compact it once, after retention has pruned:
+#    1. Set SQLITE_COMPACT_ON_START=true (in .env, or under env: in the Helm values) and recreate the
+#       container. It needs free disk space of about 2.2 times the data that is left, half of it in
+#       SQLITE_TMPDIR or TMPDIR when one is set; with less, OpenWA logs how much it takes and how much
+#       there is, and starts on the file as it is.
+#    2. That start takes longer: the port opens once the file is rewritten. A file of several GB on a slow
+#       disk can outlast the startup probe of the Helm chart (295 s), which then restarts the pod over and
+#       over: raise startupProbe.failureThreshold for that start.
+#    3. "Compacted ... to ... MB" in the log says it is done. The file shrinks by itself from then on, and
+#       the setting may stay: later starts find nothing to do.
 
 # 4. Verify
 df -h

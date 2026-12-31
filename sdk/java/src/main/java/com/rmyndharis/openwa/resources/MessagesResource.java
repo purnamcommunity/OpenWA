@@ -37,6 +37,7 @@ import com.rmyndharis.openwa.model.SendPollRequest;
 import com.rmyndharis.openwa.model.SendTemplateRequest;
 import com.rmyndharis.openwa.model.SendTextRequest;
 import com.rmyndharis.openwa.model.StarMessageRequest;
+import com.rmyndharis.openwa.model.StoreMessageMediaResponse;
 import com.rmyndharis.openwa.model.VotePollRequest;
 import com.rmyndharis.openwa.model.SuccessResult;
 import com.rmyndharis.openwa.model.UnpinMessageRequest;
@@ -268,7 +269,7 @@ public final class MessagesResource {
 
     /**
      * Pin a message in its chat. durationSeconds must be 86400 (24h), 604800 (7d) or 2592000 (30d);
-     * omit it for the server default of 24h. In a group only admins may pin.
+     * omit it for the server default of 24h. A group may let only its admins pin.
      */
     public SuccessResult pin(String sessionId, PinMessageRequest body) {
         return client.request(
@@ -279,7 +280,7 @@ public final class MessagesResource {
             SuccessResult.class);
     }
 
-    /** Cast a vote on a poll. Not supported on the Baileys engine (501). */
+    /** Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll. */
     public SuccessResult votePoll(String sessionId, VotePollRequest body) {
         return client.request(
             HttpMethod.POST,
@@ -290,8 +291,8 @@ public final class MessagesResource {
     }
 
     /**
-     * Star or unstar a message. Best-effort on whatsapp-web.js, which silently ignores a message it
-     * will not star.
+     * Star or unstar a message. whatsapp-web.js answers 403 for a message it will not star (older
+     * gateways ignored it silently).
      */
     public SuccessResult star(String sessionId, StarMessageRequest body) {
         return client.request(
@@ -361,6 +362,27 @@ public final class MessagesResource {
                 + encodeSegment(messageId)
                 + "/media",
             null);
+    }
+
+    /**
+     * Fetch the file of an older message from WhatsApp and store it, after which {@link #media} serves its bytes.
+     * A file stored already is answered without asking WhatsApp. A download can pass the client's default 30 s
+     * timeout: raise it, or call again, which joins a download still running or finds the file stored. Requires an
+     * OPERATOR-level key.
+     */
+    public StoreMessageMediaResponse storeMedia(String sessionId, String chatId, String messageId) {
+        return client.request(
+            HttpMethod.POST,
+            "/api/sessions/"
+                + encodeSegment(sessionId)
+                + "/messages/"
+                + encodeSegment(chatId)
+                + "/"
+                + encodeSegment(messageId)
+                + "/media",
+            null,
+            null,
+            StoreMessageMediaResponse.class);
     }
 
     /** Get reactions for a specific message. whatsapp-web.js only; Baileys answers {@code 501}. */

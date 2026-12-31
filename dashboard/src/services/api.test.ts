@@ -1153,6 +1153,7 @@ test('slow session, media blob, bulk send, backup, and plugin lifecycle endpoint
     ['/plugins/p1/enable', LONG_REQUEST_TIMEOUT_MS, () => pluginsApi.enable('p1')],
     ['/plugins/p1/disable', LONG_REQUEST_TIMEOUT_MS, () => pluginsApi.disable('p1')],
     ['/plugins/p1', LONG_REQUEST_TIMEOUT_MS, () => pluginsApi.uninstall('p1')],
+    ['/infra/storage/files/count', LONG_REQUEST_TIMEOUT_MS, () => infraApi.getStorageFileCount()],
     ['/infra/export-data', DATA_BACKUP_TIMEOUT_MS, () => infraApi.exportData()],
     ['/infra/import-data', DATA_BACKUP_TIMEOUT_MS, () => infraApi.importData({})],
   ];
@@ -1226,6 +1227,15 @@ test('a response that keeps arriving is never cut by the request bound', async t
   await settle();
   assert.equal(jsonRes.error, undefined);
   assert.deepEqual(jsonRes.value, { messages: [], hasMore: false });
+});
+
+// Every delete answers 204. Node gives such an answer no body; Chrome gives it an empty stream, and a Response of that
+// status refuses to be built around one.
+test('a 204 with the empty body a browser gives it is an answer, not a failure', async () => {
+  const noContent = new Response(null, { status: 204 });
+  Object.defineProperty(noContent, 'body', { value: new ReadableStream({ start: stream => stream.close() }) });
+  globalThis.fetch = (() => Promise.resolve(noContent)) as typeof fetch;
+  assert.equal(await sessionApi.delete('s1'), undefined);
 });
 
 test('silence-bounded fetch handles fast completion, stalled bodies, network drops, proxy delays, and caller aborts', async t => {

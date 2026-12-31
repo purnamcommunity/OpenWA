@@ -261,7 +261,7 @@ class MessagesResource
     }
 
     /**
-     * Cast a vote on a poll. Not supported on the Baileys engine (501).
+     * Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll.
      *
      * @param array<string,mixed> $body chatId, pollMessageId and options (option TEXTS; [] clears).
      * @return array<string,mixed>
@@ -272,8 +272,8 @@ class MessagesResource
     }
 
     /**
-     * Star or unstar a message. Best-effort on whatsapp-web.js, which silently ignores a message
-     * it will not star.
+     * Star or unstar a message. whatsapp-web.js answers 403 for a message it will not star (older
+     * gateways ignored it silently).
      *
      * @param array<string,mixed> $body chatId, messageId and star (bool).
      * @return array<string,mixed>
@@ -301,6 +301,19 @@ class MessagesResource
     public function media(string $sessionId, string $chatId, string $messageId): array
     {
         return $this->http->requestBinary('GET', "/api/sessions/{$this->http->encodeSegment($sessionId)}/messages/{$this->http->encodeSegment($chatId)}/{$this->http->encodeSegment($messageId)}/media");
+    }
+
+    /**
+     * Fetch the file of an older message from WhatsApp and store it, after which media() serves its bytes.
+     * A file stored already is answered without asking WhatsApp. A download can pass the client's default
+     * 30 s `timeout`: raise it, or call again, which joins a download still running or finds the file
+     * stored. Requires an OPERATOR-level key.
+     *
+     * @return array{mimetype: string, sizeBytes?: int, filename?: string, fetched: bool}
+     */
+    public function storeMedia(string $sessionId, string $chatId, string $messageId): array
+    {
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/messages/{$this->http->encodeSegment($chatId)}/{$this->http->encodeSegment($messageId)}/media");
     }
 
     /** @return array<string,mixed> */

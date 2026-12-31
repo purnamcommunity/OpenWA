@@ -29,6 +29,7 @@ import type { SendIdempotencyService } from './send-idempotency.service';
 import { EngineNotReadyError } from '../../../common/errors/engine-not-ready.error';
 import { EnginePageReloadingError } from '../../../common/errors/engine-page-reloading.error';
 import { EngineRefusedError } from '../../../common/errors/engine-refused.error';
+import { EngineTransportError } from '../../../common/errors/engine-transport.error';
 import { provesNothingSent } from '../../../common/errors/engine-not-sent.error';
 import { loadRemoteMediaBuffer } from '../../../common/media/load-remote-media';
 
@@ -77,6 +78,7 @@ function makeStatusService(engine: Partial<IWhatsAppEngine>) {
     execute: jest.fn((_event: string, data: unknown) => Promise.resolve({ continue: true, data })),
   };
   const pacing = {
+    handOver: (_: string, send: () => unknown) => send(),
     assertSendAllowed: jest.fn().mockResolvedValue(undefined),
     recordSendFailure: jest.fn(),
     recordSendSuccess: jest.fn(),
@@ -148,6 +150,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
         normalizedSelfJid: () => '628999999999@s.whatsapp.net',
         toUnixSeconds: (ts: number) => ts,
         rememberOwnSend: jest.fn(),
+        newChangeId: jest.fn(),
         ...overrides,
       };
     }
@@ -428,14 +431,21 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
   });
 
   describe('BaileysGroups.createGroup via GroupService', () => {
+    // WhatsApp's answer to a create.
+    const created = {
+      tag: 'iq',
+      attrs: { type: 'result' },
+      content: [
+        {
+          tag: 'group',
+          attrs: { id: GID, subject: 'Team' },
+          content: [{ tag: 'participant', attrs: { jid: '628999999999@s.whatsapp.net', type: 'superadmin' } }],
+        },
+      ],
+    };
+
     function makeBaileysGroupsHost(overrides: Partial<BaileysGroupsHost> = {}): BaileysGroupsHost {
-      const socket = {
-        groupCreate: jest.fn().mockResolvedValue({
-          id: GID,
-          subject: 'Team',
-          participants: [{ id: '628999999999@s.whatsapp.net', admin: 'superadmin' }],
-        }),
-      } as unknown as WASocket;
+      const socket = { query: jest.fn().mockResolvedValue(created) } as unknown as WASocket;
       return {
         sessionProxyUrl: () => undefined,
         ensureReady: jest.fn(),
@@ -449,12 +459,16 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
         toNeutralJid: (jid: string) => jid.replace('@s.whatsapp.net', '@c.us'),
         toEngineJid: (jid: string) => jid.replace('@c.us', '@s.whatsapp.net'),
         normalizedSelfJid: () => '628999999999@s.whatsapp.net',
+        phoneOfLid: jest.fn().mockResolvedValue(null),
+        lidOfPhone: jest.fn().mockResolvedValue(null),
         addLidMappings: jest.fn(),
+        loadLib: jest.fn(),
+        newChangeId: jest.fn(),
         ...overrides,
       };
     }
 
-    it('releases the key and refunds pacing when ensureReady or getSocket refuses createGroup', async () => {
+    it('releases the key and refunds pacing when a step ahead of the create fails', async () => {
       for (const [label, override] of [
         [
           'ensureReady',
@@ -472,6 +486,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
             }),
           },
         ],
+        ['phoneOfLid', { phoneOfLid: jest.fn().mockRejectedValue(new EngineNotReadyError()) }],
       ] as const) {
         const host = makeBaileysGroupsHost(override);
         const delegate = new BaileysGroups(host);
@@ -483,7 +498,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
         const err = await runIdempotentSend(
           store,
           { sessionId: 's1', key: `k-bg-${label}`, route: 'create', body: {} },
-          () => service.createGroup('s1', 'Team', [MEMBER]),
+          () => service.createGroup('s1', 'Team', [MEMBER, '111111111111111@lid']),
         ).catch((e: unknown) => e);
 
         expect(err).toBeInstanceOf(EngineNotReadyError);
@@ -494,17 +509,13 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
       }
     });
 
-    it('releases the key and refunds pacing when WhatsApp refuses groupCreate with 403, and a retry succeeds', async () => {
-      const groupCreate = jest
+    it('releases the key and refunds pacing when WhatsApp refuses the create with 403, and a retry succeeds', async () => {
+      const query = jest
         .fn()
         .mockRejectedValueOnce(Object.assign(new Error('not-authorized'), { isBoom: true, data: 403 }))
-        .mockResolvedValueOnce({
-          id: GID,
-          subject: 'Team',
-          participants: [{ id: '628999999999@s.whatsapp.net', admin: 'superadmin' }],
-        });
+        .mockResolvedValueOnce(created);
       const host = makeBaileysGroupsHost({
-        getSocket: jest.fn().mockReturnValue({ groupCreate }),
+        getSocket: jest.fn().mockReturnValue({ query }),
       });
       const delegate = new BaileysGroups(host);
       const { service, pacing, reservation } = makeGroupService({
@@ -538,10 +549,10 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
         '428 connection closed',
         Object.assign(new Error('Connection Closed'), { isBoom: true, data: null, output: { statusCode: 428 } }),
       ],
-    ])('keeps the key failed and keeps pacing charged on %s during groupCreate', async (label, boom) => {
-      const groupCreate = jest.fn().mockRejectedValueOnce(boom);
+    ])('keeps the key failed and keeps pacing charged on %s during the create', async (label, boom) => {
+      const query = jest.fn().mockRejectedValueOnce(boom);
       const host = makeBaileysGroupsHost({
-        getSocket: jest.fn().mockReturnValue({ groupCreate }),
+        getSocket: jest.fn().mockReturnValue({ query }),
       });
       const delegate = new BaileysGroups(host);
       const { service, pacing } = makeGroupService({
@@ -587,7 +598,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
       expect(mocks.markFailed).not.toHaveBeenCalled();
     });
 
-    it('releases the key when page() throws EngineNotReadyError inside ensureGroupCreateJob', async () => {
+    it('releases the key when page() throws EngineNotReadyError inside the check for the create job', async () => {
       const host = makeWwebjsHost({
         getClient: jest.fn(() => {
           throw new EngineNotReadyError();
@@ -610,7 +621,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
       expect(mocks.markFailed).not.toHaveBeenCalled();
     });
 
-    it('releases the key when a navigation interrupts readBeforeWrite inside ensureGroupCreateJob', async () => {
+    it('releases the key when a navigation interrupts the check for the create job', async () => {
       const createGroup = jest.fn();
       const host = makeWwebjsHost({
         getClient: jest.fn().mockReturnValue({
@@ -725,7 +736,7 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
       expect(mocks.markFailed).not.toHaveBeenCalled();
     });
 
-    it('releases the key when the session stops between ensureGroupCreateJob and client.createGroup', async () => {
+    it('releases the key when the session stops between the check for the create job and client.createGroup', async () => {
       g.window = {
         require: (name: string) => {
           if (name === 'WAWebGroupCreateJob') return { createGroup: jest.fn() };
@@ -766,17 +777,22 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
       expect(mocks.markFailed).not.toHaveBeenCalled();
     });
 
-    it('keeps the key failed when client.createGroup itself fails after ensureGroupCreateJob', async () => {
+    it('keeps the key failed when the create itself fails without saying why', async () => {
+      const wid = { server: 'c.us' };
+      const modules: Record<string, unknown> = {
+        WAWebGroupCreateJob: { createGroup: () => Promise.reject(new Error('unknown failure')) },
+        WAWebWidFactory: { createWid: () => wid },
+        WAWebQueryExistsJob: { queryWidExists: () => Promise.resolve({ wid }) },
+      };
       g.window = {
+        WWebJS: { getChat: jest.fn(), enforceLidAndPnRetrieval: jest.fn() },
         require: (name: string) => {
-          if (name === 'WAWebGroupCreateJob') return { createGroup: jest.fn() };
+          if (modules[name]) return modules[name];
           throw new Error(`Requiring unknown module "${name}"`);
         },
       };
-      const createGroup = jest.fn().mockResolvedValue('CreateGroupError: unknown failure');
       const host = makeWwebjsHost({
         getClient: jest.fn().mockReturnValue({
-          createGroup,
           pupPage: {
             evaluate: (fn: (...a: unknown[]) => unknown, ...a: unknown[]) => Promise.resolve().then(() => fn(...a)),
           },
@@ -792,11 +808,51 @@ describe('Pre-send rejections on status and group creation release Idempotency-K
         runIdempotentSend(store, { sessionId: 's1', key: 'k-wg-post', route: 'create', body: {} }, () =>
           service.createGroup('s1', 'Team', [MEMBER]),
         ),
-      ).rejects.toThrow(/CreateGroupError/);
+      ).rejects.toThrow(/unknown failure/);
 
       expect(pacing.refundGroupReachouts).not.toHaveBeenCalled();
       expect(mocks.markFailed).toHaveBeenCalledWith('s1:k-wg-post');
       expect(mocks.release).not.toHaveBeenCalled();
+    });
+
+    it.each([403, 423])('releases the key and refunds pacing when WhatsApp answers %s', async status => {
+      const wid = { server: 'c.us' };
+      const refusal = Object.assign(new Error('refused'), { name: 'ServerStatusCodeError', status });
+      const modules: Record<string, unknown> = {
+        WAWebGroupCreateJob: { createGroup: () => Promise.reject(refusal) },
+        WAWebWidFactory: { createWid: () => wid },
+        WAWebQueryExistsJob: { queryWidExists: () => Promise.resolve({ wid }) },
+      };
+      g.window = {
+        WWebJS: { getChat: jest.fn(), enforceLidAndPnRetrieval: jest.fn() },
+        require: (name: string) => {
+          if (modules[name]) return modules[name];
+          throw new Error(`Requiring unknown module "${name}"`);
+        },
+      };
+      const host = makeWwebjsHost({
+        getClient: jest.fn().mockReturnValue({
+          pupPage: {
+            evaluate: (fn: (...a: unknown[]) => unknown, ...a: unknown[]) => Promise.resolve().then(() => fn(...a)),
+          },
+        }),
+      });
+      const delegate = new WwebjsGroups(host);
+      const { service, pacing, reservation } = makeGroupService({
+        createGroup: (name, participants) => delegate.createGroup(name, participants),
+      });
+      const { mocks, store } = makeStatefulIdempotencyStore();
+      const key = `k-wg-${status}`;
+
+      const err = await runIdempotentSend(store, { sessionId: 's1', key, route: 'create', body: {} }, () =>
+        service.createGroup('s1', 'Team', [MEMBER]),
+      ).catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(status === 403 ? EngineRefusedError : EngineTransportError);
+      expect(provesNothingSent(err)).toBe(true);
+      expect(pacing.refundGroupReachouts).toHaveBeenCalledWith('s1', reservation);
+      expect(mocks.release).toHaveBeenCalledWith(`s1:${key}`);
+      expect(mocks.markFailed).not.toHaveBeenCalled();
     });
   });
 });

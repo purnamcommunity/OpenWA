@@ -11,7 +11,7 @@ import { EngineRefusedError } from '../../common/errors/engine-refused.error';
  * result undefined — so `data` is null, `refusedStatusCode` cannot place it, and the raw Boom
  * escapes as a bare 500.
  *
- * `newsletterCreate` is deliberately left unbounded, for the same reason as `groupCreate`: it is
+ * `newsletterCreate` is deliberately left unbounded, for the same reason as the create of a group: it is
  * non-idempotent, and 503 is a status the Go SDK retries for POST.
  */
 
@@ -38,11 +38,15 @@ describe('channel operations report an unanswered query instead of a bare 500', 
     ['deleteChannel', 'newsletterDelete', (c: BaileysChannels) => c.deleteChannel('120363@newsletter')],
     ['muteChannel', 'newsletterMute', (c: BaileysChannels) => c.muteChannel('120363@newsletter', true)],
     ['unmuteChannel', 'newsletterUnmute', (c: BaileysChannels) => c.muteChannel('120363@newsletter', false)],
-    ['unsubscribeFromChannel', 'newsletterUnfollow', (c: BaileysChannels) => c.unsubscribeFromChannel('120363@n')],
+    [
+      'unsubscribeFromChannel',
+      'newsletterUnfollow',
+      (c: BaileysChannels) => c.unsubscribeFromChannel('120363@newsletter'),
+    ],
     [
       'demoteChannelAdmin',
       'newsletterDemote',
-      (c: BaileysChannels) => c.demoteChannelAdmin('120363@n', '628@s.whatsapp.net'),
+      (c: BaileysChannels) => c.demoteChannelAdmin('120363@newsletter', '628123456789@s.whatsapp.net'),
     ],
   ])('%s', async (_name, sockMethod, call) => {
     await expect(call(channels({ [sockMethod]: jest.fn(never) }, 15))).rejects.toBeInstanceOf(EngineTransportError);

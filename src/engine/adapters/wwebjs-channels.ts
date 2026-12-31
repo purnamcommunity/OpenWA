@@ -1,13 +1,17 @@
 import { MessageTypes, type Client } from 'whatsapp-web.js';
 import { Channel, ChannelMessage } from '../interfaces/whatsapp-engine.interface';
-import { BusinessClient, WwjsChannelData, readWid } from '../types/whatsapp-web-js.types';
+import { BusinessClient, WwjsChannelData, WwjsChannelMessage, readWid } from '../types/whatsapp-web-js.types';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { EnginePageReloadingError } from '../../common/errors/engine-page-reloading.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
 import { ChannelNotFoundError } from '../../common/errors/channel-not-found.error';
-import { type WwebjsEngineHost, withPageWrite, reportPageDeath } from './wwebjs-host';
-import { type EvaluatePage, isRetryableStatus } from './wwebjs-page-writes';
+import { hasFile, wwebjsBody } from './message-mapper';
+import { type WwebjsEngineHost, navigationsSeen, readUntilListed, reportPageDeath, withPageWrite } from './wwebjs-host';
+import { type EvaluatePage, isRetryableStatus, maybeCreated } from './wwebjs-page-writes';
+
+/** How many of a channel's newest entries are read for its messages, deleted ones included. */
+const CHANNEL_LOOKBACK = 500;
 
 /** The writes to a channel that whatsapp-web.js runs in the page and answers with a boolean. */
 export type ChannelWrite = 'delete' | 'mute' | 'unmute' | 'unsubscribe';
@@ -107,6 +111,39 @@ export async function runChannelWriteInPage(
 }
 
 /**
+ * Create a channel IN-PAGE with the calls `Client.createChannel` makes, and answer the status WhatsApp gave when it did
+ * not. The library folds every status into one text, a timeout and a server error included, which the adapter read as a
+ * refusal, and rethrows the Mex subclass, the form a refusal of the query takes, which was a bare 500. Self-contained,
+ * since Puppeteer ships it to the page as source.
+ */
+export async function createChannelInPage(
+  name: string,
+  description: string | null,
+): Promise<{ id?: string; inviteCode?: string } | { refused: number } | 'disabled' | 'no-helpers'> {
+  type Created = { idJid?: string; newsletterInviteLinkMetadataMixin?: { inviteCode?: string } | null } | null;
+  const w = window as unknown as {
+    require(m: 'WAWebNewsletterGatingUtils'): { isNewsletterCreationEnabled: () => boolean };
+    require(m: 'WAWebNewsletterCreateQueryJob'): {
+      createNewsletterQuery: (channel: { name: string; description: string | null; picture: null }) => Promise<Created>;
+    };
+  };
+  if (typeof w.require !== 'function') return 'no-helpers';
+  if (!w.require('WAWebNewsletterGatingUtils').isNewsletterCreationEnabled()) return 'disabled';
+  try {
+    const created = await w
+      .require('WAWebNewsletterCreateQueryJob')
+      .createNewsletterQuery({ name, description, picture: null });
+    return { id: created?.idJid, inviteCode: created?.newsletterInviteLinkMetadataMixin?.inviteCode };
+  } catch (err) {
+    const failure = err as { name?: unknown; status?: unknown } | undefined;
+    if (typeof failure?.name === 'string' && failure.name.endsWith('ServerStatusCodeError')) {
+      return { refused: typeof failure.status === 'number' ? failure.status : 403 };
+    }
+    throw err;
+  }
+}
+
+/**
  * Channel/Newsletter operations extracted from WhatsAppWebJsAdapter. The adapter keeps the public
  * methods as thin forwarders and injects the shared host surface (./wwebjs-host) via closures, so
  * the delegate never touches lifecycle state directly.
@@ -145,40 +182,33 @@ export class WwebjsChannels {
   }
 
   /**
-   * Create a channel.
-   *
-   * whatsapp-web.js signals failure by RETURNING A STRING ('CreateChannelError: …') rather than
-   * throwing — both when channel creation is disabled for the account and when the server refuses
-   * (Client.createChannel). Left unchecked that string would be treated as a successful result and
-   * mapped into a Channel with undefined everything, so it is turned into a refusal here.
+   * Create a channel ({@link createChannelInPage}). The page sends the request up to four times on a 429 or a 500 and
+   * gives only the last answer, so none of the statuses that can follow a lost or repeated request says that no channel
+   * was made: they are {@link maybeCreated}, and every other status is the refusal.
    */
   async createChannel(name: string, description?: string): Promise<Channel> {
     this.host.ensureReady();
     // Non-idempotent, matching ./baileys-channels, which leaves this unbounded for the same
     // reason: a replayed create leaves a duplicate channel behind. See reportPageDeath.
-    const result = await reportPageDeath(this.host, 'createChannel', () =>
-      (this.client() as unknown as BusinessClient).createChannel(
+    const answer = await reportPageDeath(this.host, 'createChannel', () =>
+      (this.client() as unknown as { pupPage: EvaluatePage }).pupPage.evaluate(
+        createChannelInPage,
         name,
-        description === undefined ? {} : { description },
+        description ?? null,
       ),
     );
-    if (typeof result === 'string' || !result?.nid) {
-      throw new EngineRefusedError(typeof result === 'string' ? result : `Failed to create the channel '${name}'`);
+    if (answer === 'no-helpers') throw new EnginePageReloadingError();
+    if (answer === 'disabled') throw new EngineRefusedError('Channel creation is not enabled for this account');
+    if ('refused' in answer) {
+      if (isRetryableStatus(answer.refused)) throw maybeCreated('the channel', answer.refused);
+      throw new EngineRefusedError(`WhatsApp refused to create the channel '${name}' (${answer.refused})`);
     }
-    // The nid crosses the puppeteer boundary as a raw page-context Wid, exactly the object class
-    // WA Web's minifier rename hits (#747): read `$1` before giving up, and never String() an
-    // absent id — a channel with the literal id "undefined" is unusable for every follow-up call.
-    const channelId = readWid(result.nid);
-    if (!channelId) {
-      throw new EngineRefusedError(`Channel '${name}' was created but its id was unreadable — refusing to return it`);
-    }
+    if (!answer.id) throw new EngineRefusedError(`Failed to create the channel '${name}'`);
     return {
-      id: String(channelId),
-      name: String(result.title ?? name),
+      id: answer.id,
+      name,
       ...(description === undefined ? {} : { description }),
-      // The library hands back a full invite LINK; the neutral shape carries the code, which is what
-      // subscribeToChannel takes.
-      ...(result.inviteLink ? { inviteCode: result.inviteLink.split('/').pop() } : {}),
+      ...(answer.inviteCode ? { inviteCode: answer.inviteCode } : {}),
     };
   }
 
@@ -352,6 +382,7 @@ export class WwebjsChannels {
 
   async getChannelMessages(channelId: string, limit: number = 50): Promise<ChannelMessage[]> {
     this.host.ensureReady();
+    const since = navigationsSeen(this.host);
     // wwebjs 1.34.x has no client.getChannelById (calling it threw and the error was swallowed into an
     // empty list, #625). The subscribed Channel instances returned by getChannels() carry fetchMessages(),
     // so resolve the channel from that list and read its messages. A missing channel surfaces as a
@@ -368,22 +399,31 @@ export class WwebjsChannels {
     // splice are both gated on `searchOptions.limit > 0` (Channel.js), so a 0/negative/NaN
     // limit fails OPEN and returns every loaded message. Substitute the default instead.
     const safeLimit = Number.isFinite(limit) && limit >= 1 ? Math.trunc(limit) : 50;
-    const messages = await this.withPage('getChannelMessages', () => channel.fetchMessages({ limit: safeLimit }));
     // WhatsApp Web keeps a deleted update in the list, as a `revoked` entry with no text and no media, and
     // the response has no field that could say so: a deleted update, and any entry that carries neither
-    // text nor media, is left out.
-    const posts = (messages ?? []).filter(
-      msg => msg.type !== MessageTypes.REVOKED && (Boolean(msg.body) || Boolean(msg.hasMedia)),
+    // text nor media, is left out. A `body` alone is a picture without its file, which is a post still.
+    const isPost = (msg: WwjsChannelMessage): boolean =>
+      msg.type !== (MessageTypes.REVOKED as string) && Boolean(wwebjsBody(msg) || msg.body || hasFile(msg));
+    const entries = await this.withPage('getChannelMessages', () =>
+      readUntilListed(
+        this.host,
+        { since, limit: safeLimit, most: CHANNEL_LOOKBACK },
+        async asked => (await channel.fetchMessages({ limit: asked })) ?? [],
+        isPost,
+      ),
     );
-    return posts.map(msg => ({
-      // Read `$1` before the sentinel (#747), and don't `String()` the object branch: that turned an
-      // unreadable id into the literal "undefined" rather than the empty sentinel every other path
-      // uses. Read-only endpoint — never persisted, never ack-matched — so `''` carries no collision
-      // risk here; it just means "id unreadable".
-      id: readWid(msg.id) || '',
-      body: String(msg.body || ''),
-      timestamp: Number(msg.timestamp),
-      hasMedia: Boolean(msg.hasMedia),
-    }));
+    return entries
+      .filter(isPost)
+      .slice(-safeLimit)
+      .map(msg => ({
+        // Read `$1` before the sentinel (#747), and don't `String()` the object branch: that turned an
+        // unreadable id into the literal "undefined" rather than the empty sentinel every other path
+        // uses. Read-only endpoint — never persisted, never ack-matched — so `''` carries no collision
+        // risk here; it just means "id unreadable".
+        id: readWid(msg.id) || '',
+        body: wwebjsBody(msg),
+        timestamp: Number(msg.timestamp),
+        hasMedia: hasFile(msg),
+      }));
   }
 }

@@ -8,19 +8,32 @@ import {
   type EditedMessage,
   type PollVoteEvent,
 } from '../interfaces/whatsapp-engine.interface';
+import { earlierChatOf } from '../identity/wa-id';
 import { readWid, type SerializedWid } from '../types/whatsapp-web-js.types';
 import {
   boundPollOptions,
   boundPollText,
   buildEditedMessage,
   buildIncomingMessageBase,
+  chatOf,
+  endsOf,
+  hasAiMark,
+  hasFile,
+  isMarkOfOwnAgent,
   mapContactFields,
   mapWwebjsMessageType,
+  PICTURE_BODY_TYPES,
+  type RawMessageFields,
   wwebjsBody,
 } from './message-mapper';
-import { extractWwebjsCall, plannedInboundDownload, wwebjsAckToDeliveryStatus } from './wwebjs-messaging';
+import {
+  extractWwebjsCall,
+  plannedInboundDownload,
+  wwebjsAckToDeliveryStatus,
+  wwebjsLocation,
+} from './wwebjs-messaging';
 import { admitInboundSafely, inboundMediaTimeoutMs, withInboundDownloadTimeout } from './inbound-media-cap';
-import { type WwebjsEngineHost } from './wwebjs-host';
+import { type WwebjsEngineHost, ownEdits } from './wwebjs-host';
 import { inboundLatenessReporter } from './wwebjs-inbound-lateness';
 
 /** How many messages being processed have their changes kept at once, and how many changes one message keeps. */
@@ -88,14 +101,14 @@ export interface WwebjsDropLogger {
   debug: (message: string, meta?: Record<string, unknown>) => void;
 }
 
-/** What the two checks below read. A chat's `lastMessage` carries less than a Message, so each field is optional. */
+/** What the two checks below read of a message. */
 export interface WwebjsEntryProbe {
   id?: SerializedWid | string;
   type: string;
   body?: string;
   hasMedia?: boolean;
-  /** WhatsApp Web's own model of a Message; `viewMode` is `HIDDEN` for one it shows nowhere. */
-  _data?: { viewMode?: string };
+  /** WhatsApp Web's own model: `viewMode` is `HIDDEN` on one shown nowhere, `SCHEDULED_MESSAGE` on one not sent yet. */
+  _data?: RawMessageFields['_data'] & { viewMode?: string };
 }
 
 /**
@@ -118,13 +131,14 @@ export function isNotice(msg: WwebjsEntryProbe, logger?: WwebjsDropLogger): bool
  * message or a text with an empty body. The raw type is logged so the kind can be named later. An unlisted kind whose
  * neutral type says what it is without any content stays (`masked`, a round video note), and so does one with a body
  * or media. A listed type (`interactive`, `hsm`, `unknown`, `revoked`, ...) stays whatever it carries; the raw type of
- * one that stays with nothing in it and maps to `unknown` is logged as well. Two kinds go because WhatsApp Web hides
- * them: an `unknown` one, a message tied to another in a way it does not know, and the answer to a business's request
- * to call, with or without a text.
+ * one that stays with nothing in it and maps to `unknown` is logged as well. Three kinds go because WhatsApp Web hides
+ * them: an `unknown` one, a message tied to another in a way it does not know, the answer to a business's request to
+ * call, with or without a text, and a message still scheduled, which it adds to the chat anew once it is sent.
  */
 export function isUnlistedContentless(msg: WwebjsEntryProbe, logger?: WwebjsDropLogger): boolean {
+  if (msg._data?.viewMode === 'SCHEDULED_MESSAGE') return true;
   const hidden = msg._data?.viewMode === 'HIDDEN';
-  if ((Boolean(msg.body) || Boolean(msg.hasMedia)) && !(hidden && msg.type === 'interactive_response')) {
+  if ((Boolean(wwebjsBody(msg)) || hasFile(msg)) && !(hidden && msg.type === 'interactive_response')) {
     return false;
   }
   const kind = mapWwebjsMessageType(msg.type);
@@ -382,7 +396,7 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
       // the base builder is sync and carries none, so a phone-sent image would otherwise persist
       // and render as a bare 📎 marker even though the media is downloadable right here. Not for an own
       // status post: the echo consumer drops those, so the download would only hold a limiter slot.
-      if (msg.hasMedia && !incomingMessage.isStatusBroadcast) {
+      if (hasFile(msg) && !incomingMessage.isStatusBroadcast) {
         try {
           incomingMessage.media = await host.capInboundMediaFor(msg, undefined, ticket);
         } catch (error) {
@@ -391,6 +405,12 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
             error: String(error),
           });
         }
+      }
+      addLocationAndCall(msg, incomingMessage);
+      if (hasAiMark(msg)) await addOwnAiFlag(host, client, incomingMessage);
+      // Nor is a quote looked up for an own status post.
+      if (msg.hasQuotedMsg && !incomingMessage.isStatusBroadcast) {
+        await addQuote(host, msg, incomingMessage);
       }
       try {
         if (!processing.handOver(incomingMessage)) {
@@ -440,10 +460,17 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
     if (typeof type === 'string' && type !== '' && isUnlistedContentless(msg)) return;
     // Map the whatsapp-web.js MessageAck integer to the neutral DeliveryStatus here, at the
     // adapter boundary, so no downstream consumer ever sees engine-specific ack codes. The chat is
-    // derived as Message._getChatId derives it (the same direction flag the revoked handler uses),
-    // so the ack's chatId matches the chatId of the message it belongs to.
-    const ackChatId = msg.fromMe ? msg.to : msg.from;
-    host.getCallbacks().onMessageAck?.(ackId, wwebjsAckToDeliveryStatus(ack), ackChatId || undefined);
+    // the one the id of the message names, so the ack of an old message names it like the other
+    // events of the chat do.
+    const ackChatId = chatOf(msg) || undefined;
+    const earlierChatId = earlierChatOf(ackId, msg.from, msg.to);
+    // An ack is told once, and one for an own message still being processed, while its media is fetched, would find
+    // no row to advance: it follows the message, like the other changes that reach it meanwhile.
+    afterMessage(ackId, () => {
+      const status = wwebjsAckToDeliveryStatus(ack);
+      if (earlierChatId) host.getCallbacks().onMessageAck?.(ackId, status, ackChatId, earlierChatId);
+      else host.getCallbacks().onMessageAck?.(ackId, status, ackChatId);
+    });
   });
 
   client.on('message_revoke_everyone', (after, before) => {
@@ -466,11 +493,7 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
       const payload: RevokedMessage = {
         id: readWid(afterId) ?? '',
         revokedId: readWid(beforeId),
-        // Direction flag, as Message._getChatId: an own message in a LID chat carries the own LID as
-        // `from`, which never equals the phone-dialect account wid.
-        chatId: after.fromMe ? after.to : after.from,
-        from: after.from,
-        to: after.to,
+        ...endsOf(after),
         type: 'revoked',
         body: '',
         timestamp: after.timestamp,
@@ -538,8 +561,7 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
       const interactedAtMs = Math.floor(Number(vote.interractedAtTs) || Date.now());
       const event: PollVoteEvent = {
         pollMessageId: readWid(pollId) ?? readWid(raw.parentMsgKey) ?? '',
-        // Direction flag, as Message._getChatId (see message_revoke_everyone).
-        chatId: (poll?.from ? (poll.fromMe ? poll.to : poll.from) : readWid(raw.parentMsgKey?.remote)) ?? '',
+        chatId: (poll?.from ? chatOf(poll as Message) : readWid(raw.parentMsgKey?.remote)) ?? '',
         voterId: readWid(raw.voter) ?? '',
         selectedOptions: boundPollOptions(rawSelected),
         ...(poll?.pollName ? { pollName: boundPollText(poll.pollName) } : {}),
@@ -555,9 +577,11 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
   client.on('message_edit', (message, newBody) => {
     try {
       // Raised for any change of a message's body or caption attribute, with `message` read after it. Users edit
-      // only texts and captions, and `message.body` is the text shown: for a message with a file its caption, as
-      // the body attribute holds a thumbnail WhatsApp Web may replace. Any other change is no edit.
-      if ((message.type !== MessageTypes.TEXT && !message.hasMedia) || String(newBody ?? '') !== message.body) {
+      // only texts and captions: the body attribute of a photo, video or document holds a thumbnail WhatsApp Web may
+      // replace. Any other change is no edit.
+      const text = wwebjsBody(message);
+      const captioned = hasFile(message) || (PICTURE_BODY_TYPES.has(message.type) && text);
+      if ((message.type !== MessageTypes.TEXT && !captioned) || String(newBody ?? '') !== text) {
         host.logger.debug('Ignoring a message_edit that is no edit of a text or caption', {
           msgId: message.id?._serialized,
           type: message.type,
@@ -567,30 +591,81 @@ export function registerWwebjsMessageEvents(client: Client, host: WwebjsEngineHo
       // whatsapp-web.js keeps `message.timestamp` at the ORIGINAL creation time. Consumers need
       // occurrence time for ordering multiple edits, so stamp the edit at receipt and project the
       // otherwise-normal message fields through the same adapter mapper used by inbound messages.
-      const editTimestamp = Math.floor(Date.now() / 1000);
-      const base = buildIncomingMessageBase({
-        id: message.id,
-        from: message.from,
-        to: message.to,
-        body: message.body,
-        type: message.type,
-        timestamp: editTimestamp,
-        fromMe: message.fromMe,
-        author: message.author,
-        mentionedIds: message.mentionedIds,
-      });
-      const payload: EditedMessage = buildEditedMessage(base, Boolean(message.hasMedia));
+      const base = buildIncomingMessageBase({ ...message, timestamp: Math.floor(Date.now() / 1000) });
+      const payload: EditedMessage = buildEditedMessage(base, hasFile(message));
       if (isDecryption(payload)) {
         host.logger.debug('Ignoring the message_edit of a message decrypted in place', { msgId: payload.messageId });
         return;
       }
-      afterMessage(payload.messageId, () => host.getCallbacks().onMessageEdited?.(payload), {
-        editedText: payload.body,
-      });
+      const announce = (): void => {
+        try {
+          afterMessage(payload.messageId, () => host.getCallbacks().onMessageEdited?.(payload), {
+            editedText: payload.body,
+          });
+        } catch (error) {
+          host.logger.error('Error processing message_edit', String(error));
+        }
+      };
+      // An edit this adapter is sending is not known to be sent yet: editMessage announces it, or keeps it back.
+      const own = ownEdits(host);
+      const kept = own.sending.get(payload.messageId);
+      if (kept) {
+        kept.push(announce);
+        return;
+      }
+      // The page shows this text now, not the one of an edit it did not send.
+      own.unsent.delete(payload.messageId);
+      announce();
     } catch (error) {
       host.logger.error('Error processing message_edit', String(error));
     }
   });
+}
+
+/**
+ * A page lookup gets the download deadline instead of Puppeteer's protocol timeout, and the message goes without:
+ * a held message (a ticket) keeps every later message of its chat waiting until it is emitted, and any other
+ * keeps the changes that reach it meanwhile.
+ */
+function lookupWithin<T>(host: WwebjsEngineHost, msgId: string, what: string, call: Promise<T>): Promise<T | null> {
+  return withInboundDownloadTimeout(call, inboundMediaTimeoutMs(), () =>
+    host.logger.warn(`Getting the ${what} passed MEDIA_DOWNLOAD_TIMEOUT_MS; emitting without it`, { msgId }),
+  );
+}
+
+/** The coordinates of a location and the detail of a call log, which the synchronous base leaves out. */
+function addLocationAndCall(msg: Message, message: IncomingMessage): void {
+  const location = wwebjsLocation(msg);
+  if (location) message.location = location;
+  // Surface call-log detail on the live path too (getChatHistory already does this), so a missed/
+  // video incoming call renders a labeled bubble instead of a generic "Call".
+  const call = extractWwebjsCall(msg);
+  if (call) message.call = call;
+}
+
+/** The message a reply quotes. Never rejects: a reply whose quote cannot be read goes without it. */
+async function addQuote(host: WwebjsEngineHost, msg: Message, message: IncomingMessage): Promise<void> {
+  try {
+    const quoted = await lookupWithin(host, message.id, 'quoted message', msg.getQuotedMessage());
+    if (quoted) {
+      message.quotedMessage = {
+        id: quoted.id._serialized,
+        body: wwebjsBody(quoted),
+      };
+    }
+  } catch (error) {
+    host.logger.error('Error getting quoted message', String(error));
+  }
+}
+
+/** Flags a marked own message the account's AI agent wrote. Never rejects: without its recipient it stays unflagged. */
+async function addOwnAiFlag(host: WwebjsEngineHost, client: Client, message: IncomingMessage): Promise<void> {
+  try {
+    const recipient = await lookupWithin(host, message.id, 'recipient', client.getContactById(message.to));
+    if (recipient && isMarkOfOwnAgent(recipient)) message.isAiGenerated = true;
+  } catch (error) {
+    host.logger.error('Error getting the recipient of an own message marked as AI', String(error));
+  }
 }
 
 /**
@@ -605,22 +680,12 @@ async function handleIncoming(
   ticket: InboundTicket | undefined,
   processing: Processing,
 ): Promise<void> {
-  // A held message (a ticket) keeps every later message of its chat waiting until it is emitted, so its
-  // page lookups get the download deadline instead of Puppeteer's protocol timeout, and go without.
-  const lookup = <T>(what: string, call: Promise<T>): Promise<T | null> =>
-    ticket
-      ? withInboundDownloadTimeout(call, inboundMediaTimeoutMs(), () =>
-          host.logger.warn(`Getting the ${what} passed MEDIA_DOWNLOAD_TIMEOUT_MS; emitting without it`, {
-            msgId: incomingMessage.id,
-          }),
-        )
-      : call;
   try {
     // Attach the sender's contact info. getContact() gives the real sender (author in groups, from
     // in 1:1); we read only its synchronous fields and never the async getters (profile pic, about),
     // which would hit WhatsApp on every message.
     try {
-      const contact = await lookup('message contact', msg.getContact());
+      const contact = await lookupWithin(host, incomingMessage.id, 'message contact', msg.getContact());
       if (contact) {
         // Off by default the payload keeps { name, pushName }; WEBHOOK_CONTACT_DETAILS opts into the
         // full set. Merge over the base so the notifyName pushName isn't lost, and skip an empty
@@ -635,19 +700,10 @@ async function handleIncoming(
       host.logger.error('Error getting message contact', String(error));
     }
 
-    // Handle location
-    if (msg.type === MessageTypes.LOCATION && msg.location) {
-      incomingMessage.location = {
-        latitude: Number(msg.location.latitude),
-        longitude: Number(msg.location.longitude),
-        description: msg.location.description || undefined,
-        address: msg.location.address || undefined,
-        url: msg.location.url || undefined,
-      };
-    }
+    addLocationAndCall(msg, incomingMessage);
 
     // Handle media
-    if (msg.hasMedia) {
+    if (hasFile(msg)) {
       try {
         const capped = await host.capInboundMediaFor(msg, undefined, ticket);
         if (capped) incomingMessage.media = capped;
@@ -656,25 +712,7 @@ async function handleIncoming(
       }
     }
 
-    // Handle quoted message
-    if (msg.hasQuotedMsg) {
-      try {
-        const quoted = await lookup('quoted message', msg.getQuotedMessage());
-        if (quoted) {
-          incomingMessage.quotedMessage = {
-            id: quoted.id._serialized,
-            body: wwebjsBody(quoted),
-          };
-        }
-      } catch (error) {
-        host.logger.error('Error getting quoted message', String(error));
-      }
-    }
-
-    // Surface call-log detail on the live path too (getChatHistory already does this), so a missed/
-    // video incoming call renders a labeled bubble instead of a generic "Call".
-    const call = extractWwebjsCall(msg);
-    if (call) incomingMessage.call = call;
+    if (msg.hasQuotedMsg) await addQuote(host, msg, incomingMessage);
 
     if (!processing.handOver(incomingMessage)) {
       host.logger.debug('Not handing over a message deleted for everyone while it was processed', {

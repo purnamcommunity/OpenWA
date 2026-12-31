@@ -15,7 +15,7 @@ import { ShutdownService } from '../../common/services/shutdown.service';
 import { ConfigService } from '@nestjs/config';
 import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, Not, QueryDeepPartialEntity, Repository, EntityManager } from 'typeorm';
+import { In, IsNull, QueryDeepPartialEntity, Repository, EntityManager } from 'typeorm';
 import { warmFind } from '../../database/off-thread-reads';
 import { createHash, randomUUID } from 'crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -36,6 +36,7 @@ import { isMediaUrl } from '../../common/media/media-url';
 import { MessageStatus } from './entities/message.entity';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { MessageService, DEFAULT_TEMPLATE_RENDER_MAX_CHARS } from './message.service';
+import { isSpacingRefusal } from '../../common/errors/send-pacing-limited';
 import {
   SendPacingService,
   isPacingLimitedError,
@@ -71,7 +72,8 @@ import { IWhatsAppEngine, MessageResult } from '../../engine/interfaces/whatsapp
 import { sendChatId } from '../../engine/identity/wa-id';
 import { resolveNonNegativeIntEnv } from '../../config/configuration';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
-import { markNothingSent } from '../../common/errors/engine-not-sent.error';
+import { markNothingSent, wasNeverWritten } from '../../common/errors/engine-not-sent.error';
+import { RecipientUnreachableError } from '../../common/errors/recipient-unreachable.error';
 import { isUniqueViolation } from '../../common/utils/db-errors';
 
 // Type definitions for bulk message content
@@ -142,6 +144,17 @@ function pacingRefusalDetail(body: unknown): Pick<BatchMessageError, 'reason' | 
     ...(typeof retryAfterSeconds === 'number' ? { retryAfterSeconds } : {}),
   };
 }
+
+/**
+ * How often a batch that waits for the session's minimum gap or hourly cap looks again. The wait can end early: the
+ * setting is changed, or the send it waits behind is given up.
+ */
+const GAP_RECHECK_MS = 1_000;
+/** After how many of those looks it reads its row again. A cancel made on another node is in the row alone. */
+const ROW_RECHECK_LOOKS = 30;
+
+/** The most `randomizeDelay` adds to the time between two items. */
+const MAX_JITTER_MS = 2_000;
 
 /**
  * Per-process cap on concurrently-processing bulk batches. Each in-flight batch holds its full message
@@ -459,6 +472,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
             message: (parsed as { message: string }).message,
             ...pacingRefusalDetail(parsed),
           };
+          if ((parsed as { outcomeUnknown?: unknown }).outcomeUnknown === true) item.error.outcomeUnknown = true;
         } else {
           item.error = { code: 'SEND_FAILED', message: row.error };
         }
@@ -829,19 +843,21 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     batch.status = BatchStatus.CANCELLED;
     batch.progress.cancelled = batch.progress.pending;
     batch.progress.pending = 0;
-    batch.completedAt = new Date();
     stripBatchMediaPayloads(batch.messages);
 
+    const unfinished = { id: batch.id, status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) };
+    const cancelled = {
+      status: batch.status,
+      progress: batch.progress,
+      messages: batch.messages,
+    } as QueryDeepPartialEntity<MessageBatch>;
+    // A batch that never started sends nothing, so it ends with this write. The run of one that did writes the end
+    // itself, once the message on its way has its result. Either write is complete: no second one can be missing.
     const cancelledRows = await this.batchRepository.update(
-      { id: batch.id, status: In([BatchStatus.PENDING, BatchStatus.PROCESSING]) },
-      {
-        status: batch.status,
-        progress: batch.progress,
-        completedAt: batch.completedAt,
-        messages: batch.messages,
-      } as QueryDeepPartialEntity<MessageBatch>,
+      { ...unfinished, startedAt: IsNull() },
+      { ...cancelled, completedAt: new Date() },
     );
-    if (!cancelledRows.affected) {
+    if (!cancelledRows.affected && !(await this.batchRepository.update(unfinished, cancelled)).affected) {
       const fresh = await this.batchRepository.findOne({ where: { id: batch.id }, select: { status: true } });
       throw new BadRequestException(`Batch '${batchId}' is already ${fresh?.status ?? 'gone'}`);
     }
@@ -921,7 +937,10 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // just failed may fail again. The row gets what this run sent, so delivered items are not
       // reported as pending.
       await lifetime
-        .write(() => this.failOrphanedBatch(batch ?? { id: batchDbId }, true, this.batchRepository, unpersistedResults))
+        .write(async () => {
+          if (batch) await this.failOwnBatch(batch, unpersistedResults);
+          else await this.failOrphanedBatch({ id: batchDbId });
+        })
         .catch((failError: unknown) => {
           this.logger.error(`Could not mark batch ${batchDbId} FAILED after its run threw: ${String(failError)}`);
         });
@@ -945,7 +964,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     lifetime.assertCurrent();
 
     if (!this.engines.get(batch.sessionId)) {
-      await lifetime.write(() => this.failBatchWithoutEngine(batch));
+      await lifetime.write(() => this.failOwnBatch(batch));
       return;
     }
 
@@ -986,15 +1005,19 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     return true;
   }
 
-  private async failBatchWithoutEngine(batch: MessageBatch): Promise<void> {
-    batch.status = BatchStatus.FAILED;
+  /**
+   * Fail the batch of a run that cannot go on. One cancelled meanwhile stays cancelled and gets its end, which a cancel
+   * leaves to the run, unless a result could not be saved: that recipient would then read as one nobody tried.
+   */
+  private async failOwnBatch(
+    batch: MessageBatch,
+    unpersistedResults: Array<{ index: number; result: BatchMessageResult }> = [],
+  ): Promise<void> {
+    if (await this.failOrphanedBatch(batch, true, this.batchRepository, unpersistedResults)) return;
+    if (unpersistedResults.length > 0) return;
     batch.completedAt = new Date();
-    stripBatchMediaPayloads(batch.messages);
-    await this.batchRepository.update({ id: batch.id, status: Not(BatchStatus.CANCELLED) }, {
-      status: BatchStatus.FAILED,
-      completedAt: batch.completedAt,
-      messages: batch.messages,
-    } as QueryDeepPartialEntity<MessageBatch>);
+    const progress = { ...batch.progress, cancelled: batch.progress.pending, pending: 0 };
+    await this.keepResultsOnEndedRow(batch, batch.results ?? [], BatchStatus.CANCELLED, progress);
   }
 
   private async processBatchMessages(
@@ -1049,6 +1072,9 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     // would refuse the next item for the hold.
     let settleAdmission: SettleAdmission | undefined;
     let engineAsked = false;
+    let outcomeUnknown = false;
+    // The random part of the pause after this item, which a longer wait after it takes on (batchWaitMs).
+    const jitterMs = batch.options.randomizeDelay ? Math.round(Math.random() * MAX_JITTER_MS) : 0;
     try {
       // Apply template variables
       content = this.applyVariables(msg.content, msg.variables);
@@ -1056,11 +1082,13 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // Pacing runs BEFORE the moderation gate, matching MessageService: a send policy forbids is not
       // offered to plugins at all. A refusal is a 429 that fails THIS item (honouring stopOnError),
       // not the batch — the allowance may free up, and a batch killed outright could not resume.
-      settleAdmission = await this.pacing.assertSendAllowed(
-        batch.sessionId,
-        chatId,
-        writtenAs ? { untilSettled: true, writtenAs } : { untilSettled: true },
-      );
+      const admission = await this.admitItem(batch, chatId, writtenAs, state.abortSignal, lifetime);
+      if (!admission) {
+        if (this.shuttingDown) state.abortedByShutdown = true;
+        this.logger.log(`Batch ${batch.batchId} stopped at index ${i} while it waited for its turn`);
+        return false;
+      }
+      settleAdmission = admission.settle;
 
       // Per-message moderation gate — the SAME message:sending hook single sends use, so a
       // compliance/moderation plugin sees bulk traffic too (bulk previously bypassed it entirely).
@@ -1135,9 +1163,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // Resolved per item, not once per batch: a session restart or reconnect registers a fresh
       // adapter, and a batch still holding the retired one would fail every remaining item.
       lifetime.assertCurrent();
-      if (typeof this.ownership?.owns === 'function' && !this.ownership.owns(batch.sessionId)) {
-        throw new EngineNotReadyError();
-      }
+      this.assertOwned(batch.sessionId);
       const engine = this.engines.get(batch.sessionId);
       if (!engine) throw new EngineNotReadyError();
 
@@ -1152,7 +1178,12 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
         ? this.hookManager?.beginEchoOriginSend?.(batch.sessionId)
         : undefined;
       try {
-        messageResult = await this.sendMessage(engine, chatId, msg.type, content, state.linkPreview);
+        messageResult = await this.pacing.handOver(
+          batch.sessionId,
+          () => this.sendMessage(engine, chatId, msg.type, content, state.linkPreview),
+          'batch',
+          { batchId: batch.id, jitterMs },
+        );
         if (state.initiatedDuringMessageSent && messageResult.id) {
           this.hookManager?.markEchoOrigin?.(batch.sessionId, messageResult.id);
         }
@@ -1162,9 +1193,17 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
         if (countsTowardSendBreaker(engineError)) {
           this.pacing.recordSendFailure(batch.sessionId);
         }
+        const mayHaveSent = !sentNothing(engineError);
+        // A recipient whatsapp-web.js cannot resolve keeps its admission as well, but it is a plain failure to the
+        // client, as the 400 of a single send is: a number that is not on WhatsApp has no chat to check. So is a send
+        // that failed before the message was written, such as one to a group the account has left.
+        outcomeUnknown =
+          mayHaveSent && !(engineError instanceof RecipientUnreachableError) && !wasNeverWritten(engineError);
         // A failure that may still have sent the message keeps its admission for a window from now, while
         // the echo row lands.
-        settleAdmission?.(!sentNothing(engineError));
+        settleAdmission?.(mayHaveSent);
+        // Its place in the hour is free, for no message was on its way.
+        if (wasNeverWritten(engineError)) settleAdmission?.();
         throw engineError;
       } finally {
         releaseEchoOrigin?.();
@@ -1197,6 +1236,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       // Sanitize: an SSRF block names an internal address, so the stored result and the hook get the generic
       // text; the detail goes to the log only, as on every other route.
       const sanitized = sanitizeBatchError(error);
+      if (outcomeUnknown) sanitized.outcomeUnknown = true;
       if (error instanceof SsrfBlockedError) logSsrfRefusal(error);
       result.error = sanitized;
       batch.progress.failed++;
@@ -1271,7 +1311,7 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
 
     // Delay before next message (except for last)
     if (i < batch.messages.length - 1 && this.processingBatches.get(batch.id)) {
-      const delay = this.calculateDelay(batch.options);
+      const delay = batch.options.delayBetweenMessages + jitterMs;
       try {
         await sleep(delay, undefined, { signal: state.abortSignal });
       } catch (error) {
@@ -1284,6 +1324,64 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
       }
     }
     return true;
+  }
+
+  /** Refuse to go on once another node has taken the session over. */
+  private assertOwned(sessionId: string): void {
+    if (typeof this.ownership?.owns === 'function' && !this.ownership.owns(sessionId)) throw new EngineNotReadyError();
+  }
+
+  /**
+   * Pass one item by the pacing governor. A batch runs in the background, so it waits out the session's minimum gap and
+   * hourly cap, where a single send is refused: failing the item would lose its recipient. Undefined once the run was
+   * stopped, or the batch ended elsewhere, while it waited.
+   */
+  private async admitItem(
+    batch: MessageBatch,
+    chatId: string,
+    writtenAs: string | undefined,
+    abortSignal: AbortSignal,
+    lifetime: SessionWriteScope,
+  ): Promise<{ settle: SettleAdmission | undefined } | undefined> {
+    const { sessionId } = batch;
+    let looks = 0;
+    for (;;) {
+      const wait = this.pacing.batchWaitMs(sessionId, batch.id);
+      if (looks >= (wait > 0 ? ROW_RECHECK_LOOKS : 1)) {
+        if ((await this.leftProcessing(batch)) || abortSignal.aborted || this.shuttingDown) return undefined;
+        looks = 0;
+      }
+      if (wait > 0) {
+        try {
+          await sleep(Math.min(wait, GAP_RECHECK_MS), undefined, { signal: abortSignal });
+        } catch (error) {
+          if (abortSignal.aborted) return undefined;
+          throw error;
+        }
+        lifetime.assertCurrent();
+        this.assertOwned(sessionId);
+        looks++;
+        continue;
+      }
+      try {
+        const opts = { untilSettled: true, waits: true, ...(writtenAs ? { writtenAs } : {}) };
+        return { settle: await this.pacing.assertSendAllowed(sessionId, chatId, opts) };
+      } catch (error) {
+        // Another send took the turn while the other rules were read.
+        if (!isSpacingRefusal(error)) throw error;
+      }
+    }
+  }
+
+  /** Whether the row stopped being PROCESSING under this run. One that cannot be read says nothing: the run goes on. */
+  private async leftProcessing(batch: MessageBatch): Promise<boolean> {
+    try {
+      const row = await this.batchRepository.findOne({ where: { id: batch.id }, select: { status: true } });
+      return row?.status !== BatchStatus.PROCESSING;
+    } catch (error) {
+      this.logger.warn(`Batch ${batch.batchId}: its row could not be read while it waited: ${String(error)}`);
+      return false;
+    }
   }
 
   /**
@@ -1306,8 +1404,8 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
   /**
    * Another writer set this row's status (a reap's FAILED, or a cancel that won the final write), but
    * only this run knows which items it sent: record them, so the batch status reports the delivered
-   * items and a re-issue can leave them out. Guarded on that status; status, completedAt and the
-   * stripped payloads stay as the other writer left them.
+   * items and a re-issue can leave them out. Guarded on that status; status and the stripped payloads
+   * stay as the other writer left them, and so does completedAt, which a cancel leaves to this run.
    */
   private async keepResultsOnEndedRow(
     batch: MessageBatch,
@@ -1321,9 +1419,12 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     }
     await this.batchRepository.update(
       { id: batch.id, status },
-      this.batchResultRepository
-        ? { progress, currentIndex: batch.currentIndex }
-        : { progress, results, currentIndex: batch.currentIndex },
+      {
+        progress,
+        currentIndex: batch.currentIndex,
+        ...(this.batchResultRepository ? {} : { results }),
+        ...(status === BatchStatus.CANCELLED ? { completedAt: batch.completedAt } : {}),
+      },
     );
   }
 
@@ -1699,11 +1800,8 @@ export class BulkMessageService implements OnModuleInit, OnApplicationBootstrap,
     }
   }
 
-  private calculateDelay(options: { delayBetweenMessages: number; randomizeDelay: boolean }): number {
-    let delay = options.delayBetweenMessages;
-    if (options.randomizeDelay) {
-      delay += Math.random() * 2000; // Add 0-2 seconds random
-    }
-    return delay;
+  /** How long the batch takes at least, with its own delay and what the session's minimum gap and hourly cap add. */
+  leastDurationMs({ sessionId, options, messages }: Pick<MessageBatch, 'sessionId' | 'options' | 'messages'>): number {
+    return this.pacing.batchDurationMs(sessionId, messages.length, options?.delayBetweenMessages || 3000);
   }
 }

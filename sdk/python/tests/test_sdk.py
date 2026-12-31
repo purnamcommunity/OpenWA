@@ -1749,6 +1749,16 @@ class TestSessions:
         client.sessions.delete("s1")
         assert backend.calls[-1].method == "DELETE"
 
+    # 0 turns the limit off and None follows the server again, so neither may be lost on the way out or back.
+    @pytest.mark.parametrize("value", [3000, 0, None])
+    def test_update_config_sends_and_reads_the_pacing_limits(self, value: int | None) -> None:
+        backend = MockBackend()
+        limits = {"minGapMs": value, "maxPerHour": value}
+        backend.on("PATCH", "/sessions/s1/config", body=limits)
+        config = make_client(backend).sessions.update_config("s1", {"minGapMs": value, "maxPerHour": value})
+        assert backend.calls[-1].body == limits
+        assert (config["minGapMs"], config["maxPerHour"]) == (value, value)
+
     def test_qr_pairing_stats(self):
         backend = MockBackend()
         backend.on("GET", "/qr", body={"qrCode": "data:image/png;base64,xxx", "status": "qr_ready"})
@@ -2113,6 +2123,15 @@ class TestStatus:
         assert backend.last_call.url == "http://localhost:2785/api/sessions/s/messages/c1/m1/media"
         assert res == {"data": b"PNG_BYTES", "contentType": "image/png"}
 
+    def test_store_media_posts_to_the_media_route_of_the_message(self):
+        stored = {"mimetype": "image/jpeg", "sizeBytes": 48213, "fetched": True}
+        backend = MockBackend().on("POST", "/messages/c1/m1/media", body=stored)
+        res = make_client(backend).messages.store_media("s", "c1", "m1")
+        assert backend.last_call.method == "POST"
+        assert backend.last_call.url == "http://localhost:2785/api/sessions/s/messages/c1/m1/media"
+        assert backend.last_call.body is None
+        assert res == stored
+
     def test_media_fetches_stored_status_bytes(self):
         backend = MockBackend()
         backend.fallback = lambda _: httpx.Response(200, content=b"PNG_BYTES", headers={"content-type": "image/png"})
@@ -2138,6 +2157,17 @@ class TestChatsAndHealth:
         chats = make_client(backend).chats.list("s")
         assert chats[0]["lastMessageType"] == "image"
         assert "lastMessageType" not in chats[1]
+
+    def test_chats_keep_false_apart_from_an_omitted_last_message_from_me(self):
+        backend = MockBackend().on("GET", "/chats", body=[
+            {"id": "own@c.us", "lastMessageFromMe": True},
+            {"id": "theirs@c.us", "lastMessageFromMe": False},
+            {"id": "empty@c.us"},
+        ])
+        chats = make_client(backend).chats.list("s")
+        assert chats[0]["lastMessageFromMe"] is True
+        assert chats[1]["lastMessageFromMe"] is False
+        assert "lastMessageFromMe" not in chats[2]
 
     def test_chats_preserve_optional_phone_of_a_privacy_id_chat(self):
         backend = MockBackend().on("GET", "/chats", body=[

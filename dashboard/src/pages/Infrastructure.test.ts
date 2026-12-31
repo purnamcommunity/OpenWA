@@ -4,15 +4,15 @@
 // it imports four SVG icons, and the loader only handled .css/.json/.tsx/.ts (see the `.svg`
 // branch added to vite-shim-hooks.mjs alongside this test).
 //
-// Providers: QueryClientProvider (four GET queries: status/config/engines/current-engine) →
+// Providers: QueryClientProvider (GET queries: status/config/engines/current-engine/file count) →
 // RoleProvider (harmless here, kept for parity with App.tsx) → ToastProvider (useToast throws
 // without it). No Router — the page uses no router hooks.
 import '../test-helpers/register-hooks.ts';
-import { readFileSync } from 'node:fs';
-import { test, before, afterEach } from 'node:test';
+import { readdirSync, readFileSync } from 'node:fs';
+import { test, before, afterEach, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider, type DefaultOptions } from '@tanstack/react-query';
 import type { InfraStatus, SavedConfig, Engine } from '../services/api';
 import type { installJsdomGlobals as installJsdomGlobalsFn } from '../test-helpers/jsdom.ts';
 import {
@@ -99,9 +99,12 @@ let overrides: {
   // What /config reports once a save went through (the file that save wrote), when it differs from `saved`.
   savedAfterSave?: SavedConfig;
   savedAfterSaveFails?: boolean;
+  // Holds the answer of a config read sent before the save.
+  savedGate?: Promise<void>;
   savedFails?: boolean;
   statusFails?: boolean;
   currentEngine?: { engineType: string };
+  fileCount?: () => Response | Promise<Response>;
   restart?: () => Response;
   // The Docker profiles the save answers with, and a gate holding that answer back (a save in flight).
   saveProfiles?: string[];
@@ -131,6 +134,10 @@ function jsonResponse(data: unknown, status = 200): Response {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+const FILE_COUNT = '/api/infra/storage/files/count';
+const fileCount = (count: number, sizeBytes: number) => () =>
+  jsonResponse({ storageType: 'local', count, sizeBytes, sizeMB: (sizeBytes / 1024 / 1024).toFixed(2) });
 
 interface FetchCall {
   method: string;
@@ -182,11 +189,13 @@ function installFetchStub(): void {
       if (overrides.savedAfterSave && findFetchCall('PUT', '/api/infra/config')) {
         return Promise.resolve(jsonResponse(overrides.savedAfterSave));
       }
-      return Promise.resolve(jsonResponse(overrides.saved ?? SAVED_CONFIG));
+      const saved = jsonResponse(overrides.saved ?? SAVED_CONFIG);
+      return overrides.savedGate ? overrides.savedGate.then(() => saved) : Promise.resolve(saved);
     }
     if (method === 'GET' && path === '/api/infra/engines') return Promise.resolve(jsonResponse(ENGINES));
     if (method === 'GET' && path === '/api/infra/engines/current')
       return Promise.resolve(jsonResponse(overrides.currentEngine ?? CURRENT_ENGINE));
+    if (method === 'GET' && path === FILE_COUNT) return Promise.resolve((overrides.fileCount ?? fileCount(0, 0))());
     if (method === 'PUT' && path === '/api/infra/config') {
       const answer = () =>
         jsonResponse({
@@ -285,8 +294,8 @@ afterEach(() => {
   overrides = {};
 });
 
-function renderInfrastructure() {
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 1_000 } } });
+function renderInfrastructure(queries: DefaultOptions['queries'] = {}) {
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 1_000, ...queries } } });
   return rtl.render(
     createElement(
       QueryClientProvider,
@@ -2307,6 +2316,40 @@ test('turning a running built-in Redis off asks the restart to stop its containe
   assert.deepEqual(findFetchCall('POST', '/api/infra/restart')!.body, { profiles: [], profilesToRemove: ['redis'] });
 });
 
+// The page reads the config again on focus. Such a read, sent before the save and still out, holds the old file.
+test('a config read still out when the save went through does not decide which containers the restart stops', async () => {
+  const { screen, fireEvent } = rtl;
+  resetFetchCalls();
+  const redis = { enabled: true, builtIn: true, builtInSet: true, host: 'redis', port: '6379', passwordSet: false };
+  overrides = {
+    status: {
+      ...INFRA_STATUS,
+      database: { ...INFRA_STATUS.database, running: false },
+      redis: { enabled: true, connected: true, host: 'redis', port: 6379, builtIn: true, running: true },
+      storage: { ...INFRA_STATUS.storage, running: false },
+    },
+    saved: { ...SAVED_CONFIG, redis },
+    savedAfterSave: { ...SAVED_CONFIG, redis: { ...redis, builtIn: false, host: 'cache.example.com' } },
+  };
+  const { container } = renderInfrastructure();
+  await screen.findByText('Database Configuration');
+  await awaitConfigHydrated(container);
+  const builtInRedis = toggleInput(container, 'Use Built-in Redis Container');
+  await rtl.waitFor(() => assert.equal(builtInRedis.checked, true));
+  fireEvent.click(builtInRedis);
+  fireEvent.change(fieldInput(card(container, 'Redis'), 'Host'), { target: { value: 'cache.example.com' } });
+
+  let land = () => {};
+  overrides.savedGate = new Promise<void>(resolve => (land = resolve));
+  void queryClient!.refetchQueries({ queryKey: ['infra', 'config'] });
+  fireEvent.click(screen.getByRole('button', { name: 'Save Configuration' }));
+  await rtl.waitFor(() => assert.ok(findFetchCall('PUT', '/api/infra/config')));
+  await rtl.act(() => new Promise(resolve => setTimeout(resolve, 20)));
+  land();
+
+  assert.deepEqual(stopNames(await screen.findByRole('dialog')), ['openwa-redis']);
+});
+
 // With Docker unreachable the status carries no running key and builtIn is the saved flag: the server only writes a
 // signal file then, so the dialog names nothing, and the request is the one the page sent before.
 test('with Docker unreachable the restart dialog names no container to stop', async () => {
@@ -3153,6 +3196,20 @@ async function clickRestartNow() {
   return dialog;
 }
 
+test('a restart the proxy refused says that the server cannot be reached', async () => {
+  resetFetchCalls();
+  overrides = {
+    restart: () =>
+      new Response('<html><body>503 Service Unavailable</body></html>', {
+        status: 503,
+        headers: { 'Content-Type': 'text/html' },
+      }),
+  };
+  const dialog = await clickRestartNow();
+
+  await rtl.within(dialog).findByText('The backend server is unreachable. Please check if the server is running.');
+});
+
 test('a proxy 502 without a gateway code on the restart request reports an unknown outcome', async () => {
   const { within } = rtl;
   resetFetchCalls();
@@ -3369,4 +3426,138 @@ test('data backup export omits plugin secrets by default and sends includePlugin
       'expected export-data?includePluginSecrets=true when opted in',
     ),
   );
+});
+
+// ── Disk use ─────────────────────────────────────────────────────────────────
+
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+const SIZE_LINE = 'Current database: 1.5 GB on disk';
+const FREE_SPACE_NOTE =
+  'Of this, 600 MB is free space that the file keeps for new data. Set SQLITE_COMPACT_ON_START=true to give it back to the disk at the next server start. That needs free disk space of about 2.2 times the rest.';
+
+// The lines on disk use are the only hints that stand directly in these two cards.
+function diskLines(container: HTMLElement, heading: string): string[] {
+  const lines = infraCard(container, heading).querySelectorAll(':scope > .muted-hint');
+  return Array.from(lines).map(line => line.textContent ?? '');
+}
+
+for (const [shows, sizes, lines] of [
+  ['its size on disk', { sizeBytes: 1.5 * GIB }, [SIZE_LINE]],
+  [
+    'the free space in its file, with the setting that gives it back',
+    { sizeBytes: 1.5 * GIB, reclaimableBytes: 600 * MIB },
+    [SIZE_LINE, FREE_SPACE_NOTE],
+  ],
+  ['no size when the gateway sends none', {}, []],
+] as const) {
+  test(`the database in use shows ${shows}, whichever one the form selects`, async () => {
+    overrides = { status: { ...RUNNING_SQLITE, database: { ...RUNNING_SQLITE.database, ...sizes } } };
+    const { container } = renderInfrastructure();
+    await rtl.screen.findByText('Database Configuration');
+    await awaitSeeded(container);
+
+    const radios = container.querySelectorAll<HTMLInputElement>('input[name="dbType"]');
+    assert.equal(radios.length, 2);
+    for (const radio of radios) {
+      rtl.fireEvent.click(radio);
+      assert.equal(radio.checked, true);
+      assert.deepEqual(diskLines(container, 'Database Configuration'), lines);
+    }
+  });
+}
+
+test('the note on free space names the setting as it is typed, in every language', () => {
+  const locales = new URL('../i18n/locales/', import.meta.url);
+  const without = readdirSync(locales).filter(file => {
+    const { infrastructure } = JSON.parse(readFileSync(new URL(file, locales), 'utf8'));
+    return !infrastructure.database.freeSpaceNote.includes('SQLITE_COMPACT_ON_START=true');
+  });
+  assert.deepEqual(without, []);
+});
+
+test('local storage in use shows its files, counted in the UI language, whichever storage the form selects', async t => {
+  // Stand in for a machine whose default locale groups digits with a dot, as de-DE does.
+  const toLocaleString = Number.prototype.toLocaleString;
+  t.mock.method(Number.prototype, 'toLocaleString', function (this: number, locales?: Intl.LocalesArgument) {
+    return toLocaleString.call(this, locales ?? 'de-DE');
+  });
+  overrides = { fileCount: fileCount(12_345, 3.2 * GIB) };
+  const { container } = renderInfrastructure();
+  const line = ['Media files stored locally: 12,345 (3.2 GB)'];
+  await rtl.waitFor(() => assert.deepEqual(diskLines(container, 'Storage Configuration'), line));
+
+  const s3 = container.querySelectorAll<HTMLInputElement>('input[name="storageType"]')[1];
+  rtl.fireEvent.click(s3);
+  assert.equal(s3.checked, true);
+  assert.deepEqual(diskLines(container, 'Storage Configuration'), line);
+});
+
+test('S3 in use is never asked for its files, even while the form selects local storage', async () => {
+  resetFetchCalls();
+  overrides = { status: RUNNING_EXTERNAL };
+  const { container } = renderInfrastructure();
+  await rtl.screen.findByText('Storage Configuration');
+  await awaitSeeded(container);
+  assert.equal(container.querySelectorAll<HTMLInputElement>('input[name="storageType"]')[0].checked, true);
+  await rtl.waitFor(() => assert.equal(queryClient!.isFetching(), 0));
+
+  assert.equal(findFetchCall('GET', FILE_COUNT), undefined);
+  assert.deepEqual(diskLines(container, 'Storage Configuration'), []);
+});
+
+test('files counted while local storage was in use are not shown once S3 is', async () => {
+  const { container } = renderInfrastructure();
+  await rtl.waitFor(() =>
+    assert.deepEqual(diskLines(container, 'Storage Configuration'), ['Media files stored locally: 0 (0 KB)']),
+  );
+
+  overrides = { status: RUNNING_EXTERNAL };
+  await queryClient!.refetchQueries({ queryKey: ['infra', 'status'] });
+  await rtl.waitFor(() => assert.deepEqual(diskLines(container, 'Storage Configuration'), []));
+});
+
+const timesCounted = () => fetchCalls.filter(call => call.path === FILE_COUNT).length;
+
+// A return to the window reads every stale query again.
+async function returnToWindow(t: TestContext): Promise<void> {
+  t.after(() => focusManager.setFocused(undefined));
+  focusManager.setFocused(false);
+  focusManager.setFocused(true);
+  await new Promise(resolve => setTimeout(resolve, 50));
+}
+
+test('the files are counted again on a return to the window, once the count is five minutes old', async t => {
+  resetFetchCalls();
+  const { container } = renderInfrastructure();
+  await rtl.waitFor(() => assert.equal(diskLines(container, 'Storage Configuration').length, 1));
+
+  const counted = Date.now();
+  let minutes = 4;
+  t.mock.method(Date, 'now', () => counted + minutes * 60_000);
+  await returnToWindow(t);
+  assert.equal(timesCounted(), 1);
+  minutes = 5;
+  await returnToWindow(t);
+  assert.equal(timesCounted(), 2);
+});
+
+test('a count shows nothing while it runs or when it fails, and a failed one is not asked for again', async t => {
+  resetFetchCalls();
+  let fail: () => void = () => {};
+  const gate = new Promise<void>(resolve => (fail = resolve));
+  overrides = { fileCount: () => gate.then(() => jsonResponse({ message: 'a symbolic link in the store' }, 409)) };
+  // The app gives every query one retry.
+  const { container } = renderInfrastructure({ retry: 1, retryDelay: 0 });
+  await rtl.screen.findByText('Storage Configuration');
+  await awaitSeeded(container);
+  await rtl.waitFor(() => assert.equal(queryClient!.isFetching(), 1, 'more than the count is still read'));
+  assert.deepEqual(diskLines(container, 'Storage Configuration'), []);
+  const whileCounting = container.innerHTML;
+
+  fail();
+  await rtl.waitFor(() => assert.equal(queryClient!.getQueryState(['infra', 'storage', 'files'])?.status, 'error'));
+  await returnToWindow(t);
+  assert.equal(timesCounted(), 1);
+  assert.equal(container.innerHTML === whileCounting, true, 'the page changed');
 });

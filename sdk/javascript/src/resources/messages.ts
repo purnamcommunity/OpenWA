@@ -39,6 +39,7 @@ import type {
   SendAudioRequest,
   SendMediaRequest,
   StarMessageRequest,
+  StoreMessageMediaResponse,
   UnpinMessageRequest,
   VotePollRequest,
   SendPollRequest,
@@ -279,7 +280,7 @@ export class MessagesResource {
 
   /**
    * Pin a message in its chat. `durationSeconds` must be 86400 (24h), 604800 (7d) or 2592000
-   * (30d); it defaults to 24h server-side. In a group only admins may pin.
+   * (30d); it defaults to 24h server-side. A group may let only its admins pin.
    */
   pin(sessionId: string, body: PinMessageRequest): Promise<SuccessResult> {
     return this.client.request<SuccessResult>({
@@ -290,7 +291,7 @@ export class MessagesResource {
   }
 
   /**
-   * Cast a vote on a poll. Not supported on the Baileys engine (501).
+   * Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll.
    * `options` are the option texts, not ids.
    */
   votePoll(sessionId: string, body: VotePollRequest): Promise<SuccessResult> {
@@ -302,8 +303,8 @@ export class MessagesResource {
   }
 
   /**
-   * Star or unstar a message. Best-effort on whatsapp-web.js: it silently ignores a message it
-   * will not star, so a resolved call is not proof the star is set.
+   * Star or unstar a message. whatsapp-web.js answers 403 for a message it will not star (older
+   * gateways ignored it silently).
    */
   star(sessionId: string, body: StarMessageRequest): Promise<SuccessResult> {
     return this.client.request<SuccessResult>({
@@ -329,6 +330,19 @@ export class MessagesResource {
   media(sessionId: string, chatId: string, messageId: string): Promise<BinaryResponse> {
     return this.client.requestBytes({
       method: 'GET',
+      path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/media`,
+    });
+  }
+
+  /**
+   * Fetch the file of an older message from WhatsApp and store it, after which {@link media} serves its bytes.
+   * A file stored already is answered without asking WhatsApp. A download can pass the client's default 30 s
+   * `timeoutMs`: raise it, or call again, which joins a download still running or finds the file stored.
+   * Requires an OPERATOR-level key.
+   */
+  storeMedia(sessionId: string, chatId: string, messageId: string): Promise<StoreMessageMediaResponse> {
+    return this.client.request<StoreMessageMediaResponse>({
+      method: 'POST',
       path: `/api/sessions/${encodeSegment(sessionId)}/messages/${encodeSegment(chatId)}/${encodeSegment(messageId)}/media`,
     });
   }

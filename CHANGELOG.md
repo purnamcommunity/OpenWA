@@ -7,6 +7,656 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Baileys: the chat list no longer shows a name a contact was renamed from or deleted with when the number behind the
+  chat is learned later, or when a later part of the history sync brings that name again.
+- Baileys: a chat held under a privacy id is no longer listed by the masked phone number WhatsApp sends for it once the
+  number is known, and that masked number is no longer reported as the `pushName` of the contact.
+
+## [0.43.1] - 2026-12-30
+
+### Added
+
+- SQLite: the space of deleted messages goes back to the disk while the gateway runs, once more than 64 MiB of a
+  database file is free. A file created by 0.43.0 or older only reuses it, until `SQLITE_COMPACT_ON_START=true` compacts
+  it once at the next start ([#2489](https://github.com/rmyndharis/OpenWA/issues/2489)). Thanks @teguhwin8 for the
+  request.
+- `GET /api/infra/status` reports the size of the data database (`database.sizeBytes`) and how much of it a compaction
+  would give back (`database.reclaimableBytes`). Dashboard > Infrastructure shows both, and the size of the locally
+  stored media ([#2489](https://github.com/rmyndharis/OpenWA/issues/2489)). Thanks @teguhwin8 for the request.
+
+### Fixed
+
+- Baileys: the chat list titles a one-to-one chat by the name saved in the address book when there is one, as WhatsApp
+  does. It showed the title the chat had when the device was linked, also after the contact was saved, renamed or
+  deleted, and the profile name of a saved contact whose chat is held under a privacy id
+  ([#2498](https://github.com/rmyndharis/OpenWA/issues/2498)). Thanks @teguhwin8.
+- Baileys: a later part of the history sync no longer replaces the `pushName` of a contact with the title of its chat,
+  which is often the saved name.
+- SQLite: a start that builds an index over several million messages no longer fails with `SQLITE_FULL` under the shipped
+  compose file, which caps `/tmp` at 512 MB. SQLite's temporary files go to the folder of the database, unless
+  `SQLITE_TMPDIR` or `TMPDIR` is set.
+- Bulk: `randomizeDelay` also varies the time between two items when the batch waits for the session's minimum gap or
+  hourly cap. The longer wait swallowed the random part, and the items went out evenly spaced
+  ([#2492](https://github.com/rmyndharis/OpenWA/issues/2492)). Thanks @7odaifa-ab.
+- Bulk: on PostgreSQL, two batches of a session that wait for the minimum gap or the hourly cap no longer wait two
+  seconds longer at each turn.
+- whatsapp-web.js: a session that shows a QR, or is still initializing, reconnects when WhatsApp Web reloads its page
+  and whatsapp-web.js cannot re-inject into it. It kept the QR of the old page until the next reload or a restart.
+  Thanks @Asadulelah.
+
+### Dependencies
+
+- Update `@grpc/grpc-js`, which `dockerode` brings along, to 1.14.7
+  ([GHSA-f596-whhp-79r4](https://github.com/advisories/GHSA-f596-whhp-79r4)). OpenWA runs no gRPC server, the part the
+  advisory is about.
+
+## [0.43.0] - 2026-12-29
+
+### Upgrade notes (behavior changes)
+
+- Baileys: `unreadCount` of a chat counts every message received since the chat was last read, where earlier versions
+  gave the count of the last batch, mostly `1`. A client that adds up the values it sees has to take the last one. The
+  first start after the upgrade still lists every chat as read.
+- Baileys: after a restart, `GET /api/sessions/:sessionId/chats` also lists a chat that has something unread but no
+  message the gateway still stores, with `timestamp` `0` and no `lastMessage`.
+- The data database gets the column `chat_states.unreadCount`. Before a rollback to 0.42.1, revert that migration with
+  the image of 0.43.0, as `docs/14-migration-guide.md` describes. Without that, the counts kept until then come back with
+  the next upgrade.
+
+### Added
+
+- Send pacing: an opt-in minimum gap between two sends of a session, set by `SEND_PACING_MIN_GAP_MS` or the session's
+  own `config.minGapMs`, with `SEND_PACING_ENABLED` on or off. A send that comes sooner is refused with
+  `429 SEND_PACING_LIMITED`, `reason: min_gap` and the rest of the gap in `retryAfterSeconds`; a bulk batch waits for
+  the gap instead. The five SDKs carry `minGapMs`
+  ([#2384](https://github.com/rmyndharis/OpenWA/issues/2384)). Thanks @tuandtb0801.
+- Send pacing: an opt-in hourly cap, set by `SEND_PACING_MAX_PER_HOUR` or the session's own `config.maxPerHour`, with
+  `SEND_PACING_ENABLED` on or off. A send past that many of a session in any 60 minutes is refused with
+  `429 SEND_PACING_LIMITED`, `reason: hourly_cap` and the wait in `retryAfterSeconds`; a bulk batch waits for its turn
+  instead. The five SDKs carry `maxPerHour` ([#2384](https://github.com/rmyndharis/OpenWA/issues/2384)). Thanks
+  @7odaifa-ab for the request.
+- Baileys: `POST /api/sessions/:sessionId/messages/vote-poll` votes on a poll in a one-to-one chat or a group, and takes
+  the vote back with an empty list. It answered `501`, which a poll in a channel still does.
+
+### Changed
+
+- Baileys: `PUT /api/sessions/:sessionId/presence` works right after a link, before the account's push name has synced.
+  It answered `409` until then.
+- Baileys: `group.update` is also sent when WhatsApp suspends a group or releases it, and when reports to its admins are
+  switched on or off, with empty `changes`.
+- whatsapp-web.js: a vote in a chat or a group on a poll that has ended answers `400`. WhatsApp Web sends no such vote.
+- Baileys: `unreadCount` of a chat is the number of messages received since the chat was last read or cleared, here or on
+  the phone. It was that of the last batch, `1` as a rule, and a read on the phone left it.
+- Java SDK: the generated records `OpenApiSchemas.UpdateSessionConfigDto` and `SessionConfigResponseDto` take two more
+  constructor arguments, `minGapMs` and `maxPerHour`. `SessionConfig` and `UpdateSessionConfigRequest` keep theirs.
+
+### Fixed
+
+- Baileys: the chat list keeps the unread count of a chat, and an unread mark set by hand, when the gateway restarts or
+  another node takes the session over. Every chat was listed as read until its next message
+  ([#2345](https://github.com/rmyndharis/OpenWA/discussions/2345)). Thanks @marcosilve95 for the report.
+- Baileys: a message the phone hands over for one that reached the gateway without its content, as the first one from an
+  ad does, counts as unread.
+- Baileys: `POST /api/sessions/:sessionId/chats/read` undoes an unread mark set by hand on a chat that has received no
+  message, as the one the account has with itself. It answered `success: false` and left the mark.
+- Baileys: a chat marked unread through the API is listed so at once. In the first 30 seconds of a connection it could
+  take that long, and a read in that time left the mark on the account.
+- Baileys: an unread mark set or taken back on the phone is no longer lost when it reaches the gateway in one batch with
+  a message, as after a reconnect.
+- Baileys: an unread mark taken back on the phone goes from both rows of a contact listed under their number and their
+  lid, and a history chunk no longer takes a mark away.
+- Baileys: a chat deleted on the phone no longer stays listed when a message the deletion covers, a pin or a timer change
+  reaches the gateway after it in one batch, as after a reconnect.
+- Baileys: a contact deleted from the address book on the phone leaves `GET /api/sessions/:sessionId/contacts` at once.
+  It was listed as saved until the gateway started again.
+- Baileys: a vote is reported as `poll.vote` also when the gateway knew the voter or the author of the poll by number or
+  by lid alone. It was dropped when the voter's phone had encrypted it for the other id.
+- Baileys: an account that asked to appear offline stays so when its push name changes, the first sync of the name after
+  a link included. It appeared online until the connection opened again.
+
+### Dependencies
+
+- Update `@whiskeysockets/baileys` to 7.3.1. A send to a large group no longer holds up the other sessions while it is
+  encrypted, a message to a chat addressed by a privacy id no longer fetches new encryption keys each time the device
+  list is read, the phone shows a device as connected as soon as it is linked, and a chat action WhatsApp takes back, as
+  a mute or a deletion, is no longer applied again.
+
+## [0.42.1] - 2026-12-28
+
+### Added
+
+- Chat list: `lastMessageFromMe` tells whether the account sent the message a chat is previewed with, so finding the
+  chats that wait for an answer no longer takes a history request per chat. It is absent for a chat with no previewed
+  message, and on whatsapp-web.js when the direction cannot be read. Thanks @fariskaya.
+- Messages: `isAiGenerated` marks a message that WhatsApp labels "AI", written by the AI agent of a WhatsApp Business
+  account. Webhooks, the WebSocket feed, the chat history and the `metadata` of the stored message carry it.
+  Thanks @Genereux-akotenou for the report.
+- Messages: `POST /api/sessions/:sessionId/messages/:chatId/:messageId/media` fetches the file of an older message from
+  WhatsApp and stores it with the message, and the download button of the Dashboard uses it. Thanks @deependhulla for
+  the report.
+- Messages: a failed result of a bulk send carries `error.outcomeUnknown: true` when its message may have gone out all
+  the same, as after a timeout, so a retry of the failed ones can leave it out.
+- Dashboard: an Auto Reply page lists the automation rules of a session, and creates, edits, pauses and deletes them.
+  Thanks @Sandeepsharmawagle.
+- Dashboard: a button in the chat composer lists the saved templates with a search, and inserts the one picked at the
+  caret. Thanks @Sandeepsharmawagle.
+- Dashboard: the bulk mode of Message Tester shows what became of every recipient, inserts a saved template, and offers
+  a random delay and a stop at the first failure. Thanks @Sandeepsharmawagle.
+
+### Fixed
+
+- whatsapp-web.js: in the chat history, an own message whose author is a device of the account carries the account's
+  contact fields. The lookup asked for the device and failed, with a warning in the log on every history read that held
+  such a message. Thanks @fariskaya.
+- whatsapp-web.js: the `author` of an own message, and the `senderId` of its edit, name the account. Where WhatsApp Web
+  recorded one of the account's devices as the author (`<lid>:<n>@lid`), the chat history, `message.sent` and
+  `message.edited` carried the device.
+- whatsapp-web.js: `from` and `to` of a message name the account where WhatsApp Web recorded one of its devices as the
+  account's end. The chat history and the message events, `message.revoked` included, carried the device id.
+- Dashboard: a deleted message that the chat history lists under the id of its delete notice is drawn once where its
+  stored row names the sender by another id (a lid beside a phone number): an own message in any chat, and either
+  party's in a one-to-one chat.
+- Contacts: the profile picture of WhatsApp's own account (`0@c.us`) is answered as none at once. WhatsApp answers no
+  lookup for it, so the request ended in `503` after 30 seconds on Baileys and 180 on whatsapp-web.js, and a batch
+  lookup that named it took 8 seconds and left out the ids of the later chunks.
+- whatsapp-web.js: a profile picture lookup WhatsApp does not answer, as for an id no account has, is given up after
+  30 seconds and answered `503`, or after 60 for a phone number that is asked once more by its privacy id. It was held
+  until the page call's own limit, 180 seconds by default.
+- Baileys: a profile picture lookup for a malformed id, such as a number written with a leading 0 instead of its
+  country code (`08123456789@c.us`), one written with a `+`, or `0@lid`, answers `400` at once, as on
+  whatsapp-web.js. WhatsApp left most such lookups unanswered, so the request ended in `503` after 30 seconds; a
+  privacy id of more than 15 digits answered `null`. A batch lookup answers that id `null`.
+- Baileys: a route that names a group answers `400` at once for a malformed group id, such as `0@g.us`, as on
+  whatsapp-web.js. The group's info, settings, membership requests, invite code and picture ended in `503` after 30
+  seconds.
+- Baileys: a send to a malformed group id answers `400` and sends nothing, as on whatsapp-web.js. It first asked
+  WhatsApp for the group's members, a query WhatsApp leaves unanswered for such an id.
+- Baileys: a send to a number with its country code written with anything but digits (`+628123456789@c.us`,
+  `62-812-3456-789@c.us`) answers `400` and sends nothing, as on whatsapp-web.js. A lookup WhatsApp left unanswered
+  held a text send to such an id for 60 seconds and ended it in `503`.
+- Baileys: a send to a phone id that holds a letter or a sign that is no separator (`0812x3456789@c.us`) answers
+  `400` and sends nothing, as on whatsapp-web.js. WhatsApp was asked about its digits alone, which can be another
+  number.
+- Baileys: the typing indicator answers `400` for a malformed id a send refuses, as on whatsapp-web.js. For a number
+  written with a `+` it took 30 seconds and reported success. For a number in national form it is no longer sent.
+- Baileys: a presence subscription to a malformed phone id (a leading 0, a `+`) answers `400` at once. It was held
+  for a minute and then reported success for a subscription to nobody, or ended in `503` after 30 seconds for an id
+  with a `+`. One to a malformed group id answers `400` too.
+- Baileys: a send and the typing indicator answer `400` for a malformed privacy, channel or broadcast id and for an id
+  on an unknown host, as on whatsapp-web.js, and so does a presence subscription. Each went to WhatsApp as written.
+- Baileys: a chat mute, a chat pin, a chat label change and a read receipt answer `400` for a malformed chat id, as on
+  whatsapp-web.js. All but a receipt that names no message went to WhatsApp under the id as written.
+- Baileys: an unblock, a channel lookup or change, and the participants of a group change, a new group or a membership
+  request decision answer `400` for a malformed id, such as a privacy id of more than 15 digits, as on
+  whatsapp-web.js. So do the recipients of a status.
+- Baileys: a chat mute, pin or label change and a read receipt for messages named by id drop whatever follows a `:` in
+  the chat id, as a send does. An id such as `<group>:3@g.us` went to WhatsApp as written.
+- Baileys: a read receipt for messages named by id resets the unread count of the chat it reached when the chat id
+  carries such a suffix. The count stayed.
+- Baileys: the typing indicator and a presence subscription drop whatever follows a `:` in the id of a channel or a
+  broadcast list, as a send does.
+- Baileys: a send refuses a malformed recipient before it fetches its media, reads the catalog for its product or
+  looks up the message named in `quotedMessageId`. It did those first, and answered for the link, the product or the
+  quoted message.
+- Baileys: an action on a message, and an archive, a clear, a delete or an unread mark of a chat, whose chat id is a
+  phone id that is no number with its country code (`08123456789@c.us`) answers without first asking WhatsApp for the
+  privacy id of that number, a lookup it leaves unanswered for a number in national form.
+- Plugins: `engine.getGroupInfo` answers `null` for an id that is no well-formed group id, without asking WhatsApp.
+  On Baileys the call went to WhatsApp, which left it unanswered for 30 seconds; on whatsapp-web.js it threw.
+- SQLite: a message sent from the phone is stored `delivered` or `read` when that ack comes while its media is still
+  being fetched, on both engines. The ack found no row and was dropped, so the row stayed `sent` until a later ack.
+  Thanks @fariskaya for the report.
+- Events: the `message.ack` of an own message that is still being fetched, hooked or stored is dispatched after its
+  `message.sent`. It went out first, to a webhook that had not been told of the message.
+- Baileys: a channel post the account reads on another of its devices keeps its stored status and sends no
+  `message.ack`. It was set to `read` and announced as if the account had sent it.
+- Baileys: a receipt from one of the account's own devices no longer counts as a recipient's. A message to a broadcast
+  list, an own status or a message to oneself could read `delivered` or `read`, with a `message.ack`, once another
+  device of the account had received or opened it.
+- Baileys: no `message.ack` reports a status below the one the stored message has. A linked device of the account that
+  was off confirmed a message as `sent` after it had been `delivered` or `read`, and a refused copy, sent again to one
+  device, reported it as `failed`, so whoever keeps the last status saw it go back.
+- A message reported as `failed` that reaches its recipient after all moves on to `delivered` and `read`. Its stored
+  status, and its mark in an open chat of the dashboard, stayed `failed`, while `message.ack` said otherwise.
+- Baileys: the receipts of several recipients that WhatsApp puts into one stanza are read, for a message to a group, a
+  status or a broadcast list. They were dropped, so a group message or a status had no `message.receipt` for them, and a
+  group message could stay `sent` after all members had received or read it.
+- Baileys: a viewer who could not read a status, or its deletion, gets it again. Their phone was answered without the
+  key to it, their linked device outside the status, only the first viewer who asked was answered, and nobody after a
+  reconnect.
+- Baileys: a phone that could not read a message gets it again alone. Its request had the message sent to every device
+  of the chat once more, in a group to all of its members.
+- Baileys: a device that could not read a reaction, a pin, an edit or a delete for everyone gets it again, as it gets a
+  message. As the second device of a contact, or after a reconnect, it got nothing, and a pin or a deletion came in a
+  form WhatsApp Web ignores, so a message deleted for everyone could stay readable there.
+- Baileys: a message or a status that the account deletes for everyone on another of its devices, or a group admin
+  deletes, is no longer sent to a device that asks for it afterwards, and nor is the edit of any message deleted for
+  everyone. The library's copy went out, with the text that had been taken back.
+- Baileys: a device that asks for a message while its deletion for everyone waits for WhatsApp's answer gets it only if
+  WhatsApp turns the deletion down. With no answer it gets nothing, until a restart. The stored copy went out, behind
+  the deletion.
+- Baileys: an edit, a deletion, a reaction, a pin or a member label is answered as soon as the connection it waits on
+  ends. When the session was stopped, or WhatsApp ended the stream with an error, the call took 30 seconds.
+- Baileys: a group message or a status is no longer reported as `failed` when WhatsApp refuses the copy sent again to
+  one device that asked for it, unless nobody can have it: everybody it went to asked for one, and each was refused.
+- whatsapp-web.js: the chat history, the chat list's preview and the events leave out a message scheduled on the phone
+  before the session was linked until it is sent. An own one was listed with its text, as if it were already in the chat.
+- Baileys: an event or a poll that reaches the gateway together with its own edit carries the time it was sent, and the
+  votes on such a poll are read. It carried the time of the edit, and `poll.vote` never came.
+- Baileys: a message that reaches the gateway together with its own edit, as after a reconnect, is reported with the
+  time it was sent, and `message.edited` follows. It was reported as if sent with the new text at the time of the edit,
+  a later encrypted edit of it was not read, and a photo whose caption was edited arrived without its media.
+- Baileys: when receipts of an own message arrive together, as after a reconnect, the furthest one counts, and each
+  member's of a broadcast list. The last one won, so the `sent` with which the account's own phone confirms a message
+  hid a `failed`, or the `delivered` or `read` of its recipient: no `message.ack` told of it and the stored message
+  stayed `sent`.
+- Baileys: an edit or a reaction that comes while the history sync that brings its message is still being stored
+  reaches the stored message and the chat preview, which kept the old text.
+- Baileys: a contact's edit, and a reaction in some chats, of a message that only a history sync brought or that the
+  message store no longer holds changes that message and is announced. WhatsApp sends both encrypted, and without the
+  engine's own copy of the message they could not be read.
+- Baileys: with `STORE_EPHEMERAL_MESSAGES=false`, an answer to an event received in a disappearing-messages chat is not
+  reported, as documented. It came as an `event.response` to an event that was neither stored nor announced.
+- Baileys: an edit that a stop cut short together with its message is handed back after it, whichever was cut first.
+  Handed back before it, the edit was announced and then lost from the stored message.
+- Baileys: a message deleted for everyone does not come back after a stop that had cut it short, and nor does the text
+  of an edit of it. Its delete was announced, and the next start then stored and announced the message with its content.
+- Baileys: on PostgreSQL an edit or a reaction of a message that a stop cut short is applied to it again after the
+  restart, and announced once more behind it. It was announced, and then lost from the stored message.
+- Baileys: a contact's status the database refused is stored and announced once the database answers, also while the
+  session is stopped. It waited behind the engine's own copy of it, which is written only while the session runs, and
+  was given up after 60 minutes.
+- Baileys: an own message that a history sync brings is stored `delivered`, `read` or `failed` where the phone says so.
+  Every one was stored `sent`.
+- Baileys: a message edited before the account was linked is stored from the history sync, with its latest text and
+  `metadata.edited`. It was left out.
+- Baileys: a message deleted while the account was not linked is shown as deleted once a history sync reports it. Its
+  stored row and the chat preview kept the text.
+- Baileys: a message scheduled before the session was linked is reported when it is sent, an own one at most a minute
+  early. A contact's never was, and one the account scheduled on its phone was stored at once, as if it had been sent.
+- Baileys: a comment on a group message no longer comes out of a history sync as an `unknown` message without text.
+- Baileys: the edit and the deletion of a channel post reach the stored message and are announced as `message.edited`
+  and `message.revoked`. WhatsApp sends both under the id of the post itself, so an edit was skipped as a repeat of the
+  post, or stored as a new one where the session did not have the post, and a deletion was skipped as a message without
+  content.
+- Baileys: a post the account makes in a channel on its phone or another device is stored as sent and announced as
+  `message.sent`, and can be edited and deleted for everyone through the API. It was taken for a received message.
+- whatsapp-web.js: a post the account makes in a channel on its phone or another device is stored and announced in that
+  channel. It went to the account's chat with itself, where the posts stored so far stay.
+- whatsapp-web.js: the log of a call in a group is stored and announced in the group, with the caller as its `author`.
+  It went to the chat with the caller, where the logs stored so far stay.
+- whatsapp-web.js: a copy of a broadcast list message sent from the phone is stored and announced by the recipient's
+  lid, as the rest of the chat is. It could go to the phone number, where the copies stored so far stay.
+- Baileys: the owner or an admin of a channel can delete any of its posts for everyone, as on whatsapp-web.js. A delete
+  of a post somebody else made answered `200` and left the post in the channel.
+- whatsapp-web.js: `message.sent` carries the message an own message quotes, the coordinates of a location and the
+  detail of a call, as `message.received` does, and the stored row keeps the quote and the call. A reply written on the
+  phone reached webhooks, plugins and the dashboard without its quote. Thanks @fariskaya.
+- Sessions: with `AUTO_START_SESSIONS=true`, a session whose engine launch fails at boot is tried again on its reconnect
+  backoff, and reads `initializing` with the reason in `lastError` meanwhile. It was tried once more at most, two seconds
+  later, so on a host that came up before its network the session stayed `failed` or `disconnected` until someone
+  started it. Thanks @fariskaya.
+- Dashboard: a session card shows why a launch keeps failing while the session is `initializing`, on a session never
+  linked too, and an open page picks the reason up within 30 seconds. It was shown only once the session was `failed`.
+- whatsapp-web.js: on SQLite, a message is delivered without its sender's contact fields or the message it quotes
+  when WhatsApp Web does not answer for them within `MEDIA_DOWNLOAD_TIMEOUT_MS`, as on PostgreSQL. It was held until
+  the page call's own limit, 180 seconds by default.
+- whatsapp-web.js: the message list of a channel holds as many posts as `limit` asks for, looking back over the
+  channel's newest 500 entries. Deleted posts are left out but counted towards the limit, so a channel that deletes its
+  posts answered with few or none.
+- whatsapp-web.js: the chat history holds as many messages as `limit` asks for, looking back over up to 500 more entries
+  of the chat. Album headers, notices and the other entries it leaves out were counted towards the limit, so a chat with
+  many albums answered short.
+- whatsapp-web.js: a reply, a forward, a reaction, an edit, a deletion, a pin, a star, a poll vote and the list of a
+  message's reactions find the message among the newest 600 entries of its chat. They looked at the newest 100, album
+  headers and notices included, so a message the chat history lists could answer `404`. One that only a history with
+  `deep=true` reaches still does.
+- whatsapp-web.js: a chat or channel history, and the lookup of the message a reply, a reaction or another action names,
+  answers the retryable `409` when WhatsApp Web reloads its page meanwhile. It could answer an empty or short list, or
+  `404`.
+- whatsapp-web.js: an edit, a pin, a vote, a reaction, the reactions or receipts of a message and the deletion of a
+  status answer that `409` too when the page reloads under them. They could answer `403`, `404`, an empty list or
+  success with nothing done. A vote or a reaction can have gone through before the reload; a repeat changes nothing.
+- whatsapp-web.js: the receipts of a message asked for in a group or a channel it is not in answer `404` without a
+  request to WhatsApp for that chat. When WhatsApp refused it, they answered `500`.
+- whatsapp-web.js: the receipts of a message sent before WhatsApp moved its chat to the contact's lid are found by the
+  lid too. They answered `404`: only the phone number found them.
+- whatsapp-web.js: such a message is found by the id stored for it, which names the phone number: for its receipts, as
+  the `quotedMessageId` of a send, and to answer, forward, react to, vote in, pin, star, edit or delete it. Each
+  answered `404`.
+- whatsapp-web.js: the stored file of such a message is served by
+  `GET /api/sessions/:sessionId/messages/:chatId/:messageId/media` under the id it has now too. It answered `404`:
+  only the id it was stored under found the file.
+- whatsapp-web.js: the stored copy of such a message follows its acks and an edit or a deletion of it, made in WhatsApp
+  or through the API, and a reaction once the gateway knows the phone number of the lid. It kept its text and status.
+- whatsapp-web.js: a webhook delivery of such a message still waiting to go out takes an edit or a deletion of it too,
+  and waits for one the database refused. It went out with the earlier text.
+- whatsapp-web.js: `message.ack`, `poll.vote`, `message.edited` and `message.revoked` of such a message name its chat by
+  the lid, as its id does. They named the phone number, so a webhook filter or an API key for the lid missed them. One
+  for the phone number misses them while the gateway does not know that the lid belongs to it.
+- An edit kept from a database outage no longer replaces a newer edit or a deletion of its message in a webhook
+  delivery still waiting to go out.
+- A message deleted while an edit of it was still being written no longer gets a `message.edited` after its
+  `message.revoked`. It brought the deleted text back.
+- whatsapp-web.js: an edit made on the phone right after one through `POST /api/sessions/:sessionId/messages/edit` is
+  kept when the request named the message by its key id alone. The gateway stored the text of the request a second
+  time over it.
+- A plugin that keeps a copy of the messages, as a search index does, no longer keeps the old text of a message that
+  was edited or deleted while it was being stored. The change could reach the plugin before the message.
+- Dashboard: a chat opened after a reconnect loads the messages it missed also when a new one, or older ones asked for
+  before, came in first. Either counted as that load, and a new one took the retry of a failed load from an open chat.
+- Dashboard: a chat that loads what it missed during a reconnect while its reader scrolls back for older messages gets
+  both. The one asked for last took the place of the other.
+- Dashboard: a chat or channel opened while WhatsApp Web reloads its page gets the messages only WhatsApp Web holds
+  once the page is back, and one already open keeps them. A chat stayed without them, and a channel showed an error.
+- Dashboard: a chat read while a message was still being sent shows it once, with its outcome. It appeared twice, and
+  one of the two stayed pending until the thread was read again.
+- Dashboard: a chat stays where its reader is, and opens again at the message they left, when a late history or a
+  refresh changes what is above. It moved by as much, and one at the newest message no longer followed the next.
+- Dashboard: a chat cleared while its reader is further back shows the messages that come next. They stayed below the
+  fold.
+- Dashboard: a message opened from a search or an alert, and the place a chat opens again at, stay in view when the
+  contact panel opens, the window changes its size or a picture above fails to load. The chat moved away from them.
+- Dashboard: a chat opened again near its end follows the next message. It came in below the fold.
+- Dashboard: every video and voice note, in a chat and in the status tab, has a Download link under its player. The
+  player of Chrome offers no download for a file it cannot play, so such a file could not be saved.
+- Dashboard: the status tab stays at the newest post of a contact while their pictures, videos and voice notes load.
+  It was left at the oldest one.
+- Dashboard: on whatsapp-web.js a downloaded file that has no name of its own is saved with its file ending. Chrome
+  and Safari took a part of the message's id for one and added none.
+- Dashboard: messages below a voice note no longer move up in Firefox and Safari when its file has loaded.
+- Dashboard: a chat opened by its number shows what the contact answers when WhatsApp keeps the chat under their lid.
+  The answer appeared in the chat list alone.
+- Dashboard: on whatsapp-web.js a message from before WhatsApp moved its chat to the contact's lid is drawn once. It
+  showed twice, from the store and from the history.
+- whatsapp-web.js: a status is deleted also while WhatsApp Web has not loaded the statuses of the account yet, as right
+  after a start. The request answered `200`, and the status stayed.
+- whatsapp-web.js: the status backfill of `STATUS_SEED_ON_READY` is repeated when WhatsApp Web reloads its page
+  meanwhile. No status posted before the session was ready was imported then.
+- whatsapp-web.js: a chat or channel history lists the messages of one second in the order WhatsApp Web holds them.
+  WhatsApp dates a message to the second, and where the chat held more than `limit` they came out in reverse, a bot's
+  reply ahead of the question. A chat read to its start is listed by time too, where a call could stand far from its
+  place.
+- whatsapp-web.js: a chat history with `includeMedia=true` inlines the newest media first. The budget of one answer went
+  to the oldest, so in a chat with much media the newest came as `omitted`.
+- whatsapp-web.js: a WhatsApp Business message with buttons or rows under its text arrives as type `text` with that text,
+  as on Baileys. It was `unknown`, without a text or with the bytes of its picture as the text. The chat list, the
+  chat history and a reply that quotes such a message carry the text too. A row stored as `unknown` keeps that type.
+- whatsapp-web.js: a photo, video or document WhatsApp Web holds no file for keeps its caption, a location keeps the text
+  a business sent under it, and a reply to a location no longer quotes the bytes of its map picture.
+- whatsapp-web.js: the `body` of a shared product is the text it was sent with, else its title, as on Baileys. It was
+  empty for a product sent without a text.
+- whatsapp-web.js: the `body` of an order is the customer's note, else the title of the order, as on Baileys. It was
+  empty.
+- The text written with a live location, or with an invite to a group or a channel, arrives as its `body` on both
+  engines. It was missing, and whatsapp-web.js left such an invite to a channel out.
+- Baileys: a WhatsApp Business template that holds an interactive message arrives with its text and its reply buttons.
+  Its `body` was empty and it had no `buttons`.
+- Baileys: the picture, video, document or place above the text of a WhatsApp Business message arrives with it, such as
+  an invoice in a template. Only the text was reported.
+- An announcement of WhatsApp itself arrives with its picture or video, on both engines. WhatsApp keeps such a file at a
+  static address alone: whatsapp-web.js took the message for one without a file, and Baileys did not read that address.
+- Baileys: a product arrives with its picture, as on whatsapp-web.js.
+- Dashboard: a picture or a video above the text of a WhatsApp Business message, or of a product, is shown as one. It was
+  a document to download.
+- Baileys: a file in the history WhatsApp sends after linking is reported with its kind, its name and its size, also one
+  above the text of a WhatsApp Business message.
+- A location that carries no coordinates is reported without `location`. On Baileys it was a place at 0, 0.
+- Baileys: an instant photo or video, which disappears within a day, arrives as type `image` or `video` with its caption
+  and its file, as on whatsapp-web.js. It was `unknown`, with neither.
+- Baileys: a stored message that is forwarded, quoted or sent again to a device that asks for it keeps the values
+  WhatsApp picks from a fixed set. They were lost, so a photo sent again no longer said it belongs to an album.
+- Baileys: the edit of a caption reaches the recipients as the new caption. WhatsApp Web showed the photo, video or
+  document with no caption at all after it, while the API answered `200`.
+- Baileys: the `message.edited` of a caption edited through the API carries the type of the message and `hasMedia: true`,
+  as for one edited on the phone. Its `type` was `text`.
+- Plugins: a text message, a reply, an edit or a text status that a `message:sending` handler leaves without its text is
+  refused with `400`, as a text item of a bulk send is. It went out empty.
+- Dashboard: a picture that an earlier version stored as the text of a message is no longer printed as text in the chat,
+  a quote or a search result, nor is the map of a location in a search result. The chat shows the text the history has
+  for the message.
+- Dashboard: a message with neither a text nor a file to show says in the chat what kind it is, such as `[Order]`. Its
+  bubble was empty.
+- Dashboard: a quote of a message without a text, such as a photo or a voice note, reads `[Message]`. Its box was empty.
+- Dashboard: a channel without posts no longer invites to send the first message, which its pane has no field for.
+- Dashboard: in forced colours the chat list and an open chat show their scrollbar. It was painted in the page colour.
+- Plugins: the mark that keeps a `message:sent` hook from running for a message the hook itself sent no longer
+  expires after five minutes, which a raised `MEDIA_DOWNLOAD_TIMEOUT_MS` on a page that does not answer could
+  outlast.
+- Development: on a checkout with CRLF line endings, `npm run check:sdk-coverage` no longer reports query parameters
+  that are sent as missing, and `npm run check:chart` finds the setups `values.yaml` documents. Thanks
+  @Sandeepsharmawagle.
+- Dashboard: in Chrome, deleting a session, a webhook, a template or an API key that worked is no longer reported as
+  failed.
+- Dashboard: a number typed into a webhook filter and not added holds the save back, where it was left out of the
+  filter without a word, and a list of ids is no longer taken as one id.
+- Dashboard: a list is read again after a change the gateway did not answer in time, sessions, plugins, chats and groups
+  included, so a second press no longer stores a webhook twice.
+- Dashboard: a template, a plugin instance, a saved or blocked contact, and a posted or received status show up when they
+  are made while their list is still loading. They were missing until the list was read again.
+- Dashboard: the restart dialog names every container the restart stops. It could leave one out when the page was reading
+  the configuration while it was saved.
+- Dashboard: charts, statuses, channels, contacts and plugins stay on screen when a later read of them fails, under a
+  line that says so. They gave way to an error.
+- Dashboard: the Dashboard page and the templates say when a later read of them fails. With the gateway gone the page
+  went on showing `Connected`.
+- Dashboard: requests go out while the browser calls itself offline, since the gateway can be on the same machine or
+  network.
+- Dashboard: after a delete the keyboard focus stays near the deleted row.
+- Dashboard: Message Tester holds Send while the same bulk send runs. It was free as soon as the gateway had taken the
+  batch, and another press sent the whole list once more.
+- Dashboard: a running bulk send keeps its progress and its Cancel button when another send is made or a file is
+  refused.
+- Dashboard: a send in Message Tester that got no answer is retried under the same key or batch ID, unless what it sends
+  changed. A new one was used after any edit or once its session had been gone for a moment, and could reach the
+  recipient twice.
+- Dashboard: a bulk send that Message Tester repeats after a `429` keeps its batch ID. The browser can have made that
+  request twice, and another press sent the whole list once more.
+- Dashboard: a forward from a named chat goes out once in Message Tester when its answer got lost. With another group
+  picked before the next press it went out again.
+- Dashboard: a bulk send whose first answer got lost is followed in Message Tester. It was shown as failed, and another
+  press sent the whole list once more.
+- Dashboard: Message Tester keeps the chosen session while it is disconnected and holds Send. It switched to the next
+  ready account without a word.
+- Dashboard: the menu of a message no longer covers the download mark of a document or the volume of a voice note.
+- Dashboard: the emojis of a message open once the pointer stays on the smiley. They opened under a pointer that passed
+  over it, and its click sent a reaction.
+- Messages: `completedAt` of a cancelled bulk batch is set once the message that was being sent has its result. It was
+  set with the cancel, while that result could still come.
+- Dashboard: why a session was not created stays above the list when the gateway's answer leaves that open. It was gone
+  with its toast after a few seconds.
+- Dashboard: after a proxy save that got no answer, the session's proxy dialog reads what the gateway stored before it
+  takes another save, so a proxy switched on without an address is refused there instead of closing with nothing saved.
+- Dashboard: a plugin's session override cleared without an answer from the gateway no longer leaves the cleared values
+  in the form, where the next `Save override` stored them again.
+- Dashboard: uninstalling a plugin asks in a dialog of the page, as the other deletions do, and the keyboard focus moves
+  to the next plugin once the card is gone.
+- Dashboard: where a request got no answer, pages, dialogs and warnings say in the chosen language that the server cannot
+  be reached. They showed the browser's own `Failed to fetch`, or `HTTP 502`.
+- Dashboard: a webhook stored with an address that has no `http://` or `https://` can be switched off and edited without
+  correcting the address first.
+
+### Security
+
+- Baileys: a group message or a status is sent again only to somebody it went to, a member of the group, or another
+  device of the account. Whoever knew its id could ask for it and have it sent to them (GHSA-x2pr-g2wh-m7pq). In a group
+  whose members WhatsApp lists only in part, whoever knows the id is still answered.
+- Baileys: an edit or a deletion by another member of a group no longer changes a message that reaches the gateway
+  together with it, as after a reconnect. The message was reported and stored with that member's text under its
+  author's name, or not reported at all.
+- Update `ws` to 8.23.4, closing four high-severity advisories (GHSA-rx28-c24h-x234, GHSA-w7p6-25gg-jppr,
+  GHSA-25qv-j4h4-x525, GHSA-8862-65x6-997w). A WebSocket client could make the gateway hold hundreds of megabytes,
+  before its API key was checked.
+- Update `brace-expansion` to 5.1.6 and 2.1.8, and `minimatch` to 11.0.28, closing a high-severity advisory
+  (GHSA-6jwq-xf8q-xcwh) and four moderate ones (GHSA-69rp-mmxg-f33g, GHSA-x3pc-7mcg-p4r2, GHSA-p9q2-3w37-w9wr,
+  GHSA-5r2g-5pfx-4x5m).
+- Baileys: a part of the chat history is refused once it unpacks to more than 256 MB. It was unpacked without a
+  limit, so a small one could fill the gateway's memory and take every session down (GHSA-9xf3-r85r-v86j,
+  GHSA-mxpf-29q3-gxf6).
+- Update `music-metadata` to 13.7.0, closing five moderate advisories (GHSA-3qqr-2q49-cv3f, GHSA-p977-rhcm-w8mg,
+  GHSA-6fmh-662p-w6f5, GHSA-x53g-p3f6-2cwc, GHSA-5pwx-m48f-hw27). A crafted audio file could fill the memory of the
+  process that reads its duration.
+- Dashboard: update `i18next` to 27.2.17, closing two moderate advisories (GHSA-w4q2-6pcp-m7vr, GHSA-5xg9-f724-hv46).
+
+### Documentation
+
+- Troubleshooting (`docs/12`): how to reach WhatsApp from the container on a network that carries only IPv6. Thanks
+  @Decipher369.
+
+### Dependencies
+
+- Update `@aws-sdk/client-s3` to 3.1197.0, the Bull Board packages to 9.15.1, the NestJS packages to 11.2.15 and
+  `bullmq` to 6.9.1 in the gateway.
+- Update `@tanstack/react-table` to 9.3.8, `lucide-react` to 1.96.0 and `react-i18next` to 18.0.5 in the dashboard.
+- Update `vite` to 8.4.6 and `@vitejs/plugin-react` to 6.4.0 in the dashboard, `typescript-eslint` to 8.77.0 and
+  `globals` to 17.15.1 in both, `phpstan` to 2.4.1 in the PHP SDK and `maven-source-plugin` to 3.5.0 in the Java SDK.
+  These are used for development and builds only.
+
+## [0.42.0] - 2026-12-25
+
+### Upgrade notes (behavior changes)
+
+- API: many calls that WhatsApp refused, rate-limited or failed answered `200` or `201`. They answer `403`, `500` or
+  `503` now, and Fixed lists each case. A client or workflow that took every answer for a success has to handle them.
+- whatsapp-web.js: `POST /groups` makes a group in which every member may send messages and edit its info. To keep a
+  new group closed, send `announce` and `locked` as `true` to `PUT /groups/:groupId/settings` after creating it.
+- Baileys: an edit, a deletion for everyone, a reaction, a pin, the deletion of a status and a member label can take
+  up to 30 seconds to answer, so raise a client's request timeout above the SDKs' 30 s default.
+- Baileys: the results of a member change and of answered join requests name each person by the id the request gave,
+  where earlier versions gave the LID. `participantsCount` of a new group counts only the members that WhatsApp added.
+- whatsapp-web.js: `GET /groups` lists a community's own group, as Baileys does, and no longer a group that no longer
+  exists on WhatsApp. A workflow that addresses every listed group gets one more id per community: the one that the
+  `linkedParentJID` of its groups names.
+- whatsapp-web.js: a status post that carries `recipients` answers `501` and posts nothing, where earlier versions
+  ignored the list and posted to the account's whole status-privacy audience. Baileys requires `recipients`, so send
+  them only to a session that runs Baileys.
+- `BIND_HOST` is now read by the gateway itself, which listens on that address. Outside Docker, a value left in the
+  environment or in `.env` takes effect: `0.0.0.0` serves IPv4 only, and a value that is not an IP address stops the
+  boot.
+- Do not hand `BIND_HOST` to a container (`--env-file`, the Helm chart's `env`): a published port does not reach an
+  app that listens on `127.0.0.1`. The compose files do not pass it in.
+
+### Added
+
+- `BIND_HOST` sets the IP address the gateway listens on when it runs outside Docker, for example `127.0.0.1` behind a
+  reverse proxy on the same machine. Until now only the dev compose file read it. Unset, the gateway still listens on
+  every interface. A value that is not an IP address stops the boot. Thanks @fariskaya.
+- With `BASE_URL` unset, the startup banner and `general.apiBaseUrl` of `GET /settings` name the `BIND_HOST` address
+  instead of `localhost`, which may not reach a gateway that listens on one address.
+
+### Changed
+
+- On Baileys, an edit, a deletion for everyone, a reaction, a pin, the deletion of a status and a member label wait for
+  WhatsApp's answer, for up to 30 seconds. They answer `403` when WhatsApp refuses the change, and `503` when it
+  rate-limits it, fails or does not answer. They answered `200` as soon as the request was written. A client that gives
+  up after 30 seconds, as the SDKs do by default, never sees the `503` of an answer that did not come.
+- whatsapp-web.js: a new group lets every member send messages and edit its info, as on Baileys. The library asks
+  WhatsApp for the opposite, so in groups that earlier versions created only admins can do either, until
+  `PUT /groups/:groupId/settings` opens them.
+- whatsapp-web.js: a status post that carries `recipients` answers `501` and posts nothing. The list was ignored, and
+  the status went to the account's whole status-privacy audience. Leave `recipients` out on that engine.
+
+### Fixed
+
+- whatsapp-web.js: forwarding a message, creating a call link, changing the profile name and deleting a status no longer
+  answer `500` on the current WhatsApp Web build, which defines what they call only once a certain screen has loaded.
+  The gateway loads it first; a load that fails is a `503`, and a build without the function a `501`, with nothing sent.
+- whatsapp-web.js: the `statusId` that posting a status answers names that status, so deleting by it works. The ids that
+  earlier versions answered name none: deleting by one of those still answers `200` and deletes nothing.
+- whatsapp-web.js: deleting a status posted before the session was linked reaches the account's whole status audience,
+  as it is set at the deletion. It reached only the contacts who had viewed the status.
+- whatsapp-web.js: deleting a status answers `503` when WhatsApp Web reports that the deletion failed. It answered
+  `200`.
+- whatsapp-web.js: a status that WhatsApp Web could not post answers `500` with the name `StatusNotPosted`. It answered
+  `201`.
+- whatsapp-web.js: deleting or starring a message answers `403` when WhatsApp Web does not allow it, and `503` when it
+  failed. Both answered `200`.
+- whatsapp-web.js: several deletions, or several stars, sent to one chat together all take place. WhatsApp Web carried
+  out the first and dropped the others, and every one answered `200`.
+- whatsapp-web.js: an edit that WhatsApp Web could not send answers `503`, or `403` when the message had become too old.
+  It answered `200`.
+- whatsapp-web.js: such an edit is no longer stored, nor sent to webhooks and plugins, until a repeat of it is sent.
+- whatsapp-web.js: a forward that failed answers `500` with the name `ForwardFailed`, and the same `Idempotency-Key` can
+  be used again. It answered `201` with an empty `messageId`.
+- whatsapp-web.js: a text, a template or a poll that WhatsApp refuses in a channel answers `403`, and `503` after a rate
+  limit, a timeout or a server error. It answered `201`, with nothing published.
+- whatsapp-web.js: a reaction to a channel post and a vote in a channel poll answer `403` or `503` when they were not
+  sent. They answered `200`.
+- whatsapp-web.js: for a phone number the session has no chat with, such as one that is not on WhatsApp, the chat
+  history and the chat labels are empty and the message routes answer `404`. All of them answered `500`.
+- whatsapp-web.js: archiving, pinning and marking a chat unread answer once WhatsApp Web has stored the change. An
+  opposite change made right after it was dropped, and answered as done.
+- whatsapp-web.js: label changes made to one chat in quick succession no longer undo each other, and one that was not
+  stored answers `503`.
+- Leaving a group answers `403` when WhatsApp refuses it, and on whatsapp-web.js `503` after a rate limit or a server
+  error. It answered `200`.
+- whatsapp-web.js: creating a group answers `403` when WhatsApp refuses it and `503` when it rate-limits it, and the
+  same `Idempotency-Key` can be used again. Both answered `500` and kept the key.
+- On Baileys, `participantsCount` of a new group leaves out the participants that WhatsApp did not add.
+- whatsapp-web.js: removing, promoting and demoting members report what WhatsApp answered for each of them. One that it
+  refused was reported as done.
+- whatsapp-web.js: adding several members asks WhatsApp once for all of them. It asked for one at a time, and WhatsApp
+  refuses requests that closely follow each other, so only the first members were added. Join requests are answered in
+  one request too.
+- whatsapp-web.js: adding members answers `503` when WhatsApp rate-limits the request, and names the code of one that
+  WhatsApp refuses. Both answered `403`, with a `400` for each person.
+- whatsapp-web.js: an account that is not an admin can add members to a group that lets every member add. It was refused
+  with `403`.
+- whatsapp-web.js: a participant given as `<lid>@lid` goes into a new group by the phone number behind it. The LID was
+  sent as if it were the number. One whose number the session does not know, or whose number WhatsApp Web or WhatsApp
+  names another LID for, is left out of a new group, and is a `400` of their own in an add, which failed as a whole
+  with `500`. An add that names only such people answers `403`.
+- On Baileys, a participant given as `<lid>@lid` is added, and goes into a new group, by the phone number WhatsApp
+  reported for it. WhatsApp refuses an add that names a LID alone, so nobody was added and the answer was `403`. One
+  whose number WhatsApp has not reported, or has reported for another LID too, is a `400` of their own in an add, and an
+  add that names only such people still answers `403`.
+- On Baileys, the results of a member change and of answered join requests name each person by the id the request gave.
+  They gave the LID WhatsApp uses for the person, and an empty `id` with a `403` for a number that is not on WhatsApp,
+  which is a `404` now.
+- An account that is not an admin and adds people to a group that approves who joins gets `200`, with a `421` for each
+  person WhatsApp made a join request for. On Baileys it got `403`, although the requests were made.
+- whatsapp-web.js: approving and rejecting join requests report every person, each with a `status`. A failure half way
+  hid the ones that had gone through.
+- On Baileys, approving and rejecting join requests answer a `404` for each person who has no request pending, and deal
+  with the others. WhatsApp can refuse the whole request for one such person, which was a `500`.
+- whatsapp-web.js: creating a channel answers `500` after a rate limit, a timeout or a server error, because the channel
+  may exist, and `403` when WhatsApp refuses it. The first could be a `403` and the second a `500`.
+- whatsapp-web.js: a channel that WhatsApp created without answering its invite link is reported as created. It was a
+  `500`.
+- whatsapp-web.js: a profile picture lookup that WhatsApp rate-limits or fails answers `503`. It answered `url: null`,
+  as for a contact without a picture.
+- On Baileys, a message change that WhatsApp refuses is no longer stored, nor sent to webhooks and plugins.
+- On Baileys, an edit of a forwarded message, or of one sent more than 20 minutes ago, answers `403`, as on
+  whatsapp-web.js. Recipients drop such an edit, so only the stored text changed.
+- On Baileys, a deletion for everyone of a message sent more than 2.5 days ago deletes it for this account alone, as on
+  whatsapp-web.js. Recipients ignore one that late.
+- On Baileys, marking a chat read with `messageIds` that are all the account's own messages answers `success: false`.
+  WhatsApp is told nothing about those.
+- whatsapp-web.js: the group list holds a community's own group, as on Baileys. It was left out unless the account
+  administers the community.
+- whatsapp-web.js: a group that no longer exists on WhatsApp is no longer listed.
+- whatsapp-web.js: `isReadOnly` of a group is `true` once the group no longer exists on WhatsApp or the account has
+  left it. It was `false` unless the group was announce-only.
+- whatsapp-web.js: the media of a channel post is fetched as channel media. It was fetched as chat media, which
+  WhatsApp Web refuses for a post that has no media key.
+- Swagger "Try it out" fills in a request body that passes the route's validation. On many routes, such as the actions
+  on a message, `POST /sessions` and a status image, video or voice, the body was refused with `400`, or held the word
+  `string` as a value.
+- Swagger "Try it out" fills in one field on the routes that update a group's settings, a session's config, an
+  autoreply rule, a template or a plugin instance. The body held every field, so sending it as it stood rewrote the
+  whole record.
+
+### Documentation
+
+- `POST /calls/link`: the API schema and docs/06 name the `503` that Baileys answers when WhatsApp rate-limits the
+  request, and say that a start in the past or more than a year ahead gets no link and answers `403`.
+- whatsapp-web.js: the API schema and docs/06 say that a reply and a forward answer `503` when the lookup of the message
+  is not answered in time, and `PUT /profile/name` when the page dies during the change.
+- Pinning a message: the API schema, docs/06, docs/18 and the SDK comments say that a group may let only its admins pin.
+  They said that every group does.
+
 ## [0.41.5] - 2026-12-23
 
 ### Fixed

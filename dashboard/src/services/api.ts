@@ -32,7 +32,7 @@ if (API_ORIGIN) warnIfInsecureHttpUrl(API_ORIGIN, 'VITE_API_URL');
 // =============================================================================
 
 /**
- * The four tunable keys, as the gateway resolves them — not the raw stored column, which the API
+ * The seven tunable keys, as the gateway resolves them — not the raw stored column, which the API
  * never returns. `maxReconnectAttempts` is null when reconnects are unlimited, which is the default
  * and which no number in the accepted 0-20 range can express.
  */
@@ -42,6 +42,8 @@ export interface SessionConfig {
   reconnectBaseDelay: number;
   linkPreview: boolean | null;
   quietHours: { start: number; end: number; timeZone?: string } | false | null;
+  minGapMs: number | null;
+  maxPerHour: number | null;
 }
 
 export type SessionProxyType = 'http' | 'https' | 'socks4' | 'socks5';
@@ -347,6 +349,7 @@ export interface Chat {
   lastMessage?: string;
   lastActivity?: ChatActivityPreview;
   lastMessageType?: MessageType;
+  lastMessageFromMe?: boolean;
   archived: boolean;
   pinned: boolean;
   muted: boolean;
@@ -434,6 +437,8 @@ export interface ChatMessage {
     album?: { id: string; index?: number };
     /** On a copy sent beside a photo or video: the id of the message it copies. */
     hdCopyOf?: string;
+    /** WhatsApp marks the message as written by a business's AI agent. */
+    isAiGenerated?: boolean;
     /** The Click-to-WhatsApp ad a message was sent from (Baileys), as its sender's client reported it. */
     adReferral?: {
       sourceType?: string;
@@ -457,6 +462,16 @@ export interface ChatMessage {
   };
 }
 
+/** The stored file of a message, as `sessionApi.storeMessageMedia` answers it. */
+export interface StoreMessageMediaResponse {
+  mimetype: string;
+  /** Left out when the storage of a file stored already does not tell it. */
+  sizeBytes?: number;
+  filename?: string;
+  /** Fetched from WhatsApp for this answer, or stored already. */
+  fetched: boolean;
+}
+
 // Live WhatsApp message from the engine history endpoint (not a persisted DB row): it carries `fromMe`
 // instead of `direction`/`status`. Used to backfill a chat thread the gateway never captured live.
 export interface EngineHistoryMessage {
@@ -478,6 +493,8 @@ export interface EngineHistoryMessage {
   isForwarded?: boolean;
   /** How many times the message has been forwarded. Set with `isForwarded`. */
   forwardingScore?: number;
+  /** True when WhatsApp marks the message as written by a business's AI agent. Absent otherwise. */
+  isAiGenerated?: boolean;
   /** Sender in a group: `from` is the group JID, so this participant WID is the real poster. */
   author?: string;
   mentionedIds?: string[];
@@ -713,7 +730,8 @@ export interface BatchMessageResult {
   chatId: string;
   status: 'pending' | 'sent' | 'failed' | 'cancelled';
   messageId?: string;
-  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number };
+  /** `outcomeUnknown` marks a failure after which the message may have reached the recipient all the same. */
+  error?: { code: string; message: string; reason?: string; retryAfterSeconds?: number; outcomeUnknown?: boolean };
   sentAt?: string;
 }
 
@@ -762,7 +780,17 @@ export interface InfraStatus {
   // whether or not the service uses it, beside this instance's own built-in flag (the environment's first, else the
   // saved one); false for one Docker Compose created and with that flag not true, absent while Docker is unreachable,
   // and from an older gateway.
-  database: { connected: boolean; type: string; host: string; builtIn: boolean; running?: boolean };
+  database: {
+    connected: boolean;
+    type: string;
+    host: string;
+    builtIn: boolean;
+    running?: boolean;
+    // On disk, a SQLite write-ahead log included; absent when it could not be read, and from an older gateway.
+    sizeBytes?: number;
+    // SQLite only: free space a file from an older release keeps for new rows; absent when there is little of it.
+    reclaimableBytes?: number;
+  };
   redis: { enabled: boolean; connected: boolean; host: string; port: number; builtIn: boolean; running?: boolean };
   queue: {
     enabled: boolean;
@@ -960,10 +988,13 @@ async function handleErrorResponse<T>(response: Response, sentActorId: string | 
   const err = new Error(error.message || `HTTP ${response.status}`) as Error & {
     status?: number;
     code?: string;
+    setting?: string;
     retryAfterSeconds?: number;
   };
   err.status = response.status;
   if (typeof error.code === 'string') err.code = error.code;
+  // The gateway setting a REFUSED_BY_SETTING refusal names.
+  if (typeof error.setting === 'string') err.setting = error.setting;
   // Retry-After in seconds (an HTTP date is ignored): the media loaders wait at least that long before retrying a 503.
   const retryAfter = Number(response.headers.get('Retry-After') ?? Number.NaN);
   if (retryAfter >= 0) err.retryAfterSeconds = retryAfter;
@@ -1017,11 +1048,13 @@ async function fetchWithin(
     settled();
     throw error;
   }
-  // Bodiless responses (204/205/304) have nothing left for the caller's abort to stop.
-  if (!response.body) {
-    if (response.status === 204 || response.status === 205 || response.status === 304) settled();
+  // Bodiless responses (204/205/304) have nothing left for the caller's abort to stop. Told by their status: Chrome
+  // gives a 204 an empty stream for a body, which the Response below would refuse to hold.
+  if (response.status === 204 || response.status === 205 || response.status === 304) {
+    settled();
     return response;
   }
+  if (!response.body) return response;
   // Keep custom response readers intact when a caller/double overrides json/text/blob directly.
   if (Object.hasOwn(response, 'json') || Object.hasOwn(response, 'text') || Object.hasOwn(response, 'blob')) {
     return response;
@@ -1456,9 +1489,9 @@ export const sessionApi = {
   // these with engine history, so paging by the merged length would skip DB rows. `total` is not
   // read to decide whether an older page exists: a page short of `limit` is; a chat with live
   // traffic keeps growing `total` after the fact, so comparing rows-held against it stops early.
-  getChatMessages: (id: string, chatId: string, limit = 100, offset = 0) =>
+  getChatMessages: (id: string, chatId: string, limit = 100, offset = 0, inlineMedia = true) =>
     request<{ messages: ChatMessage[]; total: number }>(
-      `/sessions/${enc(id)}/messages?chatId=${enc(chatId)}&limit=${limit}&offset=${offset}`,
+      `/sessions/${enc(id)}/messages?chatId=${enc(chatId)}&limit=${limit}&offset=${offset}${inlineMedia ? '' : '&inlineMedia=false'}`,
     ),
   // Live history straight from WhatsApp (bypasses the DB): backfills a thread the gateway never
   // captured, e.g. a freshly paired session whose persisted store is still empty.
@@ -1480,6 +1513,13 @@ export const sessionApi = {
     signal?: AbortSignal,
     timeoutMs = LONG_REQUEST_TIMEOUT_MS,
   ) => requestBlob(`/sessions/${enc(id)}/messages/${enc(chatId)}/${enc(messageId)}/media`, signal, timeoutMs),
+  // Has the gateway fetch a file it does not hold from WhatsApp and store it with its message, for getMessageMediaBlob
+  // to read. Answers once the download has ended, which can wait for the phone to upload an expired file again.
+  storeMessageMedia: (id: string, chatId: string, messageId: string) =>
+    request<StoreMessageMediaResponse>(`/sessions/${enc(id)}/messages/${enc(chatId)}/${enc(messageId)}/media`, {
+      method: 'POST',
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
   getSubscribedChannels: (id: string) => request<Channel[]>(`/sessions/${enc(id)}/channels`),
   getChannelMessages: (id: string, channelId: string, limit = 50) =>
     request<ChannelMessage[]>(`/sessions/${enc(id)}/channels/${enc(channelId)}/messages?limit=${limit}`),
@@ -1826,6 +1866,12 @@ export const healthApi = {
 
 export const infraApi = {
   getStatus: () => request<InfraStatus>('/infra/status'),
+  // The gateway walks every stored file before it answers.
+  getStorageFileCount: () =>
+    request<{ storageType: 'local' | 's3'; count: number; sizeBytes: number; sizeMB: string }>(
+      '/infra/storage/files/count',
+      { timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+    ),
   getUpdateCheck: () => request<UpdateCheck>('/infra/update-check'),
   getConfig: () => request<SavedConfig>('/infra/config'),
   saveConfig: (config: SaveConfigPayload) =>
@@ -2145,4 +2191,49 @@ export interface MessageStats {
 export const statsApi = {
   getOverview: () => request<OverviewStats>('/stats/overview'),
   getMessages: (period: StatsPeriod) => request<MessageStats>(`/stats/messages?period=${enc(period)}`),
+};
+
+// =============================================================================
+// Automation Rules (Auto-Reply) API
+// =============================================================================
+
+export interface AutomationRule {
+  id: string;
+  sessionId: string;
+  name: string;
+  enabled: boolean;
+  /** The webhook filter shape. Null, or no condition in it, matches every incoming message. */
+  conditions: WebhookFilters | null;
+  replyText: string;
+  /** How long the rule stays quiet in a chat after it replied there; 0 turns that off. */
+  cooldownSeconds: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutomationRulePayload {
+  name: string;
+  replyText: string;
+  conditions?: WebhookFilters | null;
+  /** Left out, a create takes the gateway's default (60) and an update keeps the stored value. */
+  cooldownSeconds?: number;
+  enabled?: boolean;
+}
+
+export const automationApi = {
+  list: (sessionId: string) => request<AutomationRule[]>(`/sessions/${enc(sessionId)}/automation-rules`),
+  create: (sessionId: string, data: AutomationRulePayload) =>
+    request<AutomationRule>(`/sessions/${enc(sessionId)}/automation-rules`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+  update: (sessionId: string, ruleId: string, data: Partial<AutomationRulePayload>) =>
+    request<AutomationRule>(`/sessions/${enc(sessionId)}/automation-rules/${enc(ruleId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    }),
+  remove: (sessionId: string, ruleId: string) =>
+    request<void>(`/sessions/${enc(sessionId)}/automation-rules/${enc(ruleId)}`, {
+      method: 'DELETE',
+    }),
 };

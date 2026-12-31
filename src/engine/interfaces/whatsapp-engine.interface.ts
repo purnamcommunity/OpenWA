@@ -171,6 +171,13 @@ export interface IncomingMessage {
   isForwarded?: boolean;
   /** How many times the message has been forwarded; WhatsApp flags a widely forwarded one at 5 or more. Set with `isForwarded`. */
   forwardingScore?: number;
+  /**
+   * True when WhatsApp marks the message as written by the AI agent of a WhatsApp Business account (Meta's Business AI),
+   * which its apps label "AI". On an own message it is the account's own agent; on Baileys that is not known when the
+   * recipient runs one too. Absent (never `false`) otherwise, which does not say that a person wrote it: WhatsApp does not
+   * label another company's automation, for example.
+   */
+  isAiGenerated?: boolean;
   /** Set for `call` (call_log) messages: video vs voice, and whether an incoming call went unanswered. */
   call?: {
     video: boolean;
@@ -261,6 +268,13 @@ export interface IncomingMessage {
    * Usually only the first message of the conversation carries it. Baileys only.
    */
   adReferral?: AdReferral;
+  /**
+   * On an own message a history sync brought, how far its delivery had come by then. A live message carries none: its
+   * delivery is reported by `onMessageAck`.
+   */
+  deliveryStatus?: DeliveryStatus;
+  /** Set on a message a history sync brought already edited: `body` is its latest text, the first is not known. */
+  edited?: true;
   media?: {
     mimetype: string;
     filename?: string;
@@ -385,20 +399,10 @@ export interface GroupParticipant {
 }
 
 /**
- * Outcome of a group membership write (add/remove/promote/demote) for ONE participant. Engines
- * that report per-participant results map them verbatim (whatsapp-web.js `addParticipants` resolves
- * a `{[participantId]: {code, message}}` object; Baileys `groupParticipantsUpdate` resolves a
- * `[{status, jid}]` array).
- *
- * whatsapp-web.js remove/promote/demote confirm only the batch, but an install-time patch
- * (`scripts/patch-wwebjs-participant-arity.js`) makes the page report which requested ids resolved
- * to actual members, so those entries are per-participant too: an id the page dropped is reported
- * `404` rather than confirmed. On a tree where that patch was not applied the marker is absent and
- * the adapter falls back to one batch-confirmed entry per requested participant, which is all the
- * library reports there.
- *
- * `status` is the engine's own code when it reported one (e.g. 200 ok, 403 invite-only/not-admin,
- * 404 not registered or not a member, 409 already a member).
+ * Outcome of a group membership write (add/remove/promote/demote, or an answered join request) for ONE participant,
+ * as WhatsApp gave it: both engines get one code per person. `status` is that code (e.g. 200 ok, 403
+ * invite-only/not-admin, 404 not registered or not a member, 409 already a member), and is absent when WhatsApp did not
+ * say what became of the person, which is no success.
  */
 export interface ParticipantOperationResult {
   /** Neutral participant id the outcome belongs to. */
@@ -661,8 +665,8 @@ export interface Status {
 export interface StatusPostOptions {
   /**
    * Neutral JIDs (@c.us / @lid) permitted to see the status. Maps to Baileys statusJidList.
-   * REQUIRED on the Baileys engine (it rejects an absent/empty list with a 400); ignored by
-   * whatsapp-web.js, which broadcasts to the account's status-privacy audience.
+   * REQUIRED on the Baileys engine (it rejects an absent/empty list with a 400). whatsapp-web.js can only
+   * post to the account's status-privacy audience, and refuses a list that names anybody with a 501.
    */
   recipients?: string[];
   /** Hex background colour (#RRGGBB). Honoured on text statuses by both engines, and on voice statuses by Baileys. */
@@ -801,6 +805,11 @@ export interface ChatSummary {
   lastMessage?: string;
   /** Engine-neutral type of the last message, when available. */
   lastMessageType?: MessageType;
+  /**
+   * Whether this account sent the message `lastMessage` was built from, on any of its devices. Absent when the chat
+   * has no such message or the engine cannot read its direction: unknown, not `false`.
+   */
+  lastMessageFromMe?: boolean;
   /** Archived state, as set via `POST /sessions/{sessionId}/chats/archive`. */
   archived: boolean;
   /** Pinned state, as set via `POST /sessions/{sessionId}/chats/pin`. */
@@ -964,7 +973,7 @@ export interface PollVoteEvent {
   pollMessageId: string;
   /** Neutral id of the chat the poll was posted in. */
   chatId: string;
-  /** Neutral id of the voter (the account itself when it voted from its phone). */
+  /** Neutral id of the voter (the account itself for a vote of its own). */
   voterId: string;
   /**
    * The option texts now selected, capped to 32 options of 1024 characters like poll creation options
@@ -1276,9 +1285,10 @@ export interface EngineEventCallbacks {
    * delivery signal to the neutral `DeliveryStatus`, so consumers never see engine-specific codes.
    * `chatId` is the conversation the acked message belongs to, canonicalized the same way the
    * inbound mappers canonicalize `IncomingMessage.chatId`; undefined when the engine's update
-   * carries no chat, and the emitted payload then omits the field rather than guess.
+   * carries no chat, and the emitted payload then omits the field rather than guess. `earlierChatId` is the chat of a
+   * message from before WhatsApp moved it, whose row can be stored under it (see `earlierChatOf`).
    */
-  onMessageAck?: (messageId: string, status: DeliveryStatus, chatId?: string) => void;
+  onMessageAck?: (messageId: string, status: DeliveryStatus, chatId?: string, earlierChatId?: string) => void;
   /**
    * Fired once per recipient as each one receives, reads or plays a message the account sent to a
    * group or status. Baileys only: whatsapp-web.js has no per-participant receipt event.
@@ -1319,6 +1329,11 @@ export interface EngineEventCallbacks {
    * Baileys only.
    */
   isChangeKept?: (targetId: string) => boolean;
+  /**
+   * Whether the session keeps message `messageId` itself, not only a change of it (see onInboundUnreadable): a delete of
+   * it is kept behind it as well, so the message handed back later does not outlive its delete. Baileys only.
+   */
+  isMessageKept?: (messageId: string) => boolean;
   /**
    * Fired when the engine's copy of a message (the one a later edit, reaction, poll vote or RSVP of it is read with)
    * could not be written because the database could not answer: `raw` is that copy, for the session to keep and hand
@@ -1687,6 +1702,8 @@ export interface MessageOperationsCapability {
    * that keys the message by the id it was given (Baileys) reports no `id`. `engineChatId` is the chat the deleted
    * message is stored under, as {@link MessageResult.engineChatId} says for an edit. An engine plugin written before
    * these fields may still resolve the id alone, as a string.
+   *
+   * A message that WhatsApp lets nobody delete for everyone any more is deleted for this account alone.
    */
   deleteMessage(
     chatId: string,
@@ -1695,8 +1712,9 @@ export interface MessageOperationsCapability {
   ): Promise<{ id?: string; engineChatId?: string } | string | void>;
 
   /**
-   * Edit the body of a text message. Only the account's OWN messages can be edited; engines reject
-   * non-text or foreign messages at their own layer — the engine's error is surfaced as-is.
+   * Edit the body of a text message. Only the account's OWN messages can be edited, not a forwarded one, and only
+   * for 20 minutes (30 days for a channel post): WhatsApp acknowledges a later edit, but recipients drop it. Engines
+   * reject such a message at their own layer — the engine's error is surfaced as-is.
    *
    * `mentions` re-applies participant tags to the new body. An edit REPLACES the message content, so
    * omitting it drops whatever tags the original carried rather than preserving them.
@@ -1718,6 +1736,11 @@ export interface MessageOperationsCapability {
    *
    * A poll whose options include duplicate texts will select ALL matching options; WhatsApp permits
    * duplicates, and the name is the only handle available.
+   *
+   * A text the poll does not offer is left out, and a request that matches none is refused: the empty
+   * selection it comes to would clear the vote. So is a vote in a chat or a group on a poll that has ended.
+   * Baileys votes in one-to-one chats and groups only, and refuses more options than the poll lets a voter
+   * select.
    */
   votePoll(chatId: string, pollMessageId: string, options: string[]): Promise<void>;
 
@@ -1749,13 +1772,28 @@ export interface MessageOperationsCapability {
   /**
    * Pin a message in its chat for a bounded window. WhatsApp only recognises three durations —
    * 86400 (24h), 604800 (7d), 2592000 (30d) — so `durationSeconds` must be one of those; it is
-   * required rather than defaulted here so neither adapter has to invent a value. In a group only
-   * admins may pin; the engines surface their own refusal.
+   * required rather than defaulted here so neither adapter has to invent a value. A group may let only
+   * its admins pin; the engines surface their own refusal.
    */
   pinMessage(chatId: string, messageId: string, durationSeconds: number): Promise<void>;
 
   /** Remove a message's pin. Unpinning takes no duration — an existing pin's window is irrelevant. */
   unpinMessage(chatId: string, messageId: string): Promise<void>;
+}
+
+/** The file of a message, as the engine read it from WhatsApp. */
+export interface MessageMediaFile {
+  mimetype: string;
+  filename?: string;
+  /** base64 */
+  data: string;
+}
+
+/** A message that has a file, with the way to fetch it (see {@link ChatHistoryCapability.findMessageMedia}). */
+export interface FoundMessageMedia {
+  /** The message as a live one is handed over, in the engine's own form of the chat id. Its `media` holds no bytes. */
+  message: IncomingMessage;
+  download(): Promise<MessageMediaFile>;
 }
 
 /**
@@ -1769,8 +1807,8 @@ export interface ChatHistoryCapability {
    * `includeMedia` downloads blobs, an optional `mediaMaxBytes` tightens the declared-size pre-gate
    * below the global MEDIA_DOWNLOAD_MAX_BYTES —
    * the status seed uses it to skip downloads the store would discard as over-cap anyway.
-   * Inlined media is additionally bounded in aggregate (CHAT_HISTORY_MEDIA_BUDGET_BYTES), spent in
-   * that same order: once the running base64 total crosses the budget, the newer media messages
+   * Inlined media is additionally bounded in aggregate (CHAT_HISTORY_MEDIA_BUDGET_BYTES), spent on the
+   * newest messages first: once the running base64 total crosses the budget, the older media messages
    * carry the `omitted` marker instead of a download. An optional `signal` (e.g. client disconnect)
    * stops the read loop early; the messages collected so far are returned.
    */
@@ -1781,6 +1819,17 @@ export interface ChatHistoryCapability {
     mediaMaxBytes?: number,
     signal?: AbortSignal,
   ): Promise<IncomingMessage[]>;
+
+  /**
+   * Find one message of a chat by its id, for its file. Nothing is downloaded before `download` is called, so that the
+   * caller can store the row of the message first, or refuse a message whose file it would not keep.
+   *
+   * Whatever keeps the file from coming is an error, never an `omitted` marker: no such message in the chat, or one
+   * deleted for everyone ({@link MessageNotFoundError}), a message that has no file (400), a file WhatsApp no longer has
+   * ({@link MessageMediaGoneError}), one over MEDIA_DOWNLOAD_MAX_BYTES (413), and a download that failed or passed
+   * MEDIA_DOWNLOAD_TIMEOUT_MS (503), which can be asked for again.
+   */
+  findMessageMedia(chatId: string, messageId: string): Promise<FoundMessageMedia>;
 }
 
 /**
@@ -1857,6 +1906,10 @@ export interface GroupCapability {
 
   getGroupInfo(groupId: string): Promise<GroupInfo | null>;
 
+  /**
+   * Create a group that every member may write to and edit the info of. `participantsCount` counts the members WhatsApp
+   * put into it, so a participant it did not add is left out.
+   */
   createGroup(name: string, participants: string[]): Promise<Group>;
 
   /**
@@ -1922,8 +1975,8 @@ export interface GroupCapability {
 
   /**
    * Set this account's own member label in the group (the per-group tag shown beside its name); an empty
-   * string clears it. Resolves once the label message is handed to WhatsApp: it travels as a group
-   * protocol message with no per-request confirmation, and group metadata does not carry the label back.
+   * string clears it. Resolves once WhatsApp accepted the label message, a protocol message to the group;
+   * group metadata does not carry the label back.
    */
   setGroupMemberLabel(groupId: string, label: string): Promise<void>;
 
@@ -2175,9 +2228,10 @@ export interface StoredChatMessage {
  * Reads the newest stored message of the chat a write is for, across the chat's id forms, among the rows
  * of the account the engine is linked to. Engines call it only when they know no message of the chat
  * themselves, so a lookup costs nothing when it is not needed; it resolves null when the gateway stored
- * none.
+ * none. The one `sendSeen` is handed answers the newest received message, which a receipt names, and asked for
+ * `whoever` sent it the newest of all, which a change of the chat is keyed to.
  */
-export type StoredChatMessageLookup = () => Promise<StoredChatMessage | null>;
+export type StoredChatMessageLookup = (whoever?: boolean) => Promise<StoredChatMessage | null>;
 
 /**
  * Chat-list management: enumeration and per-chat flags (seen, unread, archive, pin, mute,
@@ -2203,7 +2257,8 @@ export interface ChatCapability {
    * Once a receipt that names the chat's newest received message is out, Baileys resets the unread count
    * it lists the chat with, and undoes an unread mark set by hand. The answer reports the receipt alone: a
    * mark WhatsApp refuses or does not confirm is logged, and a chat with no message to key the write to
-   * keeps its mark without a log line.
+   * keeps its mark without a log line. For a chat that has received none there is no receipt, and the answer
+   * tells whether its mark was undone.
    */
   sendSeen(
     chatId: string,
@@ -2213,7 +2268,8 @@ export interface ChatCapability {
   ): Promise<boolean>;
 
   /**
-   * Resolves false when the engine cannot act. On Baileys an archived chat needs a known message to
+   * Resolves false when the engine cannot act, and on whatsapp-web.js when the chat is not marked once the
+   * change is over. On Baileys an archived chat needs a known message to
    * key the mark to; a chat that is not archived is marked without one if the session knows it.
    */
   markUnread(chatId: string, stored?: StoredChatMessageLookup): Promise<boolean>;
@@ -2228,6 +2284,7 @@ export interface ChatCapability {
    * Archive or unarchive a chat. Baileys keys the change to a known message of the chat and sends it
    * without one when none is known, which WhatsApp applies as well, but only for a chat the session
    * knows (a chat record, a persisted state row or a stored message); otherwise it resolves false.
+   * whatsapp-web.js answers whether the chat is as asked once the change is over.
    */
   archiveChat(chatId: string, archive: boolean, stored?: StoredChatMessageLookup): Promise<boolean>;
 
@@ -2235,9 +2292,9 @@ export interface ChatCapability {
    * Pin or unpin a chat at the top of the chat list. Chat-level — distinct from `pinMessage`, which
    * pins a message inside a chat.
    *
-   * Resolves false only when the engine DECLINED, and only one direction can: WhatsApp allows at
-   * most three pinned chats, and whatsapp-web.js reports the refusal rather than silently dropping
-   * it. Unpinning always resolves true, and Baileys always resolves true in both directions — it
+   * Resolves false when the chat is not as asked: WhatsApp allows at most three pinned chats, and
+   * whatsapp-web.js reports that refusal rather than silently dropping it, and answers whether the chat is
+   * as asked once the change is over. Baileys always resolves true in both directions — it
    * writes an app-state patch and WhatsApp reports nothing back, so it cannot see the cap. Unlike
    * archiveChat the patch carries no `lastMessages`, so a chat with no known history pins fine.
    */
@@ -2277,7 +2334,8 @@ export interface ChatCapability {
 export interface PresenceCapability {
   /**
    * Send a typing/recording presence indicator to a chat, or clear it (`paused`).
-   * Engine-agnostic and best-effort: engines without a presence concept should no-op.
+   * Engine-agnostic and best-effort: engines without a presence concept should no-op. An id the engine refuses a
+   * send to as malformed is refused here as well, which lets a send skip the typing it simulates first.
    */
   sendChatState(chatId: string, state: ChatState): Promise<void>;
 
@@ -2292,11 +2350,9 @@ export interface PresenceCapability {
    * The call itself is one-shot. The gateway remembers a successful one for the life of the running
    * engine and re-applies it once each time that connection opens: Baileys announces itself on
    * connect per `markOnlineOnConnect` (`available` by default), which would otherwise replace the
-   * caller's choice on a transient reconnect. Replacing the engine drops the preference: stop,
-   * restart, reconnect recovery, a watchdog recycle, or a takeover by another node.
-   *
-   * On Baileys this throws when the account push name is not set yet. `sendPresenceUpdate`
-   * resolves without sending in that case (`no name present, ignoring presence update request`).
+   * caller's choice on a transient reconnect, as would the presence it sends for a new push name, after
+   * which it is re-applied too. Replacing the engine drops the preference: stop, restart, reconnect
+   * recovery, a watchdog recycle, or a takeover by another node.
    */
   setOnlinePresence(available: boolean): Promise<void>;
 

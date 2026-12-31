@@ -299,7 +299,7 @@ initialization deadline, without it.
 
 **Cause:** WhatsApp added a passkey (WebAuthn) step to its companion linking handshake for some
 accounts. That step is enforced server-side inside the linking frames, which live in the engine
-libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.2.4 implements it, and OpenWA passes the
+libraries; neither whatsapp-web.js 1.34.8 nor Baileys 7.3.1 implements it, and OpenWA passes the
 QR string and the pairing-code request straight through to those libraries. There is no OpenWA-side
 fix, and nothing on the client side changes the outcome: switching engine, using a pairing code instead
 of a QR, or presenting a different client identity (`BAILEYS_BROWSER_NAME` or otherwise) all end at the
@@ -338,7 +338,7 @@ keeps the name it was paired with until it is re-linked. See the phone-number pa
 - From the fifth attempt, `lastError` on `GET /api/sessions/{sessionId}` names the same stage
 
 **What a first login does:** once the link is accepted the device logs in on a new connection.
-WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.2.4),
+WhatsApp confirms the login, and the engine then generates its pre-keys (812 with Baileys 7.3.1),
 writes each one to the session's auth directory with a flush to disk, uploads them in one request of
 about 40 KB and activates the connection. Only then is the session `ready`. On a healthy host all of
 that takes a few seconds; Baileys gives the pre-key step 30. The `stage` on the drop line says how far
@@ -786,7 +786,9 @@ auto-reconnect entirely, and leaving it unset means unlimited retries with the d
 the session has stayed READY for 5 minutes, so a session that keeps dropping sooner than that spends
 a finite cap and ends FAILED. On Baileys that is only the reconnect after a logged-out close: every
 other drop is retried inside the engine, with a fixed 1s to 60s backoff and no attempt cap, so a
-session behind an unreachable network keeps retrying there whatever these keys say. Subscribe to the
+session behind an unreachable network keeps retrying there whatever these keys say. A boot auto-start
+(`AUTO_START_SESSIONS=true`) whose launch fails is retried under both keys on either engine, and the
+session reads `initializing` with the reason in `lastError` until a launch works. Subscribe to the
 `session.reconnect_loop` webhook to be alerted on every 5th consecutive attempt.
 
 On Baileys, each of those drops writes one log line, `Baileys connection dropped; reconnecting`
@@ -801,7 +803,7 @@ had existed:
 | `registration`      | while the session waited for a QR scan or a pairing code                                                                                                          |
 | `linked`            | right after the link was accepted                                                                                                                                 |
 | `login_unconfirmed` | before WhatsApp confirmed a linked device's login                                                                                                                 |
-| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.2.4) |
+| `login_confirmed`   | after WhatsApp confirmed the login and before the session opened; in between the engine stores and uploads its pre-keys (812 on a first login with Baileys 7.3.1) |
 | `open`              | after the session had opened                                                                                                                                      |
 
 The restart WhatsApp asks for once it has accepted a link (close `515`) is expected, and is logged on
@@ -853,7 +855,7 @@ curl -H "X-API-Key: $API_KEY" \
 const validFormats = [
   '628123456789@c.us', // Indonesian
   '14155552671@c.us', // US
-  '628123456789-1234@g.us', // Group ID
+  '120363401234567890@g.us', // Group ID
 ];
 ```
 
@@ -911,7 +913,7 @@ not recognise: see "Session stuck at `action_required`" above.
 - On whatsapp-web.js, a session that is not linked yet never shows a QR code, and the start fails with
   `auth timeout` (the login-route patch is missing)
 
-**Cause:** OpenWA applies twenty-three exact source transforms to its engine libraries at install time
+**Cause:** OpenWA applies twenty-six exact source transforms to its engine libraries at install time
 (docs/29 §29.3). The Docker image runs them without `--best-effort`, so a source shape a patcher
 cannot recognise fails the image build. Source installs run the Puppeteer compatibility transform
 without best-effort too, because browser teardown depends on it. The other transforms use
@@ -1087,6 +1089,63 @@ curl -X POST http://localhost:2785/api/sessions/{id}/messages/send-image \
     "url": "https://example.com/image.jpg"
   }'
 ```
+
+### Issue: A message shows "Media unavailable"
+
+**Symptoms:**
+
+- The dashboard shows "Media unavailable" in place of a photo, a video, a voice note or a document
+- `GET /api/sessions/{sessionId}/messages/{chatId}/{messageId}/media` answers `404` `No media stored for this message`
+
+The gateway serves the files it has stored, and it has none for this message: the message is older than the gateway's
+link and came with the chat history, it arrived while `MEDIA_DOWNLOAD_ENABLED` was `false`, its file was over
+`MEDIA_DOWNLOAD_MAX_BYTES`, the download failed or passed `MEDIA_DOWNLOAD_TIMEOUT_MS`, or `CHAT_MEDIA_ARCHIVE_TTL_DAYS`
+has removed the only copy.
+
+**Solution:** have the gateway fetch the file, with an OPERATOR key. In the dashboard a press on `Media`, or on the card
+of a document, does that and says why when it cannot; a read-only key still gets "Media unavailable". Over the API it is
+the `POST` below, and `GET` on the same path serves the file from then on.
+
+```bash
+curl -X POST -H "X-API-Key: $API_KEY" \
+  "http://localhost:2785/api/sessions/{sessionId}/messages/{chatId}/{messageId}/media"
+```
+
+| Answer                         | What it means                                                                                                                                                               |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `200`                          | The file is stored. `fetched: false`: it was stored already                                                                                                                 |
+| `400` with `code` `NO_MEDIA`   | The message has no file, so asking again does not help                                                                                                                      |
+| another `400`                  | The session is not started: start it and ask again. The file of a status is served by the status media route                                                                |
+| `404` with `code` `MEDIA_GONE` | WhatsApp has deleted the file from its servers and the phone has no copy to upload again                                                                                    |
+| another `404`                  | The session does not know the message. Baileys knows the messages it received or sent itself, and none of the chat history                                                  |
+| `413`                          | The file is over `MEDIA_DOWNLOAD_MAX_BYTES`: raise it and ask again                                                                                                         |
+| `422`                          | The setting named in `setting` refuses the file: downloads are off, or the message is past `MESSAGE_RETENTION_DAYS` or `CHAT_MEDIA_ARCHIVE_TTL_DAYS`, or a disappearing one |
+| `409` or `503`                 | The session is not ready, the download failed, or the phone has not uploaded an expired file again yet: keep the phone online and ask again                                 |
+
+While the phone is offline, Baileys sends it two requests for an expired file at most, also when both are for the same
+file. The `503` of the next request says that the phone has not answered earlier ones: bring it online, then ask again.
+
+With `MESSAGE_INLINE_MEDIA=archive`, a file that `CHAT_MEDIA_ARCHIVE_TTL_DAYS` removed is not fetched again, as the next
+cleanup would delete it once more. The answer is `422` until that setting is raised above the age of the message, or set
+to `0`.
+
+**The files of a whole chat:** list its messages, then ask for one after the other with a pause between them. The pause
+keeps the loop under the default limit of 1000 requests an hour per IP address.
+
+```bash
+MESSAGES="http://localhost:2785/api/sessions/{sessionId}/messages"; CHAT="628123456789@c.us"
+curl -s -H "X-API-Key: $API_KEY" "$MESSAGES/$CHAT/history?deep=true&limit=2000" |
+  jq -r '.[] | select(.type | IN("image", "video", "audio", "voice", "document", "sticker")) | .id' |
+  while read -r ID; do
+    curl -s -o /dev/null -w "%{http_code} $ID\n" -X POST -H "X-API-Key: $API_KEY" "$MESSAGES/$CHAT/$ID/media"
+    sleep 5
+  done
+```
+
+Baileys has no chat history to list (`501`). There, take the `waMessageId` of the stored messages instead, page by page:
+`GET /api/sessions/{sessionId}/messages?chatId={chatId}&inlineMedia=false&limit=100`.
+
+Before you delete a file on the phone, check that `GET` serves it: only that copy is stored in the gateway.
 
 ### Issue: `send-video` fails after about 20 seconds with `ENGINE_PAGE_ERROR` `TimeoutError: TimeoutError` (whatsapp-web.js)
 
@@ -1479,6 +1538,44 @@ docker exec openwa-api pg_isready -h postgres -p 5432    # TCP + PostgreSQL acce
 docker exec openwa-api curl http://host.docker.internal:8080
 ```
 
+### Issue: WhatsApp unreachable from the container on an IPv6-only network
+
+**Symptoms:**
+
+- Every session keeps reconnecting, while the host itself can open `https://web.whatsapp.com`
+- On Baileys the log repeats `statusCode=408 reason=WebSocket Error (Opening handshake has timed out) stage=connecting`
+- The host is on a network that carries only IPv6, such as some phone hotspots
+
+**Cause:** the shipped compose files create `openwa-network` without IPv6, so the container can only use IPv4 even when
+the host has working IPv6.
+
+**Diagnostic** (on the host):
+
+```bash
+curl -4 -m 10 -sS -o /dev/null -w '%{http_code}\n' https://web.whatsapp.com   # times out
+curl -6 -m 10 -sS -o /dev/null -w '%{http_code}\n' https://web.whatsapp.com   # answers
+docker network inspect openwa-network --format '{{.EnableIPv6}}'              # false
+```
+
+**Solution:** turn IPv6 on for the network in a `docker-compose.override.yml` next to `docker-compose.yml`:
+
+```yaml
+networks:
+  openwa-network: # `default` with docker-compose.dev.yml
+    enable_ipv6: true
+```
+
+```bash
+docker compose up -d
+# with the dev compose file, name both files:
+docker compose -f docker-compose.dev.yml -f docker-compose.override.yml up -d
+```
+
+Docker Engine 27 or newer picks an IPv6 subnet by itself; an older one needs a subnet under `ipam.config` as well.
+Compose recreates the network for this, which stops the gateway for a moment and is refused while a container Compose
+does not manage is attached. Stop or disconnect those first, the built-in PostgreSQL, Redis and MinIO containers
+included. Linked sessions stay linked.
+
 ## 12.8 Frequently Asked Questions
 
 ### General Questions
@@ -1502,9 +1599,9 @@ docker exec openwa-api curl http://host.docker.internal:8080
 >
 > With `ENGINE_TYPE=baileys` (browser-free), RAM per session is much lower and avoids Chromium process overhead. Exact figures depend on chat history size, message volume, media bursts, and group membership.
 >
-> A media burst adds roughly `INBOUND_MEDIA_CONCURRENCY` x `MEDIA_DOWNLOAD_MAX_BYTES` per session on top of that (4 x 50 MiB by default; about a third more on whatsapp-web.js, which holds each payload as base64). On whatsapp-web.js Chromium also holds each file being downloaded, encrypted and decrypted, and a download starts whenever the size the sender declares is within `MEDIA_DOWNLOAD_MAX_BYTES`, so a sender that understates it can make one download exceed that cap. Set `INBOUND_MEDIA_GLOBAL_CONCURRENCY` to cap concurrent inbound media downloads across all sessions. On whatsapp-web.js a download that times out keeps its slot until Puppeteer fails the call (`PUPPETEER_PROTOCOL_TIMEOUT_MS`, 180 s by default), since it cannot be aborted.
+> A media burst adds roughly `INBOUND_MEDIA_CONCURRENCY` x `MEDIA_DOWNLOAD_MAX_BYTES` per session on top of that (4 x 50 MiB by default; about a third more on whatsapp-web.js, which holds each payload as base64). On whatsapp-web.js Chromium also holds each file being downloaded, encrypted and decrypted, and a download starts whenever the size the sender declares is within `MEDIA_DOWNLOAD_MAX_BYTES`, so a sender that understates it can make one download exceed that cap. Set `INBOUND_MEDIA_GLOBAL_CONCURRENCY` to cap concurrent inbound media downloads across all sessions. A file asked for with `POST .../messages/{chatId}/{messageId}/media` is downloaded beside both numbers, so that no arriving message waits for it: one at a time per session, and one at a time in the process while the global cap is set. On whatsapp-web.js a download that times out keeps its slot until Puppeteer fails the call (`PUPPETEER_PROTOCOL_TIMEOUT_MS`, 180 s by default), since it cannot be aborted. A file asked for then keeps only the slot of its session, so its late answer can be in memory beside a file of another session.
 >
-> On PostgreSQL media messages can also wait in memory after the download: received media, and the echo of media this account sends, which is downloaded the same way (every media send on whatsapp-web.js; on Baileys, media sent from a linked phone). Each payload is held as base64, about 4/3 of the file size (roughly 67 MiB for a 50 MiB file), until its message row is stored. A session downloads media only into one of `INBOUND_MEDIA_CONCURRENCY` slots, and a slot stays taken until the row is stored and the engine has let go of the payload, so one session holds at most `INBOUND_MEDIA_CONCURRENCY` x 4 x ceil(`MEDIA_DOWNLOAD_MAX_BYTES` / 3) bytes of payload: 279,620,272 bytes (about 267 MiB) at the defaults, 69,905,068 with `INBOUND_MEDIA_CONCURRENCY=1`. That holds however slow the inserts are, including one that never finishes, and across a reconnect of the session; size a process for sessions x that bound. It does not count a Baileys download in progress (the decoded file, up to `MEDIA_DOWNLOAD_MAX_BYTES`, while it is encoded), the copies the PostgreSQL driver makes while it writes a row, or anything that keeps a message after its row is stored (webhook deliveries, archiving, plugins). Each payload takes a whole slot whatever its size, and a chat's messages are stored in arrival order, so a text waits for media that arrived before it in its chat while other chats keep flowing. When no slot is freed for 2 x `MEDIA_DOWNLOAD_TIMEOUT_MS` (60 s by default), media still waiting for one arrives with the omitted marker, so a stalled database costs media rather than memory. A chat message the sender deletes for everyone before its row is stored is stored cleared on both engines, and media it had not downloaded yet is not downloaded. A delete, edit or reaction from another chat, an edit from someone other than the sender, and a delete from the other side of a one-to-one chat are ignored, as they are for a stored message (a reaction to a message the account sent to a broadcast list or posted as a status is excepted, since its recipients react from their own chats); a delete inside a group counts for someone else's message only from a group admin (on Baileys, as the group roster shows it: a roster that cannot be read in time lets the delete through; a message still being stored is judged by the cached roster alone, so a delete of it is let through when none is cached; a lid with no number beside it that no reported pairing ties to a number cannot be compared with a phone number, whichever of the sender and the author it names, and such a delete is let through, while two lids are always compared as they are; a number other than the one a message was stored under, whether a reported pairing names it or it is sent beside the lid, as for an author whose number has changed, makes that author's own delete read as another member's; and a delete synced from history is applied as before, since today's roster does not say who was an admin when it was made). On SQLite this now also holds while the message is still being downloaded, where Baileys used to pass such a change on. On Baileys, a status post deleted meanwhile, or a message a history sync reports deleted, is dropped instead, as before. On whatsapp-web.js a held message also looks up its sender's contact and its quoted message before it is emitted, and its chat's later messages wait for it: each lookup waits at most `MEDIA_DOWNLOAD_TIMEOUT_MS`, and the message goes out without what did not arrive. On a local PostgreSQL 16 where a 50 MiB row took about 0.4 s to insert, 24 files of 50 MiB arriving at 8 per second held at most 4 payloads (267 MiB; without the slots 17 waited, 1.1 GiB), and a table lock that stalled every insert for 30 s held 4 for the whole stall (without the slots all 24, 1.6 GiB) and shed none, since the 60 s wait had not run out. On SQLite rows are written as messages arrive and none wait, except behind a slow `message:received` or `message:sent` plugin hook, or with `RESOLVE_LID_TO_PHONE=true` a slow phone lookup for a privacy-id sender: there those hold payloads for as long as they run, with no limit on how many, and the chat's later messages wait behind them. On PostgreSQL they run inside the slots: a slot is held until its message's commit settles, which covers the hook chain, the phone lookup, the insert and, on whatsapp-web.js, a timed-out page download (until `PUPPETEER_PROTOCOL_TIMEOUT_MS` fails it). A plugin loaded from the plugins directory delays a slot by at most 5 s per hook (`SANDBOX_HOOK_TIMEOUT_MS`, fixed, not a setting), but a hook registered in-process has no time limit: one that never settles keeps its chat's later messages from being stored, and holds every slot they or its own message took, until the process restarts, since a reconnect does not free them. Once `INBOUND_MEDIA_CONCURRENCY` slots are stuck that way, every media message of the session arrives with the omitted marker. The [high memory runbook](./11-operational-runbooks.md#runbook-high-memory-usage) shows how to find the holder.
+> On PostgreSQL media messages can also wait in memory after the download: received media, and the echo of media this account sends, which is downloaded the same way (every media send on whatsapp-web.js; on Baileys, media sent from a linked phone). Each payload is held as base64, about 4/3 of the file size (roughly 67 MiB for a 50 MiB file), until its message row is stored. A session downloads media only into one of `INBOUND_MEDIA_CONCURRENCY` slots, and a slot stays taken until the row is stored and the engine has let go of the payload, so one session holds at most `INBOUND_MEDIA_CONCURRENCY` x 4 x ceil(`MEDIA_DOWNLOAD_MAX_BYTES` / 3) bytes of payload: 279,620,272 bytes (about 267 MiB) at the defaults, 69,905,068 with `INBOUND_MEDIA_CONCURRENCY=1`. That holds however slow the inserts are, including one that never finishes, and across a reconnect of the session; size a process for sessions x that bound. It does not count a Baileys download in progress (the decoded file, up to `MEDIA_DOWNLOAD_MAX_BYTES`, while it is encoded), a file asked for with `POST .../messages/{chatId}/{messageId}/media` until it is stored, the copies the PostgreSQL driver makes while it writes a row, or anything that keeps a message after its row is stored (webhook deliveries, archiving, plugins). Each payload takes a whole slot whatever its size, and a chat's messages are stored in arrival order, so a text waits for media that arrived before it in its chat while other chats keep flowing. When no slot is freed for 2 x `MEDIA_DOWNLOAD_TIMEOUT_MS` (60 s by default), media still waiting for one arrives with the omitted marker, so a stalled database costs media rather than memory. A chat message the sender deletes for everyone before its row is stored is stored cleared on both engines, and media it had not downloaded yet is not downloaded. A delete, edit or reaction from another chat, an edit from someone other than the sender, and a delete from the other side of a one-to-one chat are ignored, as they are for a stored message (a reaction to a message the account sent to a broadcast list or posted as a status is excepted, since its recipients react from their own chats); a delete inside a group counts for someone else's message only from a group admin (on Baileys, as the group roster shows it: a roster that cannot be read in time lets the delete through; a message still being stored is judged by the cached roster alone, so a delete of it is let through when none is cached; a lid with no number beside it that no reported pairing ties to a number cannot be compared with a phone number, whichever of the sender and the author it names, and such a delete is let through, while two lids are always compared as they are; a number other than the one a message was stored under, whether a reported pairing names it or it is sent beside the lid, as for an author whose number has changed, makes that author's own delete read as another member's; and a delete synced from history is applied as before, since today's roster does not say who was an admin when it was made). On SQLite this now also holds while the message is still being downloaded, where Baileys used to pass such a change on. On Baileys, a status post deleted meanwhile, or a message a history sync reports deleted, is dropped instead, as before. On whatsapp-web.js a held message also looks up its sender's contact and its quoted message before it is emitted, and its chat's later messages wait for it: each lookup waits at most `MEDIA_DOWNLOAD_TIMEOUT_MS`, and the message goes out without what did not arrive. On a local PostgreSQL 16 where a 50 MiB row took about 0.4 s to insert, 24 files of 50 MiB arriving at 8 per second held at most 4 payloads (267 MiB; without the slots 17 waited, 1.1 GiB), and a table lock that stalled every insert for 30 s held 4 for the whole stall (without the slots all 24, 1.6 GiB) and shed none, since the 60 s wait had not run out. On SQLite rows are written as messages arrive and none wait, except behind a slow `message:received` or `message:sent` plugin hook, or with `RESOLVE_LID_TO_PHONE=true` a slow phone lookup for a privacy-id sender: there those hold payloads for as long as they run, with no limit on how many, and the chat's later messages wait behind them. On PostgreSQL they run inside the slots: a slot is held until its message's commit settles, which covers the hook chain, the phone lookup, the insert and, on whatsapp-web.js, a timed-out page download (until `PUPPETEER_PROTOCOL_TIMEOUT_MS` fails it). A plugin loaded from the plugins directory delays a slot by at most 5 s per hook (`SANDBOX_HOOK_TIMEOUT_MS`, fixed, not a setting), but a hook registered in-process has no time limit: one that never settles keeps its chat's later messages from being stored, and holds every slot they or its own message took, until the process restarts, since a reconnect does not free them. Once `INBOUND_MEDIA_CONCURRENCY` slots are stuck that way, every media message of the session arrives with the omitted marker. The [high memory runbook](./11-operational-runbooks.md#runbook-high-memory-usage) shows how to find the holder.
 >
 > - `MEDIA_DOWNLOAD_MAX_BYTES` caps each waiting payload (larger media arrive as the omitted marker), and with it the bound. It also caps outbound media sends.
 > - `MEDIA_DOWNLOAD_ENABLED=false` holds no payload at all; every media message arrives as the omitted marker.
@@ -1689,7 +1786,8 @@ retention/encryption to completed archives externally; see the [backup and resto
 >
 > - Set `MESSAGE_RETENTION_DAYS` (e.g. `30` or `90`), or disable downloads with `MEDIA_DOWNLOAD_ENABLED=false` for text-only storage (~1 KB/message).
 > - To offload media to `STORAGE_TYPE` (`local` or `s3`), set both `CHAT_MEDIA_ARCHIVE_ENABLED=true` and `MESSAGE_INLINE_MEDIA=archive` (plus `CHAT_MEDIA_ARCHIVE_TTL_DAYS` to expire archive files). Note the archive-mode caveats: `CHAT_MEDIA_ARCHIVE_MAX_BYTES` defaults to `25 MiB` vs `MEDIA_DOWNLOAD_MAX_BYTES` `50 MiB` (25-50 MiB files stay inline unless raised), and `CHAT_MEDIA_ARCHIVE_OUTBOUND` defaults to `false`.
-> - **SQLite `VACUUM`:** OpenWA does not run automatic `VACUUM` after retention pruning or deletes. SQLite reuses freed pages internally; stop OpenWA and run `sqlite3 ./data/openwa.sqlite "VACUUM;"` offline to shrink the file on disk (see [Disk Space Low](./11-operational-runbooks.md#runbook-disk-space-low)).
+> - **SQLite file size:** a file created by OpenWA 0.43.0 or older keeps the space of deleted rows for new ones. Set `SQLITE_COMPACT_ON_START=true` and restart to compact it once; from then on it gives free space back by itself, as a file created since does: OpenWA looks every 15 minutes, and acts once more than 64 MiB is free (see [Disk Space Low](./11-operational-runbooks.md#runbook-disk-space-low)).
+> - Dashboard > Infrastructure shows the size of the database, how much of it is free space of that kind, and the size of the locally stored media.
 
 **Q: Why did my linked sessions stay `disconnected` after restarting OpenWA?**
 
@@ -1788,7 +1886,7 @@ A media message also carries `media: { mimetype, filename?, data?, omitted?, siz
 | 403  | Forbidden           | Insufficient permissions                                                                                                                                                                                                            | Check API key permissions                                                                                                               |
 | 404  | Not Found           | Invalid session/endpoint                                                                                                                                                                                                            | Verify session exists                                                                                                                   |
 | 409  | Conflict            | Session name already exists, the session is not ready (retryable), or an idempotent send is in progress or of unknown outcome                                                                                                       | Use a different session name, wait for `ready`, or follow the `code` (docs/06, idempotent sends)                                        |
-| 422  | Unprocessable       | An `Idempotency-Key` reused with another route or body                                                                                                                                                                              | Use a new key for a different send                                                                                                      |
+| 422  | Unprocessable       | An `Idempotency-Key` reused with another route or body, or the file of a message that a setting refuses                                                                                                                             | Use a new key for a different send, or change the setting named in `setting`                                                            |
 | 413  | Payload Too Large   | File too large                                                                                                                                                                                                                      | Reduce file size                                                                                                                        |
 | 429  | Too Many Requests   | Rate limited                                                                                                                                                                                                                        | Reduce request rate                                                                                                                     |
 | 500  | Internal Error      | Server error                                                                                                                                                                                                                        | Check logs                                                                                                                              |

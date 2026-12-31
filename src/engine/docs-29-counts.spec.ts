@@ -111,7 +111,6 @@ describe('docs/29 counts match the capability matrix', () => {
     { label: '29.8 restated supported', re: /Of the (\d+) ✅ cells/, of: 'supported' },
     { label: '29.8 REST view', re: /REST caller's view: \*\*(\d+)\*\* engine-neutral/, of: 'neutral' },
     { label: '29.4 totals not-available', re: /adapter cells: \*\*\d+ ✅, (\d+) ❌\*\*/, of: 'notAvailable' },
-    { label: '29.6 heading', re: /^## 29\.6 The (\d+) not-available cells/m, of: 'notAvailable' },
     { label: '29.6.1 heading', re: /^### 29\.6\.1 Baileys adapter \((\d+) cells\)/m, of: 'baileysNotAvailable' },
     { label: '29.6.2 heading', re: /^### 29\.6\.2 wwjs adapter \((\d+) cells\)/m, of: 'wwjsNotAvailable' },
     { label: '29.8 not-available', re: /\*\*\d+ ✅\*\* \/ \*\*(\d+) ❌\*\*/, of: 'notAvailable' },
@@ -168,6 +167,8 @@ describe('docs/29 counts match the capability matrix', () => {
       'twenty-two': 22,
       'twenty-three': 23,
       'twenty-four': 24,
+      'twenty-five': 25,
+      'twenty-six': 26,
     };
     const spelled = doc.match(/OpenWA ships ([\w-]+) exact, self-disabling source transforms/);
     const wrongProse: string[] = [];

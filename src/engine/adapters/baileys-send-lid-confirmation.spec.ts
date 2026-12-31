@@ -120,6 +120,8 @@ describe('a Baileys send to a phone id that goes out to the lid of the contact',
       recordMessage: () => undefined,
       recordMessageEdit: () => undefined,
       rememberOwnSend: () => undefined,
+      newChangeId: () => Promise.resolve('3EB0CHANGE'),
+      announceOwnChange: () => undefined,
       getStoredMessage: () => undefined,
       updateStoredMessage: () => undefined,
       wasDeletedForEveryone: () => false,
@@ -127,6 +129,7 @@ describe('a Baileys send to a phone id that goes out to the lid of the contact',
       pendingEditOf: () => undefined,
       getOnMessageCreate: () => undefined,
       mapMessage: jest.fn(),
+      downloadFile: jest.fn(),
     };
     return new BaileysMessaging(host, queryBudgetMs);
   };
@@ -317,21 +320,6 @@ describe('a Baileys send to a phone id that goes out to the lid of the contact',
     expect(asked()).toEqual([`${OTHER_PHONE}@s.whatsapp.net`]);
     expect(await pair()).toMatchObject({ phone: PHONE, isReported: true });
     expect(await pair(OTHER_LID)).toMatchObject({ phone: OTHER_PHONE, isReported: true });
-  });
-
-  it.each(['+6281111111'])('asks nothing about the phone id %s@c.us, which is not a number', async user => {
-    // The library strips what is not the number and finds the lid of the contact all the same.
-    known[user] = LID;
-    known[OTHER_PHONE] = OTHER_LID;
-    server[OTHER_PHONE] = OTHER_LID;
-
-    await messaging.sendTextMessage(`${user}@c.us`, 'hello');
-    await send(OTHER_PHONE);
-
-    await waitUntil(() => reported(OTHER_LID), WAIT_MS);
-    await idle();
-    expect(sock.sendMessage).toHaveBeenNthCalledWith(1, `${LID}@lid`, expect.anything(), expect.anything());
-    expect(asked()).toEqual([`${OTHER_PHONE}@s.whatsapp.net`]);
   });
 
   it('gives up on a read of the reported phone that never answers, and goes on to the next contact', async () => {

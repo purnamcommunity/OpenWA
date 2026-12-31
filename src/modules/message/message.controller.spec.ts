@@ -1,5 +1,5 @@
 import { BadRequestException, StreamableFile } from '@nestjs/common';
-import { INTERCEPTORS_METADATA, RESPONSE_PASSTHROUGH_METADATA } from '@nestjs/common/constants';
+import { HTTP_CODE_METADATA, INTERCEPTORS_METADATA, RESPONSE_PASSTHROUGH_METADATA } from '@nestjs/common/constants';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
 import type { Server } from 'http';
@@ -19,6 +19,7 @@ import type { ApiKey } from '../auth/entities/api-key.entity';
 import type { SendBulkMessageDto } from './dto/bulk-message.dto';
 import type { Response } from 'express';
 import { applyGlobalValidation } from '../../config/app-validation';
+import { DownloadsBusyException } from '../../common/storage/storage-transfer';
 
 describe('MessageController - message-time selection', () => {
   const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0, unknownTimestampTotal: 0 });
@@ -173,6 +174,36 @@ describe('MessageController — stored media download', () => {
     expect(body).toBeInstanceOf(StreamableFile);
     expect(body.getHeaders().length).toBe(6);
     expect(Buffer.concat(await body.getStream().toArray())).toEqual(Buffer.from('GIF89a'));
+  });
+});
+
+describe('MessageController - fetching the file of a message', () => {
+  const stored = { mimetype: 'image/jpeg', sizeBytes: 48213, fetched: true };
+  const storeChatMedia = jest.fn().mockResolvedValue(stored);
+  const controller = new MessageController(
+    { storeChatMedia } as unknown as MessageService,
+    {} as unknown as BulkMessageService,
+    new ChatScopeService(),
+  );
+  const headers: Record<string, string> = {};
+  const res = { set: (name: string, value: string) => (headers[name] = value) } as unknown as Response;
+
+  it('hands the message to the service and answers what is stored, with 200 and as JSON', async () => {
+    await expect(controller.storeChatMedia('session-1', '628123@c.us', 'msg-1', res)).resolves.toBe(stored);
+    expect(storeChatMedia).toHaveBeenCalledWith('session-1', '628123@c.us', 'msg-1');
+    expect(headers).toEqual({});
+    const handler = Object.getOwnPropertyDescriptor(MessageController.prototype, 'storeChatMedia')?.value as object;
+    expect(Reflect.getMetadata(HTTP_CODE_METADATA, handler)).toBe(200);
+    // Without the flag Nest would leave the answer to the handler and send nothing.
+    expect(Reflect.getMetadata(RESPONSE_PASSTHROUGH_METADATA, MessageController, 'storeChatMedia')).toBe(true);
+  });
+
+  it('says when to come back while the store has no download left to open', async () => {
+    storeChatMedia.mockRejectedValueOnce(new DownloadsBusyException());
+    await expect(controller.storeChatMedia('session-1', '628123@c.us', 'msg-1', res)).rejects.toMatchObject({
+      status: 503,
+    });
+    expect(headers['Retry-After']).toBe('1');
   });
 });
 
@@ -407,7 +438,8 @@ describe('MessageController - live chat history', () => {
 describe('MessageController - caller-supplied batch ids', () => {
   const bulk = {
     getBatchStatus: jest.fn().mockResolvedValue({ batchId: 'history', status: 'processing' }),
-    createBatch: jest.fn().mockResolvedValue({ batchId: 'run/1?x', status: 'pending', messages: [] }),
+    createBatch: jest.fn().mockResolvedValue({ batchId: 'run/1?x', status: 'pending', messages: [{}, {}] }),
+    leastDurationMs: () => 120_000,
   };
   const messages = { getChatHistory: jest.fn().mockResolvedValue([]) };
 
@@ -445,6 +477,21 @@ describe('MessageController - caller-supplied batch ids', () => {
     const res = await controller.sendBulk('s1', {} as SendBulkMessageDto);
 
     expect(res.statusUrl).toBe('/api/sessions/s1/messages/batch/run%2F1%3Fx');
+  });
+
+  it('estimates the end of a batch from the time between its items', async () => {
+    const controller = new MessageController(
+      messages as unknown as MessageService,
+      bulk as unknown as BulkMessageService,
+      new ChatScopeService(),
+    );
+    const before = Date.now();
+
+    const { estimatedCompletionTime } = await controller.sendBulk('s1', {} as SendBulkMessageDto);
+
+    const estimate = new Date(estimatedCompletionTime!).getTime() - 2 * 60_000;
+    expect(estimate).toBeGreaterThanOrEqual(before);
+    expect(estimate).toBeLessThanOrEqual(Date.now());
   });
 });
 

@@ -32,12 +32,14 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
   type FakeSock = {
     onWhatsApp: jest.Mock;
     sendMessage: jest.Mock;
+    waitForMessage: jest.Mock;
     executeUSyncQuery: jest.Mock;
     signalRepository: { lidMapping: { getLIDForPN: jest.Mock } };
   };
   const fakeSock = (): FakeSock => ({
     onWhatsApp: jest.fn((jid: string) => Promise.resolve([{ jid, exists: true }])),
     sendMessage: jest.fn().mockResolvedValue({ key: { id: 'M1' }, messageTimestamp: 1 }),
+    waitForMessage: jest.fn(() => new Promise(() => undefined)),
     executeUSyncQuery: jest.fn().mockResolvedValue(undefined),
     signalRepository: { lidMapping: { getLIDForPN: jest.fn().mockResolvedValue(null) } },
   });
@@ -59,7 +61,7 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
     sock = fakeSock();
     replacement = fakeSock();
     current = sock;
-    loadLib = jest.fn().mockResolvedValue({});
+    loadLib = jest.fn().mockResolvedValue({ proto: { Message: { fromObject: (content: unknown) => content } } });
     getStoredMessage = jest.fn((id: string) =>
       Promise.resolve({ key: { remoteJid: LID, id, fromMe: false }, message: { conversation: 'quoted' } }),
     );
@@ -78,7 +80,7 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
       toEngineJid: (j: string) => j.replace('@c.us', '@s.whatsapp.net'),
       normalizedSelfJid: () => '628177@s.whatsapp.net',
       getEphemeralExpiration: () => undefined,
-      toUnixSeconds: () => 1,
+      toUnixSeconds: () => Math.floor(Date.now() / 1000),
       loadLib,
       getStoredMessage,
       wasDeletedForEveryone: () => false,
@@ -86,6 +88,7 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
       putStoredMessage: () => undefined,
       recordMessage: () => undefined,
       rememberOwnSend: () => undefined,
+      newChangeId: () => Promise.resolve('3EB0CHANGE'),
       recordLidMapping: () => undefined,
       getOnMessageCreate: () => undefined,
     } as unknown as BaileysMessagingHost;
@@ -103,6 +106,7 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
         {
           provide: SendPacingService,
           useValue: {
+            handOver: (_: string, send: () => unknown) => send(),
             assertSendAllowed: jest.fn().mockResolvedValue(jest.fn()),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
@@ -275,19 +279,30 @@ describe('a keyed Baileys send refused with the not-ready 409', () => {
     await expect(withKey()).rejects.toMatchObject({ response: { code: 'IDEMPOTENCY_OUTCOME_UNKNOWN' } });
   });
 
-  // A reaction, an edit, a delete and a pin change a message, so their answer says the change may or may not have been
-  // applied, not that a message may or may not have been sent.
+  // A reaction, an edit, a delete, a pin and a vote change a message, so their answer says the change may or may not
+  // have been applied, not that a message may or may not have been sent.
   it.each([
     ['a reaction', () => messaging.reactToMessage(LID, 'Q1', String.fromCodePoint(0x1f44d))],
     ['an edit', () => messaging.editMessage(LID, 'Q1', 'a new body')],
     ['a delete', () => messaging.deleteMessage(LID, 'Q1', true)],
     ['a pin', () => messaging.pinMessage(LID, 'Q1', 86_400)],
+    ['a vote', () => messaging.votePoll(LID, 'POLL', ['Yes'])],
   ])('answers that %s cut off by a replaced connection may or may not have been applied', async (_what, change) => {
+    const poll = {
+      pollCreationMessage: { name: 'Lunch?', options: [{ optionName: 'Yes' }] },
+      messageContextInfo: { messageSecret: Buffer.alloc(32) },
+    };
     getStoredMessage.mockImplementation((id: string) =>
-      Promise.resolve({ key: { remoteJid: LID, id, fromMe: true }, message: { conversation: 'mine' } }),
+      Promise.resolve({
+        key: { remoteJid: LID, id, fromMe: true },
+        message: id === 'POLL' ? poll : { conversation: 'mine' },
+      }),
     );
     loadLib.mockResolvedValue({
-      proto: { PinInChat: { Type: { PIN_FOR_ALL: 1 } } },
+      proto: {
+        Message: { fromObject: (content: unknown) => content },
+        PinInChat: { Type: { PIN_FOR_ALL: 1 } },
+      },
       normalizeMessageContent: (content: unknown) => content,
     });
     sock.sendMessage.mockImplementation(() => {

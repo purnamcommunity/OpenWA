@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef, useMemo, useLayoutEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { Chat } from '../services/api';
-import { getMediaSrc, type ChatMessageView } from '../utils/chatMessages';
+import { fileKindOf, getMediaSrc, type ChatMessageView } from '../utils/chatMessages';
 import type { ChatComposerHandle, PendingRetryKey, StagedAttachment } from '../components/chats/ChatComposer';
 import type { LightboxItem } from '../components/chats/MediaLightbox';
 import { readKey } from './useChatsSessionList';
@@ -128,6 +128,8 @@ export function useChatDraftsAndMedia({ selectedSessionId, activeChat, messages 
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
   const draftKeyRef = useRef<string | null>(null);
   const [chatDrafts, setChatDrafts] = useState<Record<string, string>>({});
+  // By the same key, what a template left in the field of a thread (see ChatComposer).
+  const [insertedDrafts, setInsertedDrafts] = useState<Record<string, string>>({});
   const openChatId = activeChat?.id;
   useLayoutEffect(() => {
     const previous = draftKeyRef.current;
@@ -158,6 +160,24 @@ export function useChatDraftsAndMedia({ selectedSessionId, activeChat, messages 
     return drafts;
   }, [chatDrafts, selectedSessionId]);
 
+  // The open chat goes on under another id of the same contact, with what was typed and staged in it.
+  const moveThread = useCallback(
+    (from: string, to: string) => {
+      const left = readKey(selectedSessionId, from);
+      const key = readKey(selectedSessionId, to);
+      lastRoomIdRef.current = to;
+      const text = draftsRef.current.get(left);
+      if (!text) return;
+      const retry = retryKeysRef.current.get(left);
+      draftsRef.current.delete(left);
+      draftsRef.current.set(key, text);
+      if (retry) retryKeysRef.current.set(key, retry);
+      setChatDrafts(drafts => withDraft(drafts, key, text));
+      setInsertedDrafts(inserted => (left in inserted ? { ...inserted, [key]: inserted[left] } : inserted));
+    },
+    [selectedSessionId],
+  );
+
   // A refused send gives back the text it took from the field, as the draft of its thread, unless something was typed
   // there since: its failed bubble lasts only until the thread is read again, and then the text was nowhere.
   const restoreRefusedDraft = useCallback(
@@ -181,10 +201,7 @@ export function useChatDraftsAndMedia({ selectedSessionId, activeChat, messages 
   const imageMessages = useMemo(
     () =>
       messages.filter(
-        m =>
-          !m.metadata?.hdCopyOf &&
-          (m.type === 'image' || m.type === 'sticker') &&
-          Boolean(getMediaSrc(m.metadata?.media)),
+        m => !m.metadata?.hdCopyOf && fileKindOf(m) === 'image' && Boolean(getMediaSrc(m.metadata?.media)),
       ),
     [messages],
   );
@@ -244,9 +261,12 @@ export function useChatDraftsAndMedia({ selectedSessionId, activeChat, messages 
     setPreviewUrl,
     draftsRef,
     retryKeysRef,
+    insertedDrafts,
+    setInsertedDrafts,
     composerHandleRef,
     chatDrafts,
     sessionDrafts,
+    moveThread,
     restoreRefusedDraft,
     imageMedia,
     lightboxIndex,

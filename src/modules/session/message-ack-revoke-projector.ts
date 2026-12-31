@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { type FindOneOptions, type FindOptionsWhere, In, Not, Repository } from 'typeorm';
 import { warmFind } from '../../database/off-thread-reads';
 import { Message, MessageStatus } from '../message/entities/message.entity';
@@ -7,6 +8,7 @@ import { WebhookService } from '../webhook/webhook.service';
 import { HookManager } from '../../core/hooks';
 import { LoggerService } from '../../common/services/logger.service';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
+import { earlierChatOf, messageIdInChat } from '../../engine/identity/wa-id';
 import {
   DeliveryStatus,
   IWhatsAppEngine,
@@ -49,6 +51,12 @@ export class MessageAckRevokeProjector {
     string,
     Set<{ timer: ReturnType<typeof setTimeout>; engine: IWhatsAppEngine }>
   >();
+
+  /**
+   * The row each delete through the API was handed to `message:persisted` with, '' once it is kept: it is recorded
+   * under each id of its message it knows, and both can find one row.
+   */
+  private readonly announcedRows = new WeakMap<MutationSource, string>();
 
   constructor(
     private readonly messageRepository: Repository<Message>,
@@ -94,6 +102,7 @@ export class MessageAckRevokeProjector {
     messageId: string,
     status: DeliveryStatus,
     chatId?: string,
+    earlierChatId?: string,
   ): void {
     if (!this.isOwnedLive(id, engine)) return;
     this.logger.debug(`Message ack: ${messageId} -> ${status}`, {
@@ -118,12 +127,18 @@ export class MessageAckRevokeProjector {
       this.logForeignReceipt(id, messageId, receiptChat);
       return;
     }
+    // Every device confirms a message on its own, the account's included, whose receipt says `sent`: one that was off
+    // does so long after the message was delivered or read. Below what is known, a status is no news of the message. Nor
+    // is a failure once somebody has it: WhatsApp then refused a copy sent again to one device.
+    const isBehind = (reached: MessageStatus): boolean =>
+      ackStatusTransitionFrom(reached).includes(messageStatus ?? MessageStatus.SENT);
+    const chat = receiptChat ?? '';
+    const parked = inFlight?.acks?.get(chat);
+    if (parked && isBehind(parked)) return;
     if (messageStatus && inFlight) {
       // A message not written yet (its commit waits behind an earlier one of the chat) keeps the
       // furthest ack per chat for when its row lands; the UPDATEs below would match nothing.
       const acks = (inFlight.acks ??= new Map<string, MessageStatus>());
-      const chat = receiptChat ?? '';
-      const parked = acks.get(chat);
       if (!parked || ackStatusTransitionFrom(messageStatus).includes(parked)) acks.set(chat, messageStatus);
     }
 
@@ -139,8 +154,8 @@ export class MessageAckRevokeProjector {
     // the receipt judged against it as receiptVerdict judges one (advanceKeptAcks).
     const keepAck = (error: unknown): Promise<void> | undefined => {
       if (!messageStatus) return undefined;
-      const chat = receiptChat ?? '';
-      const acks: AckSlot = { judge: { kind: 'reaction', chatId: '' }, acks: new Map([[chat, messageStatus]]) };
+      const judge = { kind: 'reaction', chatId: '', callerChatId: earlierChatId } as const;
+      const acks: AckSlot = { judge, acks: new Map([[chat, messageStatus]]) };
       return this.recoveryPark.parkChange(id, messageId, { acks }, error);
     };
     const onAckError = (err: unknown): Promise<void> | void =>
@@ -227,29 +242,33 @@ export class MessageAckRevokeProjector {
     };
 
     if (!receiptChat) {
-      if (messageStatus) void advance(() => this.advanceAck(id, messageId, messageStatus));
-      announce();
+      // The row of a message from before its chat moved to the lid can be under the id that names the number.
+      const waMessageId = earlierChatId ? In([messageId, messageIdInChat(messageId, earlierChatId)]) : messageId;
+      if (messageStatus) {
+        void advance(() => this.advanceAck(id, messageId, messageStatus, { sessionId: id, waMessageId }));
+      }
+      this.announceBehindMessage(id, messageId, announce);
       return;
     }
     this.mutationProjector.enqueueMessageMutation(id, messageId, async () => {
       if (!this.isOwnedLive(id, engine)) return;
       let verdict: Awaited<ReturnType<MessageAckRevokeProjector['receiptVerdict']>>;
       try {
-        verdict = await this.receiptVerdict(id, messageId, receiptChat, inFlight);
+        verdict = await this.receiptVerdict(id, messageId, receiptChat, isBehind, inFlight);
       } catch (error) {
         // The row could not be read: the receipt goes out, and its status is kept to be judged once the database answers.
         if (!this.isOwnedLive(id, engine)) return;
-        announce();
+        this.announceBehindMessage(id, messageId, announce);
         return keepAck(error);
       }
-      if (verdict === 'foreign' || !this.isOwnedLive(id, engine)) return;
-      announce();
+      if (verdict === 'foreign' || verdict === 'behind' || !this.isOwnedLive(id, engine)) return;
+      this.announceBehindMessage(id, messageId, announce);
       if (!messageStatus) return;
       const target = messageStatus;
       // A row the verdict did not see is advanced by the retry, which judges it again once it is written, and for a
       // message still in flight by its insert, with the status parked above, which the insert judges by its chat too.
       const judged = async (): Promise<number> => {
-        const retryVerdict = await this.receiptVerdict(id, messageId, receiptChat, inFlight);
+        const retryVerdict = await this.receiptVerdict(id, messageId, receiptChat, isBehind, inFlight);
         if (retryVerdict !== 'stored' || !this.isOwnedLive(id, engine)) return 0;
         return this.advanceAck(id, messageId, target);
       };
@@ -261,7 +280,8 @@ export class MessageAckRevokeProjector {
   }
 
   /**
-   * What the stored row says of a receipt naming `chatId`: absent, the row it may advance, or a row of another chat.
+   * What the stored row says of a receipt naming `chatId`: absent, the row it may advance, one whose status `isBehind`
+   * finds past the receipt's, or one it is not a receipt of.
    * Without a row, a message still in flight (`inFlight`, or the entry held now) is judged by the chat it will be
    * written under, and is absent unless that proves the receipt foreign.
    * A row that cannot be read for a reason of its own reads as absent, so the receipt goes out and its retry judges
@@ -271,12 +291,13 @@ export class MessageAckRevokeProjector {
     id: string,
     messageId: string,
     chatId: string,
+    isBehind: (reached: MessageStatus) => boolean,
     inFlight?: InFlightEntry,
-  ): Promise<'absent' | 'stored' | 'foreign'> {
+  ): Promise<'absent' | 'stored' | 'behind' | 'foreign'> {
     try {
       const options: FindOneOptions<Message> = {
         where: { sessionId: id, waMessageId: messageId },
-        select: { chatId: true, direction: true, author: true, engineRef: true },
+        select: { chatId: true, direction: true, author: true, engineRef: true, status: true },
       };
       await warmFind(this.messageRepository, options);
       const row = await this.messageRepository.findOne(options);
@@ -287,7 +308,7 @@ export class MessageAckRevokeProjector {
         chatId,
         this.lidMappingStore ? jid => this.lidMappingStore!.findPhoneForLid(jid) : undefined,
       );
-      if (!foreign) return row ? 'stored' : 'absent';
+      if (!foreign) return !row ? 'absent' : isBehind(row.status) ? 'behind' : 'stored';
       this.logForeignReceipt(id, messageId, chatId);
       return 'foreign';
     } catch (error) {
@@ -297,7 +318,7 @@ export class MessageAckRevokeProjector {
   }
 
   private logForeignReceipt(id: string, messageId: string, chatId: string): void {
-    this.logger.warn('Dropping a receipt that names a message of another chat', {
+    this.logger.warn('Dropping a receipt that names a message of another chat or one the account received', {
       sessionId: id,
       messageId,
       chatId,
@@ -323,6 +344,30 @@ export class MessageAckRevokeProjector {
     };
     this.eventsGateway.emitMessageReceipt(id, payload);
     void this.webhookService.dispatch(id, 'message.receipt', payload);
+  }
+
+  /**
+   * Tell an ack of a message once the message itself was announced. message.sent carries no status, so an ack told
+   * before it reaches whoever learns of the message from that event (a webhook, the dashboard's open chat) with
+   * nothing to attach to. One for a message still being fetched, hooked or written waits until that is done; any other
+   * goes out at once. A receipt, one per recipient, is not kept here and goes out as it comes: kept, the receipts of a
+   * large group would leave as one burst.
+   */
+  private announceBehindMessage(id: string, messageId: string, announce: () => void): void {
+    const entry = this.turns.inboundInFlight.get(`${id}:${messageId}`);
+    if (!entry) return announce();
+    // In the async context the ack came in: the commit of a message a hook sent runs inside that hook, where the hooks
+    // of the ack would count as re-entrant and be skipped.
+    const tell = AsyncResource.bind(() => {
+      // On ownership, as the clear of a delete is: an engine replaced meanwhile must not cost the message its ack.
+      if (nodeOwnsSession(this.ownership, id)) return announce();
+      this.logger.warn('Dropping an ack kept behind its message because this node no longer owns the session', {
+        sessionId: id,
+        messageId,
+        action: 'message_ack_announce_dropped',
+      });
+    });
+    (entry.announceAfter ??= []).push(tell);
   }
 
   /**
@@ -364,9 +409,9 @@ export class MessageAckRevokeProjector {
   }
 
   /**
-   * The furthest of the acks kept for a message in flight whose receipt named its chat, or no chat: one naming another
-   * chat (through the lid directory, as {@link receiptVerdict} judges a written row) is left out. The queued receipt
-   * judgement already logged it.
+   * The furthest of the acks kept for a message in flight whose receipt named its chat, or no chat: one that is no
+   * receipt of the message (through the lid directory, as {@link receiptVerdict} judges a written row) is left out. The
+   * queued receipt judgement already logged it.
    */
   private async furthestParkedAck(
     ref: StoredMessageRef | undefined,
@@ -403,6 +448,7 @@ export class MessageAckRevokeProjector {
     // `message.id` is the revocation notification, which never matches a stored row.
     // `revokedId` falls back to `id` (Baileys, where the two are the same).
     const revokedWaMessageId = message.revokedId ?? message.id;
+    const earlierChatId = earlierChatOf(revokedWaMessageId, message.from, message.to);
     // A story is not a row of `messages`: the status store drops it, and the rest of the revoke goes on as for any chat.
     if (message.chatId === 'status@broadcast') this.statusProjector.removeDeletedStory(id, revokedWaMessageId, actor);
     const source: MutationSource | undefined = actor
@@ -414,7 +460,16 @@ export class MessageAckRevokeProjector {
     // peer still fences the write.
     const isOwned = (): boolean => nodeOwnsSession(this.ownership, id);
     const apply = (): void => {
-      void this.recordRevoke(id, revokedWaMessageId, source, true, isOwned);
+      const { announcedRevokes } = this.mutationProjector;
+      const by: MutationSource = { ...source, kind: 'revoke', chatId: message.chatId, callerChatId: earlierChatId };
+      const announced = { sessionId: id, messageId: revokedWaMessageId, source: by };
+      announcedRevokes.add(announced);
+      const ids = [revokedWaMessageId];
+      // The row of a message from before its chat moved to the lid can be under the id that names the number.
+      if (earlierChatId) ids.push(messageIdInChat(revokedWaMessageId, earlierChatId));
+      void Promise.all(ids.map(messageId => this.recordRevoke(id, messageId, source, true, isOwned))).finally(() =>
+        announcedRevokes.delete(announced),
+      );
 
       // Notify consumers regardless of whether the row existed: webhook (message.revoked
       // is a declared event) + the real-time dashboard stream.
@@ -508,6 +563,9 @@ export class MessageAckRevokeProjector {
       await this.recoveryPark.settleParked(sessionId, waMessageId, { revoke: slot });
     } catch (err) {
       if (isLive && !isLive()) return;
+      // Written after the record under the other id, which nothing but this tells it of once the process restarted.
+      if (source && this.announcedRows.has(source)) slot.unrevokedOnly = true;
+      else if (source) this.announcedRows.set(source, '');
       await this.recoveryPark.parkChange(sessionId, waMessageId, { revoke: slot }, err);
     }
   }
@@ -522,12 +580,10 @@ export class MessageAckRevokeProjector {
     const filed = verdict?.moved && verdict.row ? revokeSourceFor(verdict.row) : undefined;
     const ours = Boolean(verdict?.exists && !verdict.reason);
     const predicate = slot.source ? outboxPredicateFor(this.lidMappingStore, slot.source, ours, filed) : undefined;
-    await this.webhookService.changeMessageCopies?.(
-      sessionId,
-      waMessageId,
-      { kind: slot.announced ? 'close' : 'redact' },
-      predicate,
-    );
+    const kind = slot.announced ? 'close' : 'redact';
+    for (const id of await this.mutationProjector.copyIdsOf(sessionId, waMessageId, slot.source, verdict)) {
+      await this.webhookService.changeMessageCopies?.(sessionId, id, { kind }, predicate);
+    }
   }
 
   /**
@@ -581,13 +637,14 @@ export class MessageAckRevokeProjector {
     if (verdict?.reason) return;
     if (verdict?.unread) {
       if (!slot.outboxSettled) {
-        await this.revokeCopies(sessionId, waMessageId, slot);
+        await this.revokeCopies(sessionId, waMessageId, slot, verdict);
         slot.outboxSettled = true;
       }
       throw unreadRowError(verdict);
     }
-    // Again once the row is read: a payload of a moved message carries the chat a handler filed it under.
-    if (!slot.outboxSettled || verdict?.moved) {
+    // Again once the row is read: a payload of a moved message carries the chat a handler filed it under, and only the
+    // row tells of deliveries under another id of the message.
+    if (!slot.outboxSettled || verdict?.moved || (verdict?.storedId ?? waMessageId) !== waMessageId) {
       await this.revokeCopies(sessionId, waMessageId, slot, verdict);
       slot.outboxSettled = true;
     }
@@ -631,6 +688,10 @@ export class MessageAckRevokeProjector {
     if (!result?.affected || !slot.notify || !announce) return;
     const row = await this.messageRepository.findOne({ where: target }).catch(() => null);
     if (!row || (isLive && !isLive())) return;
+    if (slot.source) {
+      if (this.announcedRows.get(slot.source) === row.id) return;
+      this.announcedRows.set(slot.source, row.id);
+    }
     void this.hookManager
       .execute('message:persisted', { sessionId, message: row }, { sessionId, source: 'SessionService' })
       .catch(() => undefined);

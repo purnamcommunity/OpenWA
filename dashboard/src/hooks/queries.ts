@@ -3,6 +3,7 @@ import {
   sessionApi,
   webhookApi,
   templateApi,
+  automationApi,
   apiKeyApi,
   auditApi,
   infraApi,
@@ -14,10 +15,13 @@ import {
   type UpdateWebhookRequest,
   type MessageTemplate,
   type TemplatePayload,
+  type AutomationRule,
+  type AutomationRulePayload,
   type StatsPeriod,
   type CreateInstanceInput,
   type UpdateInstanceInput,
 } from '../services/api';
+import { readAgain } from '../utils/readAgain';
 
 // ── Query Keys ────────────────────────────────────────────────────────
 
@@ -28,9 +32,11 @@ export const queryKeys = {
   sessionChats: (sessionId: string) => ['sessions', sessionId, 'chats'] as const,
   webhooks: ['webhooks'] as const,
   templates: (sessionId: string) => ['sessions', sessionId, 'templates'] as const,
+  automationRules: (sessionId: string) => ['sessions', sessionId, 'automation-rules'] as const,
   apiKeys: ['apiKeys'] as const,
   logs: (params: { severity?: string; page: number; limit: number }) => ['logs', params] as const,
   infraStatus: ['infra', 'status'] as const,
+  storageFileCount: ['infra', 'storage', 'files'] as const,
   plugins: ['plugins'] as const,
   pluginInstances: (pluginId: string) => ['plugins', pluginId, 'instances'] as const,
   engines: ['engines'] as const,
@@ -91,13 +97,14 @@ export function useSessionChatsQuery(sessionId: string, enabled: boolean) {
   });
 }
 
+// A change that failed can still have been made, most of all one that got no answer in time. So every mutation here has
+// its list read again either way: a second press then finds what the first one did.
 export function useStopSessionMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => sessionApi.stop(id),
-    // A failed stop can still have changed the session, so the list is re-read either way.
     onSettled: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.sessions });
+      void readAgain(queryClient, queryKeys.sessions);
     },
   });
 }
@@ -122,8 +129,8 @@ export function useCreateWebhookMutation() {
   return useMutation({
     mutationFn: ({ sessionId, ...body }: CreateWebhookRequest & { sessionId: string }) =>
       webhookApi.create(sessionId, body),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.webhooks);
     },
   });
 }
@@ -133,8 +140,8 @@ export function useUpdateWebhookMutation() {
   return useMutation({
     mutationFn: (params: { sessionId: string; id: string; data: UpdateWebhookRequest }) =>
       webhookApi.update(params.sessionId, params.id, params.data),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.webhooks);
     },
   });
 }
@@ -143,8 +150,8 @@ export function useDeleteWebhookMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (params: { sessionId: string; id: string }) => webhookApi.delete(params.sessionId, params.id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.webhooks });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.webhooks);
     },
   });
 }
@@ -165,8 +172,8 @@ export function useCreateTemplateMutation() {
   return useMutation({
     mutationFn: (params: { sessionId: string; data: TemplatePayload }) =>
       templateApi.create(params.sessionId, params.data),
-    onSuccess: (_template, params) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.templates(params.sessionId) });
+    onSettled: (_template, _error, params) => {
+      void readAgain(queryClient, queryKeys.templates(params.sessionId));
     },
   });
 }
@@ -182,7 +189,9 @@ export function useUpdateTemplateMutation() {
       queryClient.setQueryData<MessageTemplate[]>(queryKeys.templates(params.sessionId), rows =>
         rows?.map(row => (row.id === params.id ? saved : row)),
       );
-      void queryClient.invalidateQueries({ queryKey: queryKeys.templates(params.sessionId) });
+    },
+    onSettled: (_saved, _error, params) => {
+      void readAgain(queryClient, queryKeys.templates(params.sessionId));
     },
   });
 }
@@ -191,8 +200,60 @@ export function useDeleteTemplateMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (params: { sessionId: string; id: string }) => templateApi.delete(params.sessionId, params.id),
-    onSuccess: (_template, params) => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.templates(params.sessionId) });
+    onSettled: (_template, _error, params) => {
+      void readAgain(queryClient, queryKeys.templates(params.sessionId));
+    },
+  });
+}
+
+// ── Automation Rule Queries ──────────────────────────────────────────────────
+
+// Every refusal is audited as a failed authentication, so a refused list is asked for once; any other failure keeps
+// the one retry the app gives a query.
+export function useAutomationRulesQuery(sessionId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.automationRules(sessionId),
+    queryFn: () => automationApi.list(sessionId),
+    enabled: enabled && !!sessionId,
+    staleTime: 30_000,
+    retry: (failures, error: Error & { status?: number }) => error.status !== 403 && failures < 1,
+  });
+}
+
+export function useCreateAutomationRuleMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { sessionId: string; data: AutomationRulePayload }) =>
+      automationApi.create(params.sessionId, params.data),
+    onSettled: (_rule, _error, params) => {
+      void readAgain(queryClient, queryKeys.automationRules(params.sessionId));
+    },
+  });
+}
+
+export function useUpdateAutomationRuleMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { sessionId: string; id: string; data: Partial<AutomationRulePayload> }) =>
+      automationApi.update(params.sessionId, params.id, params.data),
+    onSuccess: (saved, params) => {
+      // As for a template: the saved row is in the list before the refetch lands, so reopening it loads what is stored.
+      queryClient.setQueryData<AutomationRule[]>(queryKeys.automationRules(params.sessionId), rows =>
+        rows?.map(row => (row.id === params.id ? saved : row)),
+      );
+    },
+    onSettled: (_saved, _error, params) => {
+      void readAgain(queryClient, queryKeys.automationRules(params.sessionId));
+    },
+  });
+}
+
+export function useDeleteAutomationRuleMutation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (params: { sessionId: string; id: string }) => automationApi.remove(params.sessionId, params.id),
+    onSettled: (_rule, _error, params) => {
+      void readAgain(queryClient, queryKeys.automationRules(params.sessionId));
     },
   });
 }
@@ -219,8 +280,8 @@ export function useCreateApiKeyMutation() {
       deniedPermissions?: ApiKeyCapability[];
       expiresAt?: string;
     }) => apiKeyApi.create(data),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.apiKeys);
     },
   });
 }
@@ -243,8 +304,8 @@ export function useUpdateApiKeyMutation() {
         expiresAt?: string | null;
       };
     }) => apiKeyApi.update(id, data),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.apiKeys);
     },
   });
 }
@@ -253,8 +314,8 @@ export function useDeleteApiKeyMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiKeyApi.delete(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.apiKeys);
     },
   });
 }
@@ -263,8 +324,8 @@ export function useRevokeApiKeyMutation() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiKeyApi.revoke(id),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.apiKeys });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.apiKeys);
     },
   });
 }
@@ -291,6 +352,18 @@ export function useInfraStatusQuery() {
     queryKey: queryKeys.infraStatus,
     queryFn: infraApi.getStatus,
     staleTime: 30_000,
+  });
+}
+
+// A failed read is stale at once: by default every return to the window would walk all the stored files again.
+export function useStorageFileCountQuery(enabled: boolean) {
+  return useQuery({
+    queryKey: queryKeys.storageFileCount,
+    queryFn: infraApi.getStorageFileCount,
+    staleTime: 5 * 60_000,
+    retry: false,
+    refetchOnWindowFocus: query => query.state.status !== 'error',
+    enabled,
   });
 }
 
@@ -325,8 +398,8 @@ export function useCreateInstanceMutation(pluginId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateInstanceInput) => pluginInstancesApi.create(pluginId, body),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.pluginInstances(pluginId) });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.pluginInstances(pluginId));
     },
   });
 }
@@ -335,8 +408,8 @@ export function useRegenerateInstanceSecretMutation(pluginId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (instanceId: string) => pluginInstancesApi.regenerateSecret(pluginId, instanceId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.pluginInstances(pluginId) });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.pluginInstances(pluginId));
     },
   });
 }
@@ -346,8 +419,8 @@ export function useUpdateInstanceMutation(pluginId: string) {
   return useMutation({
     mutationFn: (params: { instanceId: string; body: UpdateInstanceInput }) =>
       pluginInstancesApi.update(pluginId, params.instanceId, params.body),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.pluginInstances(pluginId) });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.pluginInstances(pluginId));
     },
   });
 }
@@ -356,8 +429,8 @@ export function useDeleteInstanceMutation(pluginId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (instanceId: string) => pluginInstancesApi.remove(pluginId, instanceId),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: queryKeys.pluginInstances(pluginId) });
+    onSettled: () => {
+      void readAgain(queryClient, queryKeys.pluginInstances(pluginId));
     },
   });
 }

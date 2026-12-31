@@ -76,7 +76,10 @@ const lib = {
   getContentType: (content: Record<string, unknown> | undefined) => Object.keys(content ?? {})[0],
   isRealMessage: () => true,
   proto: {
-    Message: { ProtocolMessage: { Type: { REVOKE: 0, MESSAGE_EDIT: 14 } } },
+    Message: {
+      fromObject: (content: unknown) => content,
+      ProtocolMessage: { Type: { REVOKE: 0, MESSAGE_EDIT: 14 } },
+    },
     PinInChat: { Type: { PIN_FOR_ALL: 1, UNPIN_FOR_ALL: 2 } },
   },
   BufferJSON: { replacer: (_k: string, v: unknown) => v, reviver: (_k: string, v: unknown) => v },
@@ -175,16 +178,23 @@ const build = async ({ lidKnown, named = lidKnown }: { lidKnown: boolean; named?
   const sock = {
     // WhatsApp answers the number check with the canonical number, whatever digits were asked about.
     onWhatsApp: jest.fn(() => Promise.resolve([{ jid: `${CANON}@s.whatsapp.net`, exists: true }])),
-    sendMessage: jest.fn((jid: string, content: { text?: string; edit?: unknown; react?: unknown; delete?: unknown }) =>
+    sendMessage: jest.fn((jid: string, content: Partial<Record<string, unknown>>) =>
       Promise.resolve({
         key: { id: `OUT-${++sent}`, remoteJid: jid, fromMe: true },
         message:
-          content.react || content.delete || content.edit
+          content.react || content.delete || content.edit || content.pollVote
             ? { protocolMessage: {} }
-            : { extendedTextMessage: { text: content.text } },
-        messageTimestamp: 1_700_000_100 + sent,
+            : content.poll
+              ? {
+                  pollCreationMessage: { name: 'Lunch?', options: [{ optionName: 'Rice' }, { optionName: 'Soup' }] },
+                  messageContextInfo: { messageSecret: Buffer.alloc(32) },
+                }
+              : { extendedTextMessage: { text: content.text } },
+        // Recent, as WhatsApp applies no edit 20 minutes after a message was sent.
+        messageTimestamp: Math.floor(Date.now() / 1000) - 60 + sent,
       }),
     ),
+    waitForMessage: jest.fn().mockResolvedValue({ tag: 'ack', attrs: { class: 'message' } }),
     waUploadToServer: jest.fn(),
     sendPresenceUpdate: jest.fn(() => Promise.resolve()),
     chatModify: jest.fn(() => Promise.resolve()),
@@ -233,6 +243,8 @@ const build = async ({ lidKnown, named = lidKnown }: { lidKnown: boolean; named?
       sessionStore.addLidMappings([{ lid: id, pn }], isReported),
     rememberOwnSend: (id: string | null | undefined) => ownSends.remember(id),
     consumeOwnSend: (id: string | null | undefined) => ownSends.consume(id),
+    newChangeId: () => Promise.resolve(`3EB0CHANGE${++sent}`),
+    announceOwnChange: (change: WAMessage) => events.handleMessagesUpsert({ messages: [change], type: 'append' }),
     putStoredMessage: (msg: WAMessage) => {
       if (msg.key.id) stored.set(msg.key.id, msg);
       return Promise.resolve();
@@ -282,6 +294,9 @@ const build = async ({ lidKnown, named = lidKnown }: { lidKnown: boolean; named?
       answered(messaging.sendTextMessage(...args)),
     sendLocationMessage: (...args: Parameters<BaileysMessaging['sendLocationMessage']>) =>
       answered(messaging.sendLocationMessage(...args)),
+    sendPollMessage: (...args: Parameters<BaileysMessaging['sendPollMessage']>) =>
+      answered(messaging.sendPollMessage(...args)),
+    votePoll: (...args: Parameters<BaileysMessaging['votePoll']>) => messaging.votePoll(...args),
     replyToMessage: (...args: Parameters<BaileysMessaging['replyToMessage']>) =>
       answered(messaging.replyToMessage(...args)),
     forwardMessage: (...args: Parameters<BaileysMessaging['forwardMessage']>) =>
@@ -299,6 +314,7 @@ const build = async ({ lidKnown, named = lidKnown }: { lidKnown: boolean; named?
   const hooks = new HookManager();
   const announced = jest.spyOn(hooks, 'execute');
   const pacing = {
+    handOver: (_: string, send: () => unknown) => send(),
     assertSendAllowed: () => Promise.resolve(() => undefined),
     recordSendSuccess: () => undefined,
     recordSendFailure: () => undefined,
@@ -440,10 +456,13 @@ describe('a send to a number WhatsApp holds under other digits than the caller w
   const asked = (w: World): string[] =>
     w.sock.executeUSyncQuery.mock.calls.flatMap((call: unknown[]) => (call[0] as Query).users.map(user => user.id));
   /** A send to the other spelling that went to a lid WhatsApp does not name for the number: the pair stays display data. */
-  const unnamedSend = async (echoFirst: boolean): Promise<World> => {
+  const unnamedSend = async (
+    echoFirst: boolean,
+    send = (w: World): Promise<unknown> => w.sender.sendText(w.S, { chatId: typed, text: 'hello' }),
+  ): Promise<World> => {
     const w = await build({ lidKnown: true, named: false });
     w.echoFirst = echoFirst;
-    await w.sender.sendText(w.S, { chatId: typed, text: 'hello' });
+    await send(w);
     await waitUntil(() => asked(w).length === 1, 3000);
     await w.settle();
     return w;
@@ -762,6 +781,17 @@ describe('a send to a number WhatsApp holds under other digits than the caller w
 
         expect(w.sock.chatModify).toHaveBeenCalledTimes(1);
         expect(sentSince(w)).toEqual([lid, lid]);
+      });
+
+      it('votes on a poll sent so, naming the number, in the chat it is stored in', async () => {
+        const w = await unnamedSend(echoFirst, ({ sender, S }) =>
+          sender.sendPoll(S, { chatId: typed, name: 'Lunch?', options: ['Rice', 'Soup'] }),
+        );
+        const vote = { chatId: canon, pollMessageId: 'OUT-1', options: ['Soup'] };
+
+        expect(await outcome(() => w.service.votePoll(w.S, vote))).toBe('ok');
+
+        expect(sentSince(w)).toEqual([lid]);
       });
 
       it('forwards it and quotes it naming the number; the reply goes where a send to the number goes', async () => {

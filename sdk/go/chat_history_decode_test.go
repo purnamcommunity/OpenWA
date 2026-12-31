@@ -13,7 +13,7 @@ func TestChatHistoryMessageDecodesEngineFields(t *testing.T) {
 	  "id":"true_628@c.us_ABC","from":"628@c.us","to":"629@c.us","chatId":"628@c.us",
 	  "body":"","type":"call","timestamp":1719312000,"fromMe":false,"isGroup":false,
 	  "kind":"individual","ephemeralDuration":604800,"isForwarded":true,"forwardingScore":2,
-	  "hdCopyOf":"false_628@c.us_ORIGINAL",
+	  "hdCopyOf":"false_628@c.us_ORIGINAL","isAiGenerated":true,
 	  "call":{"video":true,"missed":false},
 	  "contact":{"pushName":"Budi","number":"628","isMyContact":true,"verifiedLevel":0,"labels":["vip"]}
 	}`)
@@ -27,6 +27,9 @@ func TestChatHistoryMessageDecodesEngineFields(t *testing.T) {
 	}
 	if !m.IsForwarded || m.ForwardingScore != 2 {
 		t.Errorf("forwarded = %v score = %d, want true and 2", m.IsForwarded, m.ForwardingScore)
+	}
+	if !m.IsAIGenerated {
+		t.Error("isAiGenerated = false, want true")
 	}
 	if m.HDCopyOf != "false_628@c.us_ORIGINAL" {
 		t.Errorf("hdCopyOf = %q", m.HDCopyOf)
@@ -83,6 +86,23 @@ func TestChatSummaryDecodesOptionalLastMessageType(t *testing.T) {
 	}
 	if _, ok := empty["lastMessageType"]; ok {
 		t.Fatal("absent type must stay omitted")
+	}
+}
+
+func TestChatSummaryDecodesOptionalLastMessageFromMe(t *testing.T) {
+	var chats []ChatSummary
+	body := `[{"id":"own@c.us","lastMessageFromMe":true},{"id":"theirs@c.us","lastMessageFromMe":false},{"id":"empty@c.us"}]`
+	if err := json.Unmarshal([]byte(body), &chats); err != nil {
+		t.Fatal(err)
+	}
+	if own := chats[0].LastMessageFromMe; own == nil || !*own {
+		t.Fatal("own message must decode to true")
+	}
+	if theirs := chats[1].LastMessageFromMe; theirs == nil || *theirs {
+		t.Fatal("the other party's message must decode to false")
+	}
+	if chats[2].LastMessageFromMe != nil {
+		t.Fatal("absent direction must stay nil, not false")
 	}
 }
 

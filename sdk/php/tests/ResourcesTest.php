@@ -67,6 +67,19 @@ class ResourcesTest extends TestCase
         $this->assertSame('http://localhost:2785/api/sessions/s1/start?relink=false', $backend->lastCall()['url']);
     }
 
+    /** 0 turns the limit off and null follows the server again, so neither may be lost on the way out or back. */
+    public function testUpdateConfigSendsAndReadsThePacingLimits(): void
+    {
+        foreach ([3000, 0, null] as $value) {
+            $limits = ['minGapMs' => $value, 'maxPerHour' => $value];
+            $backend = new MockBackend();
+            $backend->on(200, $limits);
+            $config = $backend->makeClient()->sessions->updateConfig('s1', $limits);
+            $this->assertSame($limits, $backend->lastCall()['body']);
+            $this->assertSame($limits, $config);
+        }
+    }
+
     public function testQrPairingStats(): void
     {
         $backend = new MockBackend();
@@ -476,6 +489,20 @@ class ResourcesTest extends TestCase
         $this->assertArrayNotHasKey('lastMessageType', $chats[1]);
     }
 
+    public function testChatsKeepFalseApartFromAnOmittedLastMessageFromMe(): void
+    {
+        $backend = new MockBackend();
+        $backend->on(200, [
+            ['id' => 'own@c.us', 'lastMessageFromMe' => true],
+            ['id' => 'theirs@c.us', 'lastMessageFromMe' => false],
+            ['id' => 'empty@c.us'],
+        ]);
+        $chats = $backend->makeClient()->chats->list('s');
+        $this->assertTrue($chats[0]['lastMessageFromMe']);
+        $this->assertFalse($chats[1]['lastMessageFromMe']);
+        $this->assertArrayNotHasKey('lastMessageFromMe', $chats[2]);
+    }
+
     public function testChats(): void
     {
         $backend = new MockBackend();
@@ -597,7 +624,7 @@ class ResourcesTest extends TestCase
         $backend->on(200, ['statusId' => 's3', 'timestamp' => '2025-01-01T00:00:00.000Z', 'expiresAt' => '2025-01-02T00:00:00.000Z']);
         $backend->on(200, ['statusId' => 's4', 'timestamp' => '2025-01-01T00:00:00.000Z', 'expiresAt' => '2025-01-02T00:00:00.000Z']);
         $client = $backend->makeClient();
-        // `recipients` is forwarded verbatim (required on Baileys, ignored by whatsapp-web.js); media posts
+        // `recipients` is forwarded verbatim (required on Baileys, refused by whatsapp-web.js); media posts
         // use a nested {image|video|audio:{...}} body.
         $client->status->sendText('s', ['text' => 'hi', 'recipients' => ['628123456789@c.us']]);
         $this->assertSame(['text' => 'hi', 'recipients' => ['628123456789@c.us']], $backend->lastCall()['body']);
@@ -655,6 +682,17 @@ class ResourcesTest extends TestCase
         $this->assertSame('/api/sessions/s/messages/c1/m1/media', $call['path']);
         $this->assertSame('PNG_BYTES', $media['data']);
         $this->assertSame('image/png', $media['contentType']);
+    }
+
+    public function testStoreMediaPostsToTheMediaRouteOfTheMessage(): void
+    {
+        $stored = ['mimetype' => 'image/jpeg', 'sizeBytes' => 48213, 'fetched' => true];
+        $backend = (new MockBackend())->on(200, $stored);
+        $this->assertSame($stored, $backend->makeClient()->messages->storeMedia('s', 'c1', 'm1'));
+        $call = $backend->lastCall();
+        $this->assertSame('POST', $call['method']);
+        $this->assertSame('/api/sessions/s/messages/c1/m1/media', $call['path']);
+        $this->assertNull($call['body']);
     }
 
     public function testStatusMediaReturnsStoredBytes(): void

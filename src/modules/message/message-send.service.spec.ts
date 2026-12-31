@@ -46,6 +46,7 @@ const realCaptureSessionWrites = sessionWriteScope.captureSessionWrites;
 /** Pacing is off by default in these tests; the governor's own spec covers its behaviour. */
 const inertPacing = (): SendPacingService =>
   ({
+    handOver: (_: string, send: () => unknown) => send(),
     assertSendAllowed: jest.fn().mockResolvedValue(undefined),
     recordSendFailure: jest.fn(),
     recordSendSuccess: jest.fn(),
@@ -126,6 +127,7 @@ describe('MessageSendService', () => {
         {
           provide: SendPacingService,
           useValue: {
+            handOver: (_: string, send: () => unknown) => send(),
             assertSendAllowed: jest.fn().mockResolvedValue(undefined),
             recordSendFailure: jest.fn(),
             recordSendSuccess: jest.fn(),
@@ -210,6 +212,24 @@ describe('MessageSendService', () => {
         await jest.runOnlyPendingTimersAsync();
         await sending;
         randomValue.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    // An engine refuses the typing for an id it refuses the send to, and that refusal must not wait out the pause.
+    it('goes on to the send without the pause when the engine refuses the typing', async () => {
+      jest.useFakeTimers();
+      delete process.env.SIMULATE_TYPING;
+      process.env.SIMULATE_TYPING_MAX_MS = '5000';
+      mockEngine.sendChatState.mockRejectedValueOnce(new BadRequestException('not an id WhatsApp accepts'));
+      const sending = service.sendText('sess-1', { chatId: '628123456789@c.us', text: 'x'.repeat(100) });
+      try {
+        await jest.advanceTimersByTimeAsync(1);
+        expect(mockEngine.sendTextMessage).toHaveBeenCalledTimes(1);
+        await sending;
+      } finally {
+        await jest.runOnlyPendingTimersAsync();
+        await sending;
         jest.useRealTimers();
       }
     });
@@ -810,7 +830,7 @@ describe('MessageSendService', () => {
         { id: 'msg-uuid-1', status: MessageStatus.PENDING },
         expect.objectContaining({ status: MessageStatus.SENT, echoOf: 'wa-msg-1' }),
       ]);
-      expect(update.mock.calls[2]).toEqual([
+      expect(update.mock.calls[3]).toEqual([
         { sessionId: 'sess-1', waMessageId: 'wa-msg-1' },
         { timestamp: 1706868000 },
       ]);
@@ -1582,7 +1602,7 @@ describe('MessageSendService', () => {
 
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { sessionId: 'sess-1', waMessageId: 'wa-quoted-9' },
-        select: { id: true, body: true },
+        select: { id: true, type: true, body: true },
       });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1591,6 +1611,23 @@ describe('MessageSendService', () => {
           }) as unknown,
         }),
       );
+    });
+
+    // whatsapp-web.js keeps the map picture of a location in its body, and rows of earlier versions hold the preview of
+    // other kinds there.
+    it.each([
+      ['the map of a location', 'location', '/9j/4AAQSkZJRgABAQAA', ''],
+      ['the picture an earlier version stored for a prompt', 'unknown', 'iVBORw0KGgoAAAANSUhEUg==', ''],
+      ['the text of a location', 'location', 'Our shop', 'Our shop'],
+      ['a text that looks like a picture', 'text', '/9j/4AAQSkZJRgABAQAA', '/9j/4AAQSkZJRgABAQAA'],
+      ['a message without a text', 'image', null, ''],
+    ])('stores as the quote what was written, for %s', async (_label, type, body, quoted) => {
+      (repository.findOne as jest.Mock).mockResolvedValueOnce({ id: 'row-9', type, body });
+
+      await service.sendText('sess-1', { chatId: 'test@c.us', text: 'hi', quotedMessageId: 'wa-quoted-9' });
+
+      const [[row]] = (repository.create as jest.Mock).mock.calls as [[{ metadata: { quotedMessage: unknown } }]];
+      expect(row.metadata.quotedMessage).toEqual({ id: 'wa-quoted-9', body: quoted });
     });
 
     it('still stores the quote when the quoted row cannot be read', async () => {
@@ -1931,7 +1968,7 @@ describe('MessageSendService', () => {
       // into another session's outgoing row.
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { sessionId: 'sess-1', chatId: In(['test@c.us', 'test@s.whatsapp.net']), waMessageId: 'PROMPT-1' },
-        select: { id: true, body: true },
+        select: { id: true, type: true, body: true },
       });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1980,6 +2017,7 @@ describe('MessageSendService', () => {
           toUnixSeconds: (ts: number) => ts,
           loadLib: () =>
             Promise.resolve({
+              proto: { Message: { fromObject: (c: unknown) => c } },
               normalizeMessageContent: (c: unknown) => c,
               getContentType: (c: Record<string, unknown> | undefined) =>
                 Object.keys(c ?? {}).find(k => k === 'conversation' || k.includes('Message')),
@@ -2300,8 +2338,13 @@ describe('MessageSendService', () => {
 
       await expect(service.sendText('sess-1', { chatId: 'test@c.us', text: 'hi' })).rejects.toThrow('refused');
 
-      expect(release).toHaveBeenCalledTimes(1);
-      expect(release).toHaveBeenCalledWith(true);
+      // Settled once more as the refusal proves nothing went out: that frees its place in the hour, the row still counts.
+      expect(release.mock.calls).toEqual([[true], []]);
+
+      release.mockClear();
+      mockEngine.sendTextMessage.mockRejectedValueOnce(new Error('timeout'));
+      await expect(service.sendText('sess-1', { chatId: 'test@c.us', text: 'hi' })).rejects.toThrow('timeout');
+      expect(release.mock.calls).toEqual([[true]]);
     });
 
     // Retiring a session settles every admission whose send still holds a subscription. A send that has
@@ -2626,7 +2669,8 @@ describe('MessageSendService', () => {
        * when a `delivered` ack won the race, writing SENT here dragged the row back and the
        * dashboard showed one tick for a message the recipient already had.
        */
-      const [, sentPatch] = (repository.update as jest.Mock).mock.calls[2] as [unknown, object];
+      const [, sentPatch] = (repository.update as jest.Mock).mock.calls[3] as [unknown, object];
+      expect(sentPatch).toHaveProperty('timestamp');
       expect(sentPatch).not.toHaveProperty('status');
       expect(repository.delete).toHaveBeenCalledWith({ id: 'msg-uuid-1', echoOf: 'wa-msg-1' });
     });
@@ -2640,7 +2684,7 @@ describe('MessageSendService', () => {
       await service.sendImage('sess-1', { chatId: '621@c.us', base64: 'QUJD', mimetype: 'image/png' });
 
       // eslint-disable-next-line @typescript-eslint/no-unsafe-member-access
-      const patch = (repository.update as jest.Mock).mock.calls[2]?.[1] as Record<string, unknown> | undefined;
+      const patch = (repository.update as jest.Mock).mock.calls[3]?.[1] as Record<string, unknown> | undefined;
       expect((patch?.metadata as { media?: { data?: string } } | undefined)?.media?.data).toBe('QUJD');
       expect(repository.delete).toHaveBeenCalledWith({ id: 'msg-uuid-1', echoOf: 'wa-msg-1' });
     });

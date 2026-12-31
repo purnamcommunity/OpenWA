@@ -7,6 +7,7 @@ import type {
   MessageResult,
 } from '../../engine/interfaces/whatsapp-engine.interface';
 import { SendPacingService, countsTowardSendBreaker, sentNothing } from '../message/send-pacing.service';
+import { wasNeverWritten } from '../../common/errors/engine-not-sent.error';
 import { HookManager, applySendingGate } from '../../core/hooks';
 import { sendChatId } from '../../engine/identity/wa-id';
 import { clientFacingSsrfError } from '../../common/media/client-facing-ssrf-error';
@@ -97,6 +98,8 @@ export class CatalogService {
       // One whose outcome is unknown stays held for a window from now: its own-send echo may still write
       // the row.
       settle?.(engineAsked && !sentNothing(error));
+      // Its place in the hour is free, for no message was on its way.
+      if (wasNeverWritten(error)) settle?.();
       throw clientFacingSsrfError(error);
     }
   }
@@ -107,7 +110,7 @@ export class CatalogService {
    */
   private async recordedSend(sessionId: string, send: () => Promise<MessageResult>): Promise<MessageResult> {
     try {
-      const result = await send();
+      const result = await this.pacing.handOver(sessionId, send);
       this.pacing.recordSendSuccess(sessionId);
       return result;
     } catch (error) {

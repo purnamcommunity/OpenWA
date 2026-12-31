@@ -52,6 +52,8 @@ describe('mapBaileysMessageType (baileys content-type -> neutral MessageType)', 
     ['videoMessage', false, 'video'],
     // A round video note is a VideoMessage under its own key.
     ['ptvMessage', false, 'video'],
+    ['instantImageMessage', false, 'image'],
+    ['instantVideoMessage', false, 'video'],
     ['audioMessage', false, 'audio'],
     ['audioMessage', true, 'voice'],
     ['documentMessage', false, 'document'],
@@ -165,6 +167,9 @@ describe('extractBaileysBody (inbound text/caption + interactive shapes)', () =>
   it('returns empty string when no extractable text is present', () => {
     expect(extractBaileysBody({})).toBe('');
     expect(extractBaileysBody({ interactiveMessage: {} })).toBe('');
+    expect(extractBaileysBody({ liveLocationMessage: {}, listMessage: {}, orderMessage: {}, productMessage: {} })).toBe(
+      '',
+    );
     expect(extractBaileysBody({ templateMessage: {} })).toBe('');
   });
 
@@ -240,12 +245,41 @@ describe('extractBaileysBody (inbound text/caption + interactive shapes)', () =>
   });
 });
 
+describe('extractBaileysBody (what somebody wrote with something else)', () => {
+  const caption = 'See this';
+  it.each<[string, BaileysBodyContent]>([
+    ['a live location', { liveLocationMessage: { caption } }],
+    ['an invite to a group', { groupInviteMessage: { caption } }],
+    ['an invite to manage a channel', { newsletterAdminInviteMessage: { caption } }],
+    ['an invite to follow a channel', { newsletterFollowerInviteMessageV2: { caption } }],
+    [
+      'a template that holds an interactive message',
+      { templateMessage: { interactiveMessageTemplate: { body: { text: caption } } } },
+    ],
+    ['an order with a note', { orderMessage: { message: caption, orderTitle: 'Order 1' } }],
+    ['a product with a text', { productMessage: { body: caption, product: { title: 'Mug' } } }],
+  ])('reads the text of %s', (_label, content) => {
+    expect(extractBaileysBody(content)).toBe(caption);
+  });
+
+  it.each<[string, BaileysBodyContent]>([
+    ['a list', { listMessage: { description: '', title: 'Menu' } }],
+    ['an order', { orderMessage: { message: '', orderTitle: 'Menu' } }],
+    ['a product', { productMessage: { body: '', product: { title: 'Menu' } } }],
+    ['a catalog', { productMessage: { catalog: { title: 'Menu' } } }],
+  ])('answers the title of %s nobody wrote a text with', (_label, content) => {
+    expect(extractBaileysBody(content)).toBe('Menu');
+  });
+});
+
 describe('setBaileysText (an edit written back where extractBaileysBody reads it)', () => {
   it.each([
     ['a plain text', { conversation: 'before' }],
     ['an extended text', { extendedTextMessage: { text: 'before', matchedText: 'https://example.com' } }],
     ['a photo caption', { imageMessage: { caption: 'before', url: 'https://mmg.example/x' } }],
     ['a video caption', { videoMessage: { caption: 'before' } }],
+    ['an instant photo caption', { instantImageMessage: { caption: 'before', url: 'https://mmg.example/x' } }],
+    ['an instant video caption', { instantVideoMessage: { caption: 'before' } }],
     ['a document caption', { documentMessage: { caption: 'before', fileName: 'a.pdf' } }],
   ])('rewrites %s and keeps the rest of the content', (_kind, content) => {
     const copy = structuredClone(content);
@@ -280,6 +314,8 @@ describe('extractBaileysContext (quoted body shares the live body extractor)', (
 
   it('still carries captions and plain text from the classic sources', () => {
     expect(quoted({ imageMessage: { caption: 'pic' } })?.body).toBe('pic');
+    expect(quoted({ instantImageMessage: { caption: 'gone tomorrow' } })?.body).toBe('gone tomorrow');
+    expect(quoted({ instantVideoMessage: { caption: 'gone tomorrow' } })?.body).toBe('gone tomorrow');
     expect(quoted({ conversation: 'the original' })?.body).toBe('the original');
     expect(quoted({ stickerMessage: {} })?.body).toBe('');
   });
@@ -1024,6 +1060,40 @@ describe('extractBaileysButtons (prompt choices Sim/Não / list rows)', () => {
     ]);
   });
 
+  it('extracts the native-flow quick replies of a template that holds an interactive message', () => {
+    const prompt = {
+      templateMessage: {
+        interactiveMessageTemplate: {
+          nativeFlowMessage: {
+            buttons: [
+              { name: 'cta_url', buttonParamsJson: JSON.stringify({ display_text: 'Open', url: 'https://a.example' }) },
+              { name: 'quick_reply', buttonParamsJson: JSON.stringify({ id: 'yes', display_text: 'Sim' }) },
+            ],
+          },
+        },
+      },
+    };
+    expect(extractBaileysButtons(prompt, 'templateMessage')).toEqual([{ id: 'yes', text: 'Sim' }]);
+    expect(resolveBaileysButtonClick(prompt, 'templateMessage', 'yes')).toEqual({
+      ok: true,
+      payload: {
+        id: 'yes',
+        text: 'Sim',
+        index: 1,
+        content: { buttonReply: { displayText: 'Sim', id: 'yes', index: 1 }, type: 'template' },
+      },
+    });
+    // Buttons of its own come first, and other kinds never look there.
+    const both = {
+      templateMessage: {
+        ...prompt.templateMessage,
+        hydratedTemplate: { hydratedButtons: [{ quickReplyButton: { id: 'own', displayText: 'Own' } }] },
+      },
+    };
+    expect(extractBaileysButtons(both, 'templateMessage')).toEqual([{ id: 'own', text: 'Own' }]);
+    expect(extractBaileysButtons(prompt, 'interactiveMessage')).toBeUndefined();
+  });
+
   it('extracts interactiveMessage native-flow quick replies', () => {
     expect(
       extractBaileysButtons(
@@ -1760,6 +1830,25 @@ describe('what is no message of its own', () => {
       ['a pin that merged after a fast-ratchet distribution', { [FAST_RATCHET]: {}, pinInChatMessage: {} }],
     ])('leaves nothing of the update of %s received from a contact but its id', (_what, content) => {
       expect(withoutNonContentMessage(raised(content), lib)).toBeUndefined();
+    });
+
+    // The event buffer adds the message's one to the mark, or to the zero of its undo, and keeps the stamp of the action.
+    it.each([
+      ['a mark set by hand', -1],
+      ['the undo of one', 0],
+    ])('leaves %s that came in the same flush', (_what, value) => {
+      const stamp = Symbol.for('openwa.sync-action.unreadCount');
+      const update = { ...raised(PIN), [stamp]: { at: 1700000030000, value } };
+      expect(withoutNonContentMessage(update, lib)).toEqual({
+        id: CHAT_ID,
+        unreadCount: value,
+        [stamp]: update[stamp],
+      });
+      const flush = Object.assign(raised(PIN, { unreadCount: 2 }), { [stamp]: update[stamp] });
+      expect(withoutNonContentOnlyFlush(flush, lib, 2)).toMatchObject({ id: CHAT_ID, unreadCount: value });
+      // The library takes the count out of the update when a read of the message brings it to zero.
+      delete flush.unreadCount;
+      expect(withoutNonContentOnlyFlush(flush, lib, 1)).toMatchObject({ id: CHAT_ID, unreadCount: value });
     });
 
     it("leaves nothing of the update of a message of the account's own but its id", () => {

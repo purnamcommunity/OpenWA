@@ -240,9 +240,7 @@ class SuccessResult(TypedDict, total=False):
 class ParticipantResult(TypedDict):
     """One entry per requested participant, in the order they were requested.
 
-    ``success`` is true only when the engine confirmed the change for this participant. Engines that
-    confirm the batch rather than each member report one success entry per requested id, so a true
-    here does not always mean the engine spoke about that participant individually.
+    ``success`` is true only when the engine confirmed the change for this participant.
     """
 
     id: str
@@ -439,6 +437,10 @@ class SessionConfig(TypedDict):
     ``None`` on ``maxReconnectAttempts`` means unlimited -- not unset; ``None`` on ``linkPreview``
     means the engine's own default. ``autoRejectCalls`` works on
     Baileys only: whatsapp-web.js stores the flag but cannot reject a call, so calls keep ringing there.
+    ``minGapMs`` is this session's own minimum gap between two sends, in milliseconds: 0 for none even when
+    ``SEND_PACING_MIN_GAP_MS`` sets one, ``None`` when it follows ``SEND_PACING_MIN_GAP_MS``.
+    ``maxPerHour`` is its own hourly cap, the most sends in any 60 minutes: 0 for none even when
+    ``SEND_PACING_MAX_PER_HOUR`` sets one, ``None`` when it follows ``SEND_PACING_MAX_PER_HOUR``.
     """
 
     autoRejectCalls: bool
@@ -446,6 +448,8 @@ class SessionConfig(TypedDict):
     reconnectBaseDelay: int
     linkPreview: bool | None
     quietHours: QuietHoursSetting | Literal[False] | None
+    minGapMs: int | None
+    maxPerHour: int | None
 
 
 class UpdateSessionConfigRequest(TypedDict, total=False):
@@ -455,7 +459,11 @@ class UpdateSessionConfigRequest(TypedDict, total=False):
     can express. ``autoRejectCalls`` works on Baileys only: whatsapp-web.js stores the flag but cannot
     reject a call, so calls keep ringing there. ``linkPreview`` is the preview of a send-text or
     send-template that sets neither ``linkPreview`` nor ``customLinkPreview``; ``None`` restores the
-    engine's default.
+    engine's default. ``minGapMs`` is the minimum gap between two sends of this session, in whole
+    milliseconds up to 3600000: a send that comes sooner is refused with ``429 SEND_PACING_LIMITED``. 0 opts
+    out of ``SEND_PACING_MIN_GAP_MS``, ``None`` follows it again. ``maxPerHour`` is the most sends of this
+    session in any 60 minutes, up to 10000: one more is refused the same way. 0 opts out of
+    ``SEND_PACING_MAX_PER_HOUR``, ``None`` follows it again.
     """
 
     autoRejectCalls: bool | None
@@ -463,6 +471,8 @@ class UpdateSessionConfigRequest(TypedDict, total=False):
     reconnectBaseDelay: int | None
     linkPreview: bool | None
     quietHours: QuietHoursSetting | Literal[False] | None
+    minGapMs: int | None
+    maxPerHour: int | None
 
 
 class CreateSessionRequest(TypedDict):
@@ -809,6 +819,8 @@ ChatHistoryMessage = TypedDict(
         "ephemeralDuration": NotRequired[int],
         "isForwarded": NotRequired[bool],
         "forwardingScore": NotRequired[int],
+        # True when WhatsApp marks the message as written by a business's AI agent.
+        "isAiGenerated": NotRequired[bool],
         # On a copy sent beside a photo or video (in HD, for instance): the id of the message it copies.
         "hdCopyOf": NotRequired[str],
         "author": NotRequired[Jid],
@@ -902,6 +914,17 @@ class MessageReceiptsResponse(TypedDict):
     playedRemaining: NotRequired[int]
 
 
+class StoreMessageMediaResponse(TypedDict):
+    """The stored file of a message, as messages.store_media answers it."""
+
+    mimetype: str
+    # Left out for a file stored already when the storage does not tell its size.
+    sizeBytes: NotRequired[int]
+    filename: NotRequired[str]
+    # True when the file was fetched from WhatsApp now, False when it was stored already.
+    fetched: bool
+
+
 # ── Bulk ──────────────────────────────────────────────────────────
 
 
@@ -954,6 +977,9 @@ class BatchError(TypedDict):
     # With SEND_PACING_LIMITED: the rule that refused, and the seconds to wait from then on.
     reason: NotRequired[str]
     retryAfterSeconds: NotRequired[int]
+    # With SEND_FAILED: True when the message may have gone out all the same. Check the chat
+    # before sending to this recipient again.
+    outcomeUnknown: NotRequired[bool]
 
 
 class BatchMessageResult(TypedDict):
@@ -1336,6 +1362,8 @@ class ChatSummary(TypedDict):
     lastMessage: NotRequired[str]
     lastActivity: NotRequired["ChatActivityPreview"]
     lastMessageType: NotRequired[MessageType]
+    # Whether this account sent the last message, on any of its devices. Absent means unknown, not False.
+    lastMessageFromMe: NotRequired[bool]
     timestamp: int
     kind: ChatKind
     archived: bool
@@ -1488,7 +1516,7 @@ class ClickButtonRequest(TypedDict):
 
 
 class StarMessageRequest(TypedDict):
-    """Star or unstar a message. Best-effort on whatsapp-web.js."""
+    """Star or unstar a message. whatsapp-web.js answers 403 for one it will not star."""
 
     chatId: str
     messageId: str

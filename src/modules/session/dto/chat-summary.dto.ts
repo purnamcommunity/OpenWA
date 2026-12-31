@@ -44,8 +44,8 @@ export class ChatSummaryDto {
 
   @ApiProperty({
     description:
-      "The chat's name, an empty string for a Baileys chat held under a privacy id (@lid) that has no saved, " +
-      'verified or push name, which a client titles by `phone`.',
+      "The chat's name. It can be an empty string for a Baileys chat held under a privacy id (@lid), which a client " +
+      'titles by `phone`.',
     example: 'Alice',
   })
   name!: string;
@@ -80,6 +80,14 @@ export class ChatSummaryDto {
     example: 'image',
   })
   lastMessageType?: MessageType;
+
+  @ApiPropertyOptional({
+    description:
+      'Whether this account sent the message lastMessage was built from, on any of its devices. Absent when ' +
+      'the chat has no such message or the engine cannot read its direction: unknown, not false.',
+    example: false,
+  })
+  lastMessageFromMe?: boolean;
 
   @ApiProperty({ description: 'Archived state, as set via POST /sessions/{sessionId}/chats/archive.', example: false })
   archived!: boolean;

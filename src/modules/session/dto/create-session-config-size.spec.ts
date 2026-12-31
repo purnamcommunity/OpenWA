@@ -33,6 +33,8 @@ describe('POST /sessions config size', () => {
       reconnectBaseDelay: 300_000,
       linkPreview: false,
       quietHours: { start: 22, end: 10, timeZone: 'America/Argentina/ComodRivadavia' },
+      minGapMs: 3_600_000,
+      maxPerHour: 10_000,
     };
 
     await expect(validate({ name: 'largest-config', config: largest })).resolves.toBeDefined();

@@ -7,6 +7,7 @@ import type { GroupMetadata, WASocket } from '@whiskeysockets/baileys';
 import { BaileysChannels } from './baileys-channels';
 import { BaileysCatalog } from './baileys-catalog';
 import { BaileysContacts } from './baileys-contacts';
+import { assertBuildableId } from './baileys-identity-query';
 import { BaileysEvents, keptInboundRaw, revivedInbound, type GroupMember, type StoredChange } from './baileys-events';
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import { BaileysGroups } from './baileys-groups';
@@ -27,6 +28,7 @@ import {
   ContactCard,
   EngineEventCallbacks,
   EngineStatus,
+  FoundMessageMedia,
   Group,
   GroupInfo,
   GroupMemberAddMode,
@@ -67,6 +69,7 @@ import { baileysAuthDir } from '../auth-dir-paths';
 import { BaileysSessionStore } from './baileys-session-store';
 import { inboundMediaConcurrency } from './inbound-media-cap';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
+import { readGroupMetadata } from './baileys-group-metadata-cache';
 import { BAILEYS_QUERY_BUDGET_MS, withQueryDeadline } from './baileys-query-deadline';
 
 // The implementation moved with connectInner to BaileysLifecycle; it remains part of this module's
@@ -124,6 +127,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
 
   /** Ids of the messages this session sent through the API, until each one's library echo returns. */
   private readonly ownSends = new OwnSendRegistry();
+  /** The reactions, edits, deletes, pins, votes and member labels this session sent: their ids name no message. */
+  private readonly ownChanges = new OwnSendRegistry();
 
   constructor(private readonly config: BaileysAdapterConfig) {
     // Isolate each session's auth state under its own subdirectory of the shared auth dir.
@@ -159,13 +164,7 @@ export class BaileysAdapter implements IWhatsAppEngine {
     const readGroupMembers = async (groupId: string): Promise<GroupMember[] | null> => {
       const sock = this.sock;
       if (!sock) return null;
-      const query = () =>
-        withQueryDeadline(
-          sock.groupMetadata(groupId),
-          BAILEYS_QUERY_BUDGET_MS,
-          'WhatsApp did not answer the group metadata query in time',
-        );
-      return membersOf((await this.lifecycle.groupMetadata.read(groupId, query)) ?? (await query()));
+      return membersOf(await readGroupMetadata(this.lifecycle.groupMetadata, sock, groupId));
     };
     const host: BaileysEngineHost = {
       // Read after a delegate's awaits too, when a stop or logout may have torn the socket down since
@@ -230,6 +229,25 @@ export class BaileysAdapter implements IWhatsAppEngine {
       pendingEditOf: (messageId, target) => this.events.pendingEditOf(messageId, target),
       rememberOwnSend: id => this.ownSends.remember(id),
       consumeOwnSend: id => this.ownSends.consume(id),
+      newChangeId: async () => {
+        const id = (await this.loadLib()).generateMessageIDV2(this.sock?.user?.id);
+        this.ownSends.remember(id);
+        this.ownChanges.remember(id);
+        return id;
+      },
+      rememberOwnChange: change => this.ownChanges.remember(change.key.id, change),
+      sentChange: id => this.ownChanges.get(id),
+      isWithdrawn: async id => {
+        const { key, editedMessage } = this.ownChanges.get(id)?.message?.protocolMessage ?? {};
+        const messageId = (editedMessage && key?.id) || id;
+        return (await this.lifecycle.resendGuard.isWithdrawn(messageId)) || this.events.wasOwnTakenBack(messageId);
+      },
+      withdraw: (id, deletion) => this.lifecycle.resendGuard.withdraw(id, deletion),
+      isOwnChange: id => this.ownChanges.has(id),
+      wasSent: (chat, id) => this.lifecycle.resendGuard.wasSent(chat, id),
+      noteReceived: (chat, id) => this.lifecycle.resendGuard.noteReceived(chat, id),
+      isOneCopy: (chat, id) => this.lifecycle.resendGuard.isOneCopy(chat, id),
+      announceOwnChange: change => this.events.handleMessagesUpsert({ messages: [change], type: 'append' }),
       getAdmitInbound: () => this.callbacks.admitInbound,
       getLoadedLib: () => this.lifecycle.loadedLib,
       getOnMessage: () => this.callbacks.onMessage,
@@ -281,6 +299,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
         });
       },
       isChangeKept: targetId => this.callbacks.isChangeKept?.(targetId) === true,
+      isMessageKept: messageId => this.callbacks.isMessageKept?.(messageId) === true,
+      postedStatus: id => this.statusOps.posted(id),
       isStoredCopyKept: messageId => this.callbacks.isStoredCopyKept?.(messageId) === true,
       accountClears: () => this.accountClears,
       isReady: () => this.getStatus() === EngineStatus.READY,
@@ -302,22 +322,38 @@ export class BaileysAdapter implements IWhatsAppEngine {
       recordLidMapping: (lid, pn, isReported = true) =>
         this.sessionStore.addLidMappings([{ lid: `${userPart(lid)}@lid`, pn }], isReported),
       mapMessage: (msg, contentType, opts) => this.events.mapMessage(msg, contentType, opts),
+      downloadFile: (msg, declared) => this.events.downloadFile(msg, declared),
       listContacts: () => this.sessionStore.listContacts(),
       contactCount: () => this.sessionStore.listContacts().length,
       findContact: contactId => this.sessionStore.findContact(contactId),
       resolvePhone: contactId => this.sessionStore.resolvePhone(contactId),
       resolveConfirmedPhone: jid => this.sessionStore.resolveConfirmedPhone(jid),
       findPersistedLidPhone: lid => this.config.lidMappingStore?.findPhoneForLid?.(lid) ?? Promise.resolve(null),
+      phoneOfLid: async lid => {
+        const table = this.config.lidMappingStore;
+        const phone = this.sessionStore.resolveConfirmedPhone(lid) ?? (await table?.findPhoneForLid?.(lid)) ?? null;
+        if (!phone) return null;
+        // A number reported for another LID too has changed hands, and the pairs do not tell who holds it now.
+        const others = ((await table?.findLidsForPhone?.(phone)) ?? []).filter(other => other !== userPart(lid));
+        return others.length || this.sessionStore.mapsManyLids(phone) ? null : phone;
+      },
+      lidOfPhone: phone => this.contacts.getContactLid(phone),
       listChats: () => this.sessionStore.listChats(),
       lastMessage: chatId => this.sessionStore.lastMessage(chatId),
       lastInboundMessage: chatId => this.sessionStore.lastInboundMessage(chatId),
+      newestInboundId: chatId => this.sessionStore.newestInboundId(chatId),
       hasUnrecordedInbound: chatId => this.sessionStore.followsLastInbound(chatId, this.events.receivedInFlight()),
       isMarkedUnread: chatId => this.sessionStore.isMarkedUnread(chatId),
       clearUnread: (chatId, marks) => this.sessionStore.clearUnread(chatId, marks),
+      readUpTo: (...read) => this.sessionStore.readUpTo(...read),
       keepUnread: chatId => this.sessionStore.keepUnread(chatId),
+      listMarkedUnread: jid => this.sessionStore.upsertChats([{ id: jid, unreadCount: -1 }]),
+      readElsewhere: (...read) => this.sessionStore.readElsewhere(...read),
+      placeInbound: (messages, handedOver) => this.sessionStore.placeInbound(messages, handedOver),
       expectReadEcho: jid => this.sessionStore.expectReadEcho(jid),
       noteOwnChatWrite: (jid, field) => this.sessionStore.noteOwnChatWrite(jid, field),
       endReadEcho: jid => this.sessionStore.endReadEcho(jid),
+      weighDeletion: jid => this.sessionStore.weighDeletion(jid),
       dropReadEchoes: () => this.sessionStore.dropReadEchoes(),
       clearNumberIdCache: () => this.messaging.clearNumberIdCache(),
       lidOf: jid => this.sessionStore.lidOf(jid),
@@ -331,8 +367,12 @@ export class BaileysAdapter implements IWhatsAppEngine {
       endSyncActions: settle => this.sessionStore.endSyncActions(settle),
       setLinkedAt: at => this.sessionStore.setLinkedAt(at),
       seedStoredPreviews: rows => this.sessionStore.seedStoredPreviews(rows),
+      seedUnread: counts => this.sessionStore.seedUnread(counts),
+      closeUnread: () => this.sessionStore.closeUnread(),
       extractEphemeralDuration: msg => this.sessionStore.extractEphemeralDuration(msg),
       getOnHistoryMessages: () => this.callbacks.onHistoryMessages,
+      getScheduledMessages: () => this.lifecycle.scheduledMessages,
+      getLinkedAt: () => this.sessionStore.linkedAt,
       getStoredWriteGeneration: () => this.events.getStoredWriteGeneration(),
       authPath: this.authPath,
       config: this.config,
@@ -357,7 +397,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
       handleCallEvents: calls => this.events.handleCallEvents(calls),
       handlePresenceUpdate: update => this.events.handlePresenceUpdate(update),
       fenceStoredWrites: () => this.events.fenceStoredWrites(),
-      captureHistoryMessages: messages => this.history.captureHistoryMessages(messages),
+      captureHistoryMessages: messages =>
+        this.events.holdForHistory(messages, this.history.captureHistoryMessages(messages)),
       hydrateNames: () => this.history.hydrateNames(),
       restoreAddressbookSnapshot: () => this.history.restoreAddressbookSnapshot(),
       getOnQRCode: () => this.callbacks.onQRCode,
@@ -554,6 +595,10 @@ export class BaileysAdapter implements IWhatsAppEngine {
     return this.messaging.deleteMessage(chatId, messageId, forEveryone);
   }
 
+  async findMessageMedia(chatId: string, messageId: string): Promise<FoundMessageMedia> {
+    return this.messaging.findMessageMedia(chatId, messageId);
+  }
+
   async starMessage(chatId: string, messageId: string, star: boolean): Promise<void> {
     return this.messaging.starMessage(chatId, messageId, star);
   }
@@ -564,6 +609,10 @@ export class BaileysAdapter implements IWhatsAppEngine {
 
   async unpinMessage(chatId: string, messageId: string): Promise<void> {
     return this.messaging.unpinMessage(chatId, messageId);
+  }
+
+  async votePoll(chatId: string, pollMessageId: string, options: string[]): Promise<void> {
+    return this.messaging.votePoll(chatId, pollMessageId, options);
   }
 
   async clickButton(chatId: string, messageId: string, buttonId: string, text?: string): Promise<MessageResult> {
@@ -803,16 +852,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
     return this.unsupported('getChatsByLabel');
   }
 
-  // No vote-send helper exists in Baileys — only decryptPollVote for RECEIVING. Sending one needs a
-  // hand-built proto.Message.PollUpdateMessage with HMAC-SHA256 vote encryption keyed by the poll
-  // creation's messageSecret.
-  votePoll(_chatId: string, _pollMessageId: string, _options: string[]): Promise<void> {
-    return this.unsupported('votePoll');
-  }
-
-  // Reading votes is unsupported for the same reason: Baileys hands over an ENCRYPTED poll update
-  // and decryptPollVote needs the poll creation's messageSecret, so there is no stored, decrypted
-  // vote table to read the way WhatsApp Web keeps one.
+  // Baileys hands over an ENCRYPTED poll update, and there is no stored, decrypted vote table to read
+  // the way WhatsApp Web keeps one.
   getPollVotes(_chatId: string, _pollMessageId: string): Promise<PollVote[]> {
     return this.unsupported('getPollVotes');
   }
@@ -854,6 +895,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
 
   async addLabelToChat(chatId: string, labelId: string): Promise<void> {
     this.ensureReady();
+    // A malformed id is refused as on any other route, ahead of the answer a channel gets.
+    assertBuildableId(chatId);
     this.assertLabelable(chatId);
     const socket = this.sock!;
     const jid = await this.contacts.confirmedChatJid(chatId);
@@ -867,6 +910,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
   }
   async removeLabelFromChat(chatId: string, labelId: string): Promise<void> {
     this.ensureReady();
+    // A malformed id is refused as on any other route, ahead of the answer a channel gets.
+    assertBuildableId(chatId);
     this.assertLabelable(chatId);
     const socket = this.sock!;
     const jid = await this.contacts.confirmedChatJid(chatId);
@@ -998,6 +1043,8 @@ export class BaileysAdapter implements IWhatsAppEngine {
   }
   async sendProduct(chatId: string, productId: string, body?: string): Promise<MessageResult> {
     const sock = this.ensureReadySocket();
+    // Ahead of the catalog read, which walks every page of it over WhatsApp.
+    this.messaging.assertRecipientForm(chatId);
     const product = await this.catalog.getProduct(productId, sock).catch((error: unknown) => {
       this.ensureReadySocket(sock);
       if (error instanceof EngineNotReadyError) throw markNothingSent(error);

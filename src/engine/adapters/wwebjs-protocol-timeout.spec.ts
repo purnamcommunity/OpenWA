@@ -453,7 +453,6 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
       participants: [],
       ...over,
     });
-    const labelChat = { id: { _serialized: CHAT }, getLabels: resolved([]) };
     const chatWith = (over: Record<string, jest.Mock>): unknown => ({
       isGroup: false,
       fetchMessages: resolved([{ id: { _serialized: MESSAGE, id: 'ABC' }, ...over }]),
@@ -469,11 +468,19 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
       ({ pupPage: { evaluate: resolved('missing') } }) as unknown as Record<string, jest.Mock>;
     const pageFailing = (error: Error): Record<string, jest.Mock> =>
       ({ pupPage: { evaluate: failing(error) } }) as unknown as Record<string, jest.Mock>;
+    // A page that defines the function the library is about to call.
+    const pageReady = (): Record<string, jest.Mock> =>
+      ({ pupPage: { evaluate: resolved(true) } }) as unknown as Record<string, jest.Mock>;
 
     /** The client double that fails with `error` at the step under test and answers everything before it. */
     type Write = [string, (host: WwebjsEngineHost) => Promise<unknown>, (error: Error) => Record<string, jest.Mock>];
     const WRITES: Write[] = [
-      ['profile name', h => new WwebjsProfile(h).setProfileName('Ada'), e => ({ setDisplayName: failing(e) })],
+      ['profile name, the check for the setter', h => new WwebjsProfile(h).setProfileName('Ada'), e => pageFailing(e)],
+      [
+        'profile name',
+        h => new WwebjsProfile(h).setProfileName('Ada'),
+        e => ({ ...pageReady(), setDisplayName: failing(e) }),
+      ],
       [
         'profile status, the check for the setter',
         h => new WwebjsProfile(h).setProfileStatus('Busy'),
@@ -514,7 +521,25 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
         e => ({ getChatById: resolved({ mute: jest.fn(), unmute: jest.fn() }), ...pageFailing(e) }),
       ],
       ['channel unsubscribe', h => new WwebjsChannels(h).unsubscribeFromChannel(CHANNEL), e => pageFailing(e)],
-      ['status delete', h => new WwebjsStatus(h).deleteStatus('status-id'), e => ({ revokeStatusMessage: failing(e) })],
+      [
+        'status delete, the check for the revoke',
+        h => new WwebjsStatus(h).deleteStatus('status-id'),
+        e => pageFailing(e),
+      ],
+      [
+        'status delete, the record of its receivers',
+        h => new WwebjsStatus(h).deleteStatus('status-id'),
+        e =>
+          ({ pupPage: { evaluate: jest.fn().mockResolvedValueOnce(true).mockRejectedValue(e) } }) as unknown as Record<
+            string,
+            jest.Mock
+          >,
+      ],
+      [
+        'status delete',
+        h => new WwebjsStatus(h).deleteStatus('status-id'),
+        e => ({ ...pageReady(), revokeStatusMessage: failing(e) }),
+      ],
       [
         'group subject',
         h => groups(h).setGroupSubject(GROUP, 'Subject'),
@@ -561,32 +586,14 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
         e => ({ getChatById: resolved(groupChat({})), ...pageFailing(e) }),
       ],
       ['group lookup of a write', h => groups(h).setGroupSubject(GROUP, 'Subject'), e => ({ getChatById: failing(e) })],
+      ['group lookup of a leave', h => groups(h).leaveGroup(GROUP), e => ({ getChatById: failing(e) })],
       [
-        'group lookup of a write that does not converge',
+        'group leave',
         h => groups(h).leaveGroup(GROUP),
-        e => ({ getChatById: failing(e) }),
+        e => ({ getChatById: resolved(groupChat({})), ...pageFailing(e) }),
       ],
-      ['label add, the chat lookup', h => labels(h).addLabelToChat(CHAT, '7'), e => ({ getChatById: failing(e) })],
-      [
-        'label add, the labels read',
-        h => labels(h).addLabelToChat(CHAT, '7'),
-        e => ({ getChatById: jest.fn().mockResolvedValueOnce(labelChat).mockRejectedValue(e) }),
-      ],
-      [
-        'label add',
-        h => labels(h).addLabelToChat(CHAT, '7'),
-        e => ({ getChatById: resolved(labelChat), addOrRemoveLabels: failing(e) }),
-      ],
-      [
-        'label add, the check after the write',
-        h => labels(h).addLabelToChat(CHAT, '7'),
-        e => ({ getChatById: resolved(labelChat), addOrRemoveLabels: resolved(undefined), getLabels: failing(e) }),
-      ],
-      [
-        'label removal',
-        h => labels(h).removeLabelFromChat(CHAT, '7'),
-        e => ({ getChatById: resolved(labelChat), addOrRemoveLabels: failing(e) }),
-      ],
+      ['label add', h => labels(h).addLabelToChat(CHAT, '7'), pageFailing],
+      ['label removal', h => labels(h).removeLabelFromChat(CHAT, '7'), pageFailing],
       [
         'message reaction',
         h => messaging(h).reactToMessage(CHAT, MESSAGE, 'x'),
@@ -595,7 +602,12 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
       [
         'message delete',
         h => messaging(h).deleteMessage(CHAT, MESSAGE),
-        e => ({ getChatById: resolved(chatWith({ delete: failing(e) })) }),
+        e => ({ getChatById: resolved(chatWith({ delete: failing(e) })), pupPage: { evaluate: resolved('legacy') } }),
+      ],
+      [
+        'message delete, in the page',
+        h => messaging(h).deleteMessage(CHAT, MESSAGE),
+        e => ({ getChatById: resolved(chatWith({})), pupPage: { evaluate: failing(e) } }),
       ],
       [
         'message delete, the chat lookup',
@@ -637,7 +649,12 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
       [
         'message star',
         h => messaging(h).starMessage(CHAT, MESSAGE, true),
-        e => ({ getChatById: resolved(chatWith({ star: failing(e) })) }),
+        e => ({ getChatById: resolved(chatWith({ star: failing(e) })), pupPage: { evaluate: resolved('legacy') } }),
+      ],
+      [
+        'message star, in the page',
+        h => messaging(h).starMessage(CHAT, MESSAGE, true),
+        e => ({ getChatById: resolved(chatWith({})), pupPage: { evaluate: failing(e) } }),
       ],
     ];
 
@@ -670,18 +687,6 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
 
       expect((await run(host).catch((e: unknown) => e)) === refusal).toBe(true);
       expect(reportIfPageTransportError).not.toHaveBeenCalled();
-    });
-
-    // A write that does not converge keeps the raw error: a replayable 503 there would let a retry apply it twice.
-    it('leaves the leave of a group, which does not converge, with its raw timeout', async () => {
-      const timeout = new Error(await puppeteerProtocolTimeoutMessage());
-      const { host } = makeHost({ getChatById: resolved(groupChat({ leave: failing(timeout) })) });
-
-      expect(
-        (await groups(host)
-          .leaveGroup(GROUP)
-          .catch((e: unknown) => e)) === timeout,
-      ).toBe(true);
     });
   });
 
@@ -744,6 +749,11 @@ describe('a protocol timeout is a 503, never a not-found verdict', () => {
       [
         'receipts of a message',
         h => messaging(h).getMessageReceipts(CHAT, MESSAGE),
+        e => ({ getMessageById: failing(e) }),
+      ],
+      [
+        'lookup of a message for its file',
+        h => messaging(h).findMessageMedia(CHAT, MESSAGE),
         e => ({ getMessageById: failing(e) }),
       ],
       ['history of a chat', h => messaging(h).getChatHistory(CHAT, 10), e => ({ getChatById: failing(e) })],

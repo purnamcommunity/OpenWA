@@ -1,7 +1,7 @@
 /**
  * Post-install hook (npm `postinstall`).
  *
- * Twenty-four conditional steps, each skipped when its target is absent so the hook is a no-op where the
+ * Twenty-seven conditional steps, each skipped when its target is absent so the hook is a no-op where the
  * piece is missing (the Docker builder stage copies package*.json long before any source):
  *
  *   1. `npm ci` inside dashboard/ when dashboard/ exists (unless `OPENWA_SKIP_DASHBOARD_POSTINSTALL`
@@ -21,51 +21,58 @@
  *      repairs, gated the same way as step 2.
  *   4. `node scripts/patch-wwebjs-ready-sync.js --best-effort` when present: the readiness
  *      marker, gated the same way.
- *   5. `node scripts/patch-wwebjs-participant-arity.js --best-effort` when present: makes the group
- *      participant writes report which requested ids resolved to members, gated the same way.
- *   6. `node scripts/patch-wwebjs-call-log-event.js --best-effort` when present, so a CALL is
+ *   5. `node scripts/patch-wwebjs-call-log-event.js --best-effort` when present, so a CALL is
  *      announced as a message at all (whatsapp-web.js drops it: a call log has no isNewMsg).
- *   7. `node scripts/patch-wwebjs-call-state.js --best-effort` when present, forwarding the call
+ *   6. `node scripts/patch-wwebjs-call-state.js --best-effort` when present, forwarding the call
  *      model's scalar fields so a call's outcome reaches the client, not just its arrival.
- *   8. `node scripts/patch-wwebjs-contact-alt-wid.js --best-effort` when present, so one contact
+ *   7. `node scripts/patch-wwebjs-contact-alt-wid.js --best-effort` when present, so one contact
  *      whose wid the page refuses to map cannot fail the whole address-book read.
- *   9. `node scripts/patch-wwebjs-message-secret.js --best-effort` when present, giving every chat
+ *   8. `node scripts/patch-wwebjs-message-secret.js --best-effort` when present, giving every chat
  *      send a messageSecret so community announcement members can react and reply to it.
- *  10. `node scripts/patch-wwebjs-media-id.js --best-effort` when present, stripping the media
+ *   9. `node scripts/patch-wwebjs-media-id.js --best-effort` when present, stripping the media
  *      model's private id from the outgoing message so media sends work again, gated the same way.
- *  11. `node scripts/patch-wwebjs-group-invite.js --best-effort` when present, loading the lazy
+ *  10. `node scripts/patch-wwebjs-group-invite.js --best-effort` when present, loading the lazy
  *      invite-link bundle so the group invite-code read, revoke and join reach their jobs.
- *  12. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
+ *  11. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
  *      report what the page threw instead of `t: t`. It runs after the other Client.js patchers
- *      (steps 4, 6, 7 and 11), so theirs still meet the tree they were written for.
- *  13. `node scripts/patch-wwebjs-forward-bundle.js --best-effort` when present, loading the lazy
+ *      (steps 4, 5, 6 and 10), so theirs still meet the tree they were written for.
+ *  12. `node scripts/patch-wwebjs-forward-bundle.js --best-effort` when present, loading the lazy
  *      forward bundle so a forward reaches its page function, gated the same way.
- *  14. `node scripts/patch-wwebjs-pushname-bundle.js --best-effort` when present, loading the lazy
+ *  13. `node scripts/patch-wwebjs-pushname-bundle.js --best-effort` when present, loading the lazy
  *      profile bundle so a display-name change reaches its page action, gated the same way.
- *  15. `node scripts/patch-wwebjs-text-status.js --best-effort` when present, moving the About-text
+ *  14. `node scripts/patch-wwebjs-text-status.js --best-effort` when present, moving the About-text
  *      read and write to WhatsApp Web's text status bridge, gated the same way.
- *  16. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
+ *  15. `node scripts/patch-wwebjs-invite-message.js --best-effort` when present, loading the lazy
  *      private-invite bundle and calling its send with one options object, so a participant who
  *      cannot be added directly is invited instead. It runs after every other Client.js patcher.
- *  17. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
- *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 17-21 are
+ *  16. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
+ *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh. Steps 16-23 are
  *      the Baileys patches. Every patcher runs whenever its script is present, whatever ENGINE_TYPE is set to.
- *  18. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *  17. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza, so its status is delivered and the server stops
  *      ending the stream over it.
- *  19. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
- *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  20. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
+ *  18. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds, hands a
+ *      message over as it was sent when its edit arrives with it, and lets no receipt take back another.
+ *  19. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
  *      app-state sync, a deletion included, reaches the adapter with its date.
- *  21. `node scripts/patch-baileys-own-catalog.js --best-effort` when present, so the account's own
+ *  20. `node scripts/patch-baileys-own-catalog.js --best-effort` when present, so the account's own
  *      catalog is read from the API WhatsApp Web reads it from.
- *  22. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  21. `node scripts/patch-baileys-receipts.js --best-effort` when present, so the receipts of several
+ *      recipients in one stanza are reported, and a message is sent again only to somebody it went to.
+ *  22. `node scripts/patch-baileys-channel-changes.js --best-effort` when present, so the edit and the
+ *      deletion of a channel post, and a post the account made elsewhere, are read as what they are.
+ *  23. `node scripts/patch-baileys-ai-mark.js --best-effort` when present, so a live message keeps the
+ *      mark WhatsApp puts on what the AI agent of a business wrote.
+ *  24. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
- *  23. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
+ *  25. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
  *      yet still gets a QR or pairing code on WhatsApp Web's /login/ page, gated the same way.
- *  24. `node scripts/patch-wwebjs-chat-removed.js --best-effort` when present, so a deleted chat is
+ *  26. `node scripts/patch-wwebjs-chat-removed.js --best-effort` when present, so a deleted chat is
  *      reported without whatsapp-web.js creating it again, gated the same way. It runs last of all
  *      Client.js patchers; its anchor (the onRemoveChatEvent handler) is one no other patcher touches.
+ *  27. `node scripts/patch-wwebjs-message-order.js --best-effort` when present, so messages of the same
+ *      second keep their order in a chat or channel history, gated the same way.
  *      This list is the order `planSteps` plans, which `scripts/postinstall.spec.js` pins
  *      against the patchers on disk.
  *
@@ -164,15 +171,6 @@ function planSteps(root, env = process.env, platform = process.platform) {
       name: 'whatsapp-web.js ready-sync repair (scripts/patch-wwebjs-ready-sync.js --best-effort)',
       command: process.execPath,
       args: [readySyncPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const participantArityPatcher = path.join(root, 'scripts', 'patch-wwebjs-participant-arity.js');
-  if (fs.existsSync(participantArityPatcher)) {
-    steps.push({
-      name: 'whatsapp-web.js participant batch truth (scripts/patch-wwebjs-participant-arity.js --best-effort)',
-      command: process.execPath,
-      args: [participantArityPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
@@ -320,6 +318,33 @@ function planSteps(root, env = process.env, platform = process.platform) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
+  const baileysReceiptsPatcher = path.join(root, 'scripts', 'patch-baileys-receipts.js');
+  if (fs.existsSync(baileysReceiptsPatcher)) {
+    steps.push({
+      name: 'Baileys receipts (scripts/patch-baileys-receipts.js --best-effort)',
+      command: process.execPath,
+      args: [baileysReceiptsPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const baileysChannelChangesPatcher = path.join(root, 'scripts', 'patch-baileys-channel-changes.js');
+  if (fs.existsSync(baileysChannelChangesPatcher)) {
+    steps.push({
+      name: 'Baileys channel post changes (scripts/patch-baileys-channel-changes.js --best-effort)',
+      command: process.execPath,
+      args: [baileysChannelChangesPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const baileysAiMarkPatcher = path.join(root, 'scripts', 'patch-baileys-ai-mark.js');
+  if (fs.existsSync(baileysAiMarkPatcher)) {
+    steps.push({
+      name: 'Baileys AI agent mark (scripts/patch-baileys-ai-mark.js --best-effort)',
+      command: process.execPath,
+      args: [baileysAiMarkPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
   const puppeteerPatcher = path.join(root, 'scripts', 'patch-wwebjs-puppeteer.js');
   if (fs.existsSync(puppeteerPatcher)) {
     steps.push({
@@ -344,6 +369,15 @@ function planSteps(root, env = process.env, platform = process.platform) {
       name: 'whatsapp-web.js removed chat report (scripts/patch-wwebjs-chat-removed.js --best-effort)',
       command: process.execPath,
       args: [chatRemovedPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const messageOrderPatcher = path.join(root, 'scripts', 'patch-wwebjs-message-order.js');
+  if (fs.existsSync(messageOrderPatcher)) {
+    steps.push({
+      name: 'whatsapp-web.js message order (scripts/patch-wwebjs-message-order.js --best-effort)',
+      command: process.execPath,
+      args: [messageOrderPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

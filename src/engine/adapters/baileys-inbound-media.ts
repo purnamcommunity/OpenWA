@@ -1,7 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { WAMessage } from '@whiskeysockets/baileys';
-import type { InboundTicket, IncomingMessage } from '../interfaces/whatsapp-engine.interface';
+import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { MessageMediaGoneError } from '../../common/errors/message-media-gone.error';
+import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
+import type { InboundTicket, IncomingMessage, MessageMediaFile } from '../interfaces/whatsapp-engine.interface';
 import {
   buildIncomingMessageFromBaileys,
   contentTypeOf,
@@ -24,10 +27,13 @@ import { toUnixSeconds } from './baileys-history';
 import {
   capInboundMedia,
   coerceDeclaredSize,
+  downloadFailedError,
+  fileOverCapError,
   inboundMediaMaxBytes,
   inboundMediaTimeoutMs,
   isDroppedEphemeral,
   isMediaDownloadEnabled,
+  runRequestedMediaDownload,
   runUnderGlobalMediaGate,
   withInboundDownloadTimeout,
 } from './inbound-media-cap';
@@ -35,15 +41,23 @@ import { createSilentLogger } from './baileys-logger';
 import type { BaileysEventsHost } from './baileys-event-types';
 
 /**
- * Re-upload requests one socket may leave unanswered. Baileys 7.2.4 `updateMediaMessage` calls
+ * Re-upload requests one socket may leave unanswered. Baileys 7.3.1 `updateMediaMessage` calls
  * `bindWaitForEvent` without a timeout and keeps two listeners on the socket's emitter until the phone
  * answers or the connection closes; Node warns at eleven.
  */
 const MAX_UNANSWERED_REUPLOADS = 5;
 
+/**
+ * How many of those may be requests for a file, even when both are for the same one. The rest is left to the messages
+ * that arrive.
+ */
+const MAX_UNANSWERED_REQUESTED_REUPLOADS = 2;
+
 const BAILEYS_MEDIA_TYPES = new Set([
   'imageMessage',
+  'instantImageMessage',
   'videoMessage',
+  'instantVideoMessage',
   'ptvMessage',
   'audioMessage',
   'documentMessage',
@@ -84,10 +98,60 @@ function unwrapMediaContent(
 function unwrapForMediaDownload(b: Pick<typeof BaileysLib, 'normalizeMessageContent'>, msg: WAMessage): WAMessage {
   const raw = msg.message;
   if (!raw) return msg;
+  // Baileys picks the decryption key by the name of the content, and knows none for an instant photo or video. WhatsApp
+  // encrypts them as ordinary ones.
+  const { instantImageMessage, instantVideoMessage } = normalizeBaileysContent(raw, b.normalizeMessageContent) ?? {};
+  if (instantImageMessage) return { ...msg, message: { imageMessage: instantImageMessage } };
+  if (instantVideoMessage) return { ...msg, message: { videoMessage: instantVideoMessage } };
   const baileysNormalized = b.normalizeMessageContent(raw) ?? raw;
   if (!unopenedInner(baileysNormalized)) return msg;
   const unwrapped = normalizeBaileysContent(raw, b.normalizeMessageContent);
   return unwrapped && unwrapped !== raw ? { ...msg, message: unwrapped } : msg;
+}
+
+/**
+ * What stands above the text of a business prompt, or the picture of a product, as content of its own. Nothing for a
+ * message that is a file itself.
+ */
+function headerContentOf(
+  content: NonNullable<WAMessage['message']>,
+  contentType: string | undefined,
+): WAMessage['message'] {
+  if (contentType && BAILEYS_MEDIA_TYPES.has(contentType)) return undefined;
+  const template = content.templateMessage;
+  const prompt = content.interactiveMessage?.header ?? template?.interactiveMessageTemplate?.header;
+  const headers = [content.buttonsMessage, template?.hydratedFourRowTemplate, template?.hydratedTemplate, prompt];
+  for (const header of headers) {
+    if (header?.imageMessage) return { imageMessage: header.imageMessage };
+    if (header?.videoMessage) return { videoMessage: header.videoMessage };
+    if (header?.documentMessage) return { documentMessage: header.documentMessage };
+    if (header?.locationMessage) return { locationMessage: header.locationMessage };
+  }
+  const picture = (prompt ?? content).productMessage?.product?.productImage;
+  return picture ? { imageMessage: picture } : undefined;
+}
+
+/**
+ * A message as Baileys fetches its file: a file in a header on its own, and so the file of a message that a prompt came
+ * with, as Baileys would open the prompt instead. The static address at which WhatsApp keeps the file of its own
+ * announcements stands as the URL, since Baileys reads the other two addresses alone.
+ */
+function asFetched(
+  b: Pick<typeof BaileysLib, 'extractMessageContent' | 'getContentType' | 'normalizeMessageContent'>,
+  msg: WAMessage,
+): WAMessage {
+  const content = normalizeBaileysContent(msg.message, b.normalizeMessageContent) ?? {};
+  const contentType = contentTypeOf(content, b.getContentType);
+  const beside = content.buttonsMessage ?? content.templateMessage ?? content.interactiveMessage;
+  const alone =
+    headerContentOf(content, contentType) ??
+    (beside && contentType ? { [contentType]: content[contentType as keyof typeof content] } : undefined);
+  const message = alone ?? msg.message;
+  const media = unwrapMediaContent(b, message);
+  if (media?.node.staticUrl && !media.node.url && !media.node.directPath) {
+    return { ...msg, message: { [media.type]: { ...media.node, url: media.node.staticUrl } } };
+  }
+  return alone ? { ...msg, message } : msg;
 }
 
 function hasNonEmptyBytes(value: unknown): boolean {
@@ -206,7 +270,7 @@ export function isWhatsAppMediaSource(
 
 /**
  * Whether a media fetch failed because its address expired: the host answers 404 or 410 and the
- * sender's phone has to upload the file again. Baileys 7.2.4 `downloadMediaMessage` reads both
+ * sender's phone has to upload the file again. Baileys 7.3.1 `downloadMediaMessage` reads both
  * `output.statusCode` (Boom) and numeric `status` before calling `reuploadRequest`; this helper
  * remains as a single-retry fallback if a download rejects with 404/410 without retrying.
  */
@@ -216,22 +280,42 @@ function isExpiredMediaAddress(error: unknown): boolean {
   return status === 404 || status === 410;
 }
 
-/** Whether a normalized content type carries a downloadable payload. */
-function isBaileysMediaType(contentType: string | undefined): boolean {
-  return contentType !== undefined && BAILEYS_MEDIA_TYPES.has(contentType);
+/** Whether normalized content of this type has a file to download: its own, or one {@link headerContentOf} finds. */
+export function hasBaileysFile(
+  normalized: WAMessage['message'],
+  contentType: string | undefined,
+): normalized is NonNullable<WAMessage['message']> {
+  if (!normalized) return false;
+  const inHeader = headerContentOf(normalized, contentType);
+  return inHeader ? !inHeader.locationMessage : !!contentType && BAILEYS_MEDIA_TYPES.has(contentType);
 }
 
 /** The media sub-message of normalized content: its mimetype and declared size. */
-function mediaSubMessage(normalized: NonNullable<WAMessage['message']>) {
-  const inner = normalized.documentWithCaptionMessage?.message ?? normalized;
+export function mediaSubMessage(normalized: NonNullable<WAMessage['message']>, contentType: string | undefined) {
+  const inner =
+    headerContentOf(normalized, contentType) ?? normalized.documentWithCaptionMessage?.message ?? normalized;
   return (
     inner.imageMessage ??
+    inner.instantImageMessage ??
     inner.videoMessage ??
+    inner.instantVideoMessage ??
     inner.ptvMessage ??
     inner.audioMessage ??
     inner.documentMessage ??
     inner.stickerMessage
   );
+}
+
+/** The marker of a file that is not fetched: what its message says of it. */
+export function omittedFile(normalized: NonNullable<WAMessage['message']>, contentType: string | undefined) {
+  const file = mediaSubMessage(normalized, contentType) as
+    { mimetype?: string | null; fileName?: string | null; fileLength?: unknown } | null | undefined;
+  return {
+    mimetype: file?.mimetype ?? '',
+    filename: file?.fileName ?? undefined,
+    omitted: true,
+    sizeBytes: coerceDeclaredSize(file?.fileLength),
+  };
 }
 
 /** Whether the session drops `msg` under STORE_EPHEMERAL_MESSAGES=false, by the timer its content carries. */
@@ -247,7 +331,9 @@ function dropsAsEphemeral(msg: WAMessage, ephemeralDuration: number | undefined)
  * Inbound media download, capping, re-upload gating, and neutral message mapping for BaileysEvents.
  */
 export class BaileysInboundMedia {
-  private readonly unansweredReuploads = new WeakMap<object, number>();
+  private readonly unansweredReuploads = new WeakMap<object, { all: number; requested: number }>();
+  /** The one slot of the files somebody asks for, see {@link runRequestedMediaDownload}. */
+  private readonly requestedLimiter = new ConcurrencyLimiter(1);
 
   constructor(private readonly host: BaileysEventsHost) {}
 
@@ -259,12 +345,13 @@ export class BaileysInboundMedia {
   plannedMediaDownload(b: typeof BaileysLib | undefined, msg: WAMessage): boolean {
     if (!b) return true;
     const normalized = normalizeBaileysContent(msg.message, b.normalizeMessageContent);
+    const contentType = contentTypeOf(normalized, b.getContentType);
     return (
-      isBaileysMediaType(contentTypeOf(normalized, b.getContentType)) &&
+      hasBaileysFile(normalized, contentType) &&
       !isDroppedStatus(msg) &&
       !dropsAsEphemeral(msg, extractBaileysContext(normalized ?? {}).ephemeralDuration) &&
       isMediaDownloadEnabled() &&
-      coerceDeclaredSize(mediaSubMessage(normalized ?? {})?.fileLength) <= inboundMediaMaxBytes()
+      omittedFile(normalized, contentType).sizeBytes <= inboundMediaMaxBytes()
     );
   }
 
@@ -288,7 +375,10 @@ export class BaileysInboundMedia {
 
     // Body: text first, then media caption, then WhatsApp Business interactive shapes (#562).
     const body = extractBaileysBody(normalized);
-    const location = extractBaileysLocation(normalized, contentType);
+    const inHeader = headerContentOf(normalized, contentType);
+    const location = inHeader?.locationMessage
+      ? extractBaileysLocation(inHeader, 'locationMessage')
+      : extractBaileysLocation(normalized, contentType);
     // The quote, the disappearing-messages timer, the mentions and the status styling all come from
     // one region of the content (see BaileysMessageContext).
     const context = extractBaileysContext(normalized);
@@ -329,6 +419,7 @@ export class BaileysInboundMedia {
         mentionedJids: context.mentionedJids,
         isForwarded: context.isForwarded,
         forwardingScore: context.forwardingScore,
+        isAiGenerated: msg.is1PBizBotMessage,
         adReferral: context.adReferral,
         backgroundArgb: context.backgroundArgb,
         font: context.font,
@@ -346,11 +437,15 @@ export class BaileysInboundMedia {
    * `downloadMediaMessage(..., 'stream')` (not the raw `downloadContentFromMessage`) so the library's
    * re-upload hook stays wired, and retries an expired address itself when the library does not; for
    * under-cap media the concatenated buffer is byte-identical to the 'buffer' mode it replaces.
+   * `requestedMs`, for a file somebody asked for: what is left of its deadline.
    */
   private async downloadInboundMediaCapped(
     msg: WAMessage,
     maxBytes: number,
+    requestedMs?: number,
   ): Promise<Buffer | { overflowBytes: number } | null> {
+    const requested = requestedMs !== undefined;
+    const timeoutMs = requestedMs ?? inboundMediaTimeoutMs();
     // Hold the stream handle in the outer scope so the timeout can destroy it. A genuine
     // download/read error still rejects (propagating to the caller's catch as before).
     let stream: (AsyncIterable<Buffer> & { destroy?: () => void }) | undefined;
@@ -376,6 +471,7 @@ export class BaileysInboundMedia {
         return Buffer.alloc(0);
       }
       const b = await this.host.loadLib();
+      const source = asFetched(b, msg);
       // The address comes from the sender, and so does a re-upload answer (encrypted with the
       // sender's own media key): both are checked before Baileys fetches them.
       const assertWhatsAppSource = (m: WAMessage): WAMessage => {
@@ -384,13 +480,13 @@ export class BaileysInboundMedia {
         }
         return m;
       };
-      assertWhatsAppSource(msg);
+      assertWhatsAppSource(source);
       const sock = this.host.getSocket();
       // A proxied session must not fetch media around its proxy (#859). Baileys reads the dispatcher
       // from the nested `options`; a top-level one is ignored. Read after the socket: once the session
       // is torn down getSocket() throws, and a dispatcher built then would never be closed.
       const dispatcher = this.host.getFetchDispatcher();
-      const channelPlaintext = isPlaintextChannelMedia(b, msg);
+      const channelPlaintext = isPlaintextChannelMedia(b, source);
       let expectedSha256: Buffer | undefined;
       try {
         if (channelPlaintext) {
@@ -425,16 +521,26 @@ export class BaileysInboundMedia {
               throw abortReason();
             }
             let onAbort: (() => void) | undefined;
-            const unanswered = this.unansweredReuploads.get(sock) ?? 0;
-            if (unanswered >= MAX_UNANSWERED_REUPLOADS) {
+            const unanswered = this.unansweredReuploads.get(sock) ?? { all: 0, requested: 0 };
+            const full = unanswered.all >= MAX_UNANSWERED_REUPLOADS;
+            if (requested && (full || unanswered.requested >= MAX_UNANSWERED_REQUESTED_REUPLOADS)) {
+              throw new EngineTransportError(
+                `The phone has not answered earlier requests to upload a file again, so this request did not ask it ` +
+                  `for the file of message ${msg.key.id}; ask again once it is online`,
+              );
+            }
+            if (full) {
               throw new Error('Too many media re-uploads are unanswered on this connection; not asking again');
             }
-            this.unansweredReuploads.set(sock, unanswered + 1);
+            this.unansweredReuploads.set(sock, unanswered);
+            unanswered.all += 1;
+            if (requested) unanswered.requested += 1;
             const reupload = (async () => sock.updateMediaMessage(unwrapForMediaDownload(b, m)))();
             // Counted until the library gives the request up, whenever that is. Handled here, so a late rejection
             // after abort never goes unhandled.
             const answered = (): void => {
-              this.unansweredReuploads.set(sock, (this.unansweredReuploads.get(sock) ?? 1) - 1);
+              unanswered.all -= 1;
+              if (requested) unanswered.requested -= 1;
             };
             void reupload.then(answered, answered);
             const updated = await new Promise<WAMessage>((resolve, reject) => {
@@ -460,9 +566,9 @@ export class BaileysInboundMedia {
               { logger: createSilentLogger(), reuploadRequest },
             )) as AsyncIterable<Buffer> & { destroy?: () => void };
           // Fallback retry if downloadMediaMessage rejected with 404/410 without invoking reuploadRequest.
-          stream = await fetchStream(msg).catch(async (error: unknown) => {
+          stream = await fetchStream(source).catch(async (error: unknown) => {
             if (reuploaded || !isExpiredMediaAddress(error)) throw error;
-            return fetchStream(await reuploadRequest(msg));
+            return fetchStream(await reuploadRequest(source));
           });
         }
         if (timedOut || abort.signal.aborted) {
@@ -505,7 +611,7 @@ export class BaileysInboundMedia {
     };
     // The wait for the process-wide gate sits inside the deadline below, so a contended gate cannot
     // hold this session's inbound handler longer than MEDIA_DOWNLOAD_TIMEOUT_MS.
-    const download = runUnderGlobalMediaGate(() => {
+    const download = (requested ? runRequestedMediaDownload : runUnderGlobalMediaGate)(() => {
       const run = body();
       // The abandoned body can still reject later (the socket closing under a re-upload wait).
       run.catch(() => undefined);
@@ -515,12 +621,49 @@ export class BaileysInboundMedia {
     // A slow/trickling sender never trips the byte cap, so without a deadline it pins a concurrency
     // slot (and, on Baileys, the whole inbound handler) indefinitely. On timeout, abort the signal
     // before destroying the stream so pre-header fetches and pending re-uploads cancel immediately.
-    return withInboundDownloadTimeout(download, inboundMediaTimeoutMs(), () => {
+    return withInboundDownloadTimeout(download, timeoutMs, () => {
       timedOut = true;
       abort.abort(new Error('inbound media download timed out'));
       stream?.destroy?.();
       releaseSlot();
     });
+  }
+
+  /**
+   * The file of a message the session keeps, fetched because it was asked for, or an error that says why there is
+   * none, where {@link resolveInboundMedia} answers the omitted marker. The wait for a download slot counts toward the
+   * deadline, and a download whose turn comes after it is not started, as nobody is left to read it. `declared` is the
+   * marker of the message (see {@link mapMessage}): what the sender said of the file.
+   */
+  async downloadFile(msg: WAMessage, declared: IncomingMessage['media']): Promise<MessageMediaFile> {
+    const messageId = msg.key.id ?? '';
+    const maxBytes = inboundMediaMaxBytes();
+    if ((declared?.sizeBytes ?? 0) > maxBytes) throw fileOverCapError(messageId);
+    const timeoutMs = inboundMediaTimeoutMs();
+    const deadline = Date.now() + timeoutMs;
+    let file: Awaited<ReturnType<BaileysInboundMedia['downloadInboundMediaCapped']>>;
+    try {
+      file = await withInboundDownloadTimeout(
+        this.requestedLimiter.run(async () => {
+          const left = deadline - Date.now();
+          return left > 0 ? this.downloadInboundMediaCapped(msg, maxBytes, left) : null;
+        }),
+        timeoutMs,
+      );
+    } catch (error) {
+      // Still expired after the one request to upload it again: the phone has no copy, or a channel has no phone to ask.
+      if (isExpiredMediaAddress(error)) throw new MessageMediaGoneError(messageId);
+      // The phone was not asked, and the error says why.
+      if (error instanceof EngineTransportError) throw error;
+      this.host.logger.warn('Download of the file of a stored message failed', {
+        msgId: messageId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      throw downloadFailedError(messageId);
+    }
+    if (file && !Buffer.isBuffer(file)) throw fileOverCapError(messageId);
+    if (!file?.length) throw downloadFailedError(messageId);
+    return { mimetype: declared?.mimetype ?? '', filename: declared?.filename, data: file.toString('base64') };
   }
 
   /**
@@ -540,9 +683,14 @@ export class BaileysInboundMedia {
     skipMediaDownload: boolean,
     room?: { ticket?: InboundTicket; yieldSlot?: <R>(fn: () => Promise<R>) => Promise<R>; isFenced?: () => boolean },
   ): Promise<IncomingMessage['media']> {
-    if (!isBaileysMediaType(contentType)) {
+    // normalizeBaileysContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage /
+    // lottieStickerMessage so we reach the inner media sub-message (needed BEFORE download for the
+    // declared-size pre-gate).
+    const normalizedContent = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
+    if (!hasBaileysFile(normalizedContent, contentType)) {
       return undefined;
     }
+    const { mimetype, filename, sizeBytes: declared } = omittedFile(normalizedContent, contentType);
 
     // The outbound "sent" echo passes skipMediaDownload: the API caller already holds the media and
     // the REST send path persists it, so re-downloading it here would buy nothing. This is where
@@ -551,31 +699,10 @@ export class BaileysInboundMedia {
     if (skipMediaDownload || !isMediaDownloadEnabled()) {
       // Emit the omitted marker so the media field is present (webhook/n8n/dashboard contract).
       // mimetype is available pre-download from the message content.
-      const normalizedContent = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
-      const subMessage = mediaSubMessage(normalizedContent);
-      return {
-        mimetype: subMessage?.mimetype ?? '',
-        filename:
-          normalizedContent.documentMessage?.fileName ??
-          normalizedContent.documentWithCaptionMessage?.message?.documentMessage?.fileName ??
-          undefined,
-        omitted: true,
-        sizeBytes: coerceDeclaredSize(subMessage?.fileLength),
-      };
+      return { mimetype, filename, omitted: true, sizeBytes: declared };
     }
 
-    // normalizeBaileysContent unwraps documentWithCaptionMessage / viewOnceMessage / ephemeralMessage /
-    // lottieStickerMessage so we reach the inner media sub-message (needed BEFORE download for the
-    // declared-size pre-gate).
-    const normalizedContent = normalizeBaileysContent(content, b.normalizeMessageContent) ?? content;
-    const subMessage = mediaSubMessage(normalizedContent);
-    const mimetype = subMessage?.mimetype ?? '';
-    const filename =
-      normalizedContent.documentMessage?.fileName ??
-      normalizedContent.documentWithCaptionMessage?.message?.documentMessage?.fileName ??
-      undefined;
     const maxBytes = inboundMediaMaxBytes();
-    const declared = coerceDeclaredSize(subMessage?.fileLength);
 
     if (declared > maxBytes) {
       // Pre-download gate: an honest over-cap sender's media is never decrypted into heap at all.

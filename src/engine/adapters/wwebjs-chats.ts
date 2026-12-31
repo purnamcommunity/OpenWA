@@ -6,11 +6,12 @@ import { EngineTransportError } from '../../common/errors/engine-transport.error
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { chatKind, isChannelJid } from '../identity/wa-id';
 import { indexChatActivity, probeChatActivity } from './wwebjs-chat-activity';
-import { WwebjsMessaging } from './wwebjs-messaging';
+import { WwebjsMessaging, isNoLidForUserError } from './wwebjs-messaging';
 import { type WwebjsEngineHost, navigationsSeen, rethrowIfNavigation } from './wwebjs-host';
 import { isProtocolTimeout } from './wwebjs-lifecycle';
 import { isNotice, isUnlistedContentless } from './wwebjs-message-events';
 import { mapWwebjsMessageType, wwebjsBody } from './message-mapper';
+import { type EvaluatePage, chatSettledInPage } from './wwebjs-page-writes';
 
 /**
  * Build the chat list IN-PAGE with the same `window.WWebJS.getChatModel` whatsapp-web.js's own
@@ -189,6 +190,21 @@ export async function recoverGroupChatById(
 }
 
 /**
+ * The chat this session holds for an id, or undefined when it holds none. WhatsApp Web tells that in two ways: it
+ * answers no chat, or it throws `No LID for user` for the number of a person it knows no LID of. It looks among its
+ * chats before it asks WhatsApp for that LID, so it holds no chat in the second case either.
+ */
+export function openChat(host: WwebjsEngineHost, context: string, chatId: string): Promise<Chat | undefined> {
+  return host
+    .getClient()
+    .getChatById(chatId)
+    .catch((error: unknown) => {
+      if (chatKind(chatId) === 'individual' && isNoLidForUserError(error)) return undefined;
+      return recoverGroupChatById(host, context, chatId, error);
+    });
+}
+
+/**
  * The whole chat list through {@link readChats}. Shared by the chat and group lists. A dead page
  * answers 503 with the death signal, a read that outran the protocol budget answers 503 without one,
  * and anything else is rethrown.
@@ -231,6 +247,7 @@ export function summarizeChat(chat: Chat, id: string): ChatSummary {
     chat.lastMessage && !isNotice(chat.lastMessage) && !isUnlistedContentless(chat.lastMessage)
       ? chat.lastMessage
       : undefined;
+  const text = lastMessage && wwebjsBody(lastMessage);
 
   return {
     id,
@@ -240,9 +257,10 @@ export function summarizeChat(chat: Chat, id: string): ChatSummary {
     unreadCount: chat.unreadCount || 0,
     timestamp: chat.timestamp || 0,
     // A location message's body is the base64 map thumbnail; don't surface it as the chat preview.
-    lastMessage:
-      lastMessage?.type === MessageTypes.LOCATION ? '📍' : (lastMessage && wwebjsBody(lastMessage)) || undefined,
-    lastMessageType: lastMessage ? mapWwebjsMessageType(lastMessage.type) : undefined,
+    lastMessage: lastMessage?.type === MessageTypes.LOCATION ? '📍' : text || undefined,
+    lastMessageType: lastMessage ? mapWwebjsMessageType(lastMessage.type, text) : undefined,
+    // The library copies it from the page's message key, which a WhatsApp Web build can rename: unreadable is unknown.
+    lastMessageFromMe: typeof lastMessage?.fromMe === 'boolean' ? lastMessage.fromMe : undefined,
     archived: Boolean(chat.archived),
     pinned: Boolean(chat.pinned),
     // Chat.isMuted is the current verdict; muteExpiration is wwjs epoch SECONDS with -1 = forever.
@@ -397,14 +415,14 @@ export class WwebjsChats {
       // state of the Chat"). Surfacing that as `success` reports every successful UNARCHIVE as
       // success:false — which this API's contract defines as "the engine declined to act".
       //
-      // whatsapp-web.js offers no refusal signal here at all, so the honest answer is "it did not
-      // throw": an unknown chat makes the page-side Cmd.archiveChat reject, which lands below.
+      // The answer is the state of the chat once the change is over. An unknown chat makes the page-side
+      // Cmd.archiveChat reject, which lands below.
       if (archive) {
         await this.client().archiveChat(chatId);
       } else {
         await this.client().unarchiveChat(chatId);
       }
-      return true;
+      return await this.chatSettled(chatId, 'archive', archive);
     } catch (error) {
       // A dead page is a 503 and an early death signal, not an opaque `false` (see rethrowTransportFailure).
       rethrowTransportFailure(this.host, error, since, 'archiveChat', 'archiving a chat');
@@ -487,22 +505,33 @@ export class WwebjsChats {
 
   async pinChat(chatId: string, pin: boolean): Promise<boolean> {
     this.host.ensureReady();
-    // Not `return false` for an unknown chat: `false` is already taken here, and means the three-pin
-    // cap refused a real chat. Conflating the two would tell a caller with a stale chatId that its
-    // pin quota is full.
+    // Not `return false` for an unknown chat: `false` is already taken here, and says of a real chat that
+    // it is not as asked, as when the three-pin cap refused it. Conflating the two would tell a caller with
+    // a stale chatId that its pin quota is full.
     await this.requireResolvableChat(chatId);
     if (!pin) {
       // unpinChat resolves the chat's NEW pin state, which is `false` for every successful unpin —
       // both on its early-out for an already-unpinned chat and after actually unpinning
       // (Client.unpinChat). Forwarding it would report every success as a refusal, the same trap
-      // archiveChat documents. Discard it: an unpin that did not throw succeeded.
-      await this.chatWrite('pinChat', () => this.client().unpinChat(chatId));
-      return true;
+      // archiveChat documents. Discard it: the state of the chat is the answer.
+      return await this.chatWrite('pinChat', async () => {
+        await this.client().unpinChat(chatId);
+        return this.chatSettled(chatId, 'pin', false);
+      });
     }
     // In this direction the return value IS information. WhatsApp caps pinned chats at three
     // (MAX_PIN_COUNT in Client.pinChat) and the page returns false without pinning once that is
     // met, so a false here is a real refusal the caller needs to see.
-    return await this.chatWrite('pinChat', () => this.client().pinChat(chatId));
+    return await this.chatWrite(
+      'pinChat',
+      async () => (await this.client().pinChat(chatId)) && (await this.chatSettled(chatId, 'pin', true)),
+    );
+  }
+
+  /** Whether a chat is as asked once the change just raised for it is over (see {@link chatSettledInPage}). */
+  private chatSettled(chatId: string, field: 'archive' | 'pin' | 'unreadCount', wanted: boolean): Promise<boolean> {
+    const page = (this.client() as unknown as { pupPage: EvaluatePage }).pupPage;
+    return page.evaluate(chatSettledInPage, chatId, field, wanted);
   }
 
   async markUnread(chatId: string): Promise<boolean> {
@@ -518,9 +547,9 @@ export class WwebjsChats {
         .getChatById(chatId)
         .catch(error => recoverGroupChatById(this.host, 'markUnread', chatId, error));
       this.host.ensureReady();
-      // Chat.markUnread() resolves void, so synthesize the boolean from a clean call.
+      // Chat.markUnread() resolves void, so the answer is the state of the chat: a marked one counts -1.
       await chat!.markUnread();
-      return true;
+      return await this.chatSettled(chatId, 'unreadCount', true);
     } catch (error) {
       // A dead page is a 503 and an early death signal, not an opaque `false` (see rethrowTransportFailure).
       rethrowTransportFailure(this.host, error, since, 'markUnread', 'marking a chat as unread');

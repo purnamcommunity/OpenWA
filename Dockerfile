@@ -203,7 +203,7 @@ COPY package*.json ./
 # scripts/postinstall.js rides along so a bare local `npm ci` keeps working, but the
 # --ignore-scripts install below skips the hook here: the explicit fatal run right
 # after is the sole (and stricter) applier for the image.
-COPY scripts/postinstall.js scripts/atomic-write.js scripts/patch-wwebjs-newsletter-preview.js scripts/patch-wwebjs-status.js scripts/patch-wwebjs-ready-sync.js scripts/patch-wwebjs-participant-arity.js scripts/patch-wwebjs-call-state.js scripts/patch-wwebjs-call-log-event.js scripts/patch-wwebjs-contact-alt-wid.js scripts/patch-wwebjs-message-secret.js scripts/patch-wwebjs-media-id.js scripts/patch-wwebjs-group-invite.js scripts/patch-wwebjs-send-error.js scripts/patch-wwebjs-forward-bundle.js scripts/patch-wwebjs-pushname-bundle.js scripts/patch-wwebjs-text-status.js scripts/patch-wwebjs-invite-message.js scripts/patch-wwebjs-puppeteer.js scripts/patch-wwebjs-login-route.js scripts/patch-wwebjs-chat-removed.js scripts/patch-baileys-pairing.js scripts/patch-baileys-status-ack.js scripts/patch-baileys-event-buffer.js scripts/patch-baileys-sync-actions.js scripts/patch-baileys-own-catalog.js ./scripts/
+COPY scripts/postinstall.js scripts/atomic-write.js scripts/patch-wwebjs-newsletter-preview.js scripts/patch-wwebjs-status.js scripts/patch-wwebjs-ready-sync.js scripts/patch-wwebjs-call-state.js scripts/patch-wwebjs-call-log-event.js scripts/patch-wwebjs-contact-alt-wid.js scripts/patch-wwebjs-message-secret.js scripts/patch-wwebjs-media-id.js scripts/patch-wwebjs-group-invite.js scripts/patch-wwebjs-send-error.js scripts/patch-wwebjs-forward-bundle.js scripts/patch-wwebjs-pushname-bundle.js scripts/patch-wwebjs-text-status.js scripts/patch-wwebjs-invite-message.js scripts/patch-wwebjs-puppeteer.js scripts/patch-wwebjs-login-route.js scripts/patch-wwebjs-chat-removed.js scripts/patch-wwebjs-message-order.js scripts/patch-baileys-pairing.js scripts/patch-baileys-status-ack.js scripts/patch-baileys-event-buffer.js scripts/patch-baileys-sync-actions.js scripts/patch-baileys-own-catalog.js scripts/patch-baileys-receipts.js scripts/patch-baileys-channel-changes.js scripts/patch-baileys-ai-mark.js ./scripts/
 
 # Install production dependencies only, then apply the backports. The status patcher runs after
 # the two patchers it depends on: its transforms were written against the tree they leave behind.
@@ -236,7 +236,6 @@ RUN npm ci --omit=dev --ignore-scripts --fetch-retries=3 --fetch-retry-mintimeou
     && node scripts/patch-wwebjs-newsletter-preview.js \
     && node scripts/patch-wwebjs-status.js \
     && node scripts/patch-wwebjs-ready-sync.js \
-    && node scripts/patch-wwebjs-participant-arity.js \
     && node scripts/patch-wwebjs-call-state.js \
     && node scripts/patch-wwebjs-call-log-event.js \
     && node scripts/patch-wwebjs-contact-alt-wid.js \
@@ -253,9 +252,13 @@ RUN npm ci --omit=dev --ignore-scripts --fetch-retries=3 --fetch-retry-mintimeou
     && node scripts/patch-baileys-event-buffer.js \
     && node scripts/patch-baileys-sync-actions.js \
     && node scripts/patch-baileys-own-catalog.js \
+    && node scripts/patch-baileys-receipts.js \
+    && node scripts/patch-baileys-channel-changes.js \
+    && node scripts/patch-baileys-ai-mark.js \
     && node scripts/patch-wwebjs-puppeteer.js \
     && node scripts/patch-wwebjs-login-route.js \
     && node scripts/patch-wwebjs-chat-removed.js \
+    && node scripts/patch-wwebjs-message-order.js \
     && rm -rf node_modules/typescript node_modules/ts-node node_modules/.bin/tsc node_modules/.bin/tsserver \
         node_modules/.bin/ts-script node_modules/.bin/ts-node* \
     && npm cache clean --force \

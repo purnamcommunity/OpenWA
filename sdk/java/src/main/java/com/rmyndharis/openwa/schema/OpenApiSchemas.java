@@ -49,7 +49,8 @@ public final class OpenApiSchemas {
         String code,
         String message,
         String reason,
-        Long retryAfterSeconds
+        Long retryAfterSeconds,
+        Boolean outcomeUnknown
     ) {}
 
     public record BatchMessageResultDto(
@@ -210,6 +211,7 @@ public final class OpenApiSchemas {
         List<String> mentionedIds,
         Boolean isForwarded,
         Double forwardingScore,
+        Boolean isAiGenerated,
         ChatHistoryCallDto call,
         Boolean isLidSender,
         String senderPhone,
@@ -265,6 +267,7 @@ public final class OpenApiSchemas {
         Double timestamp,
         String lastMessage,
         String lastMessageType,
+        Boolean lastMessageFromMe,
         Boolean archived,
         Boolean pinned,
         Boolean muted,
@@ -889,7 +892,9 @@ public final class OpenApiSchemas {
         Double maxReconnectAttempts,
         Double reconnectBaseDelay,
         Boolean linkPreview,
-        Object quietHours
+        Object quietHours,
+        Long minGapMs,
+        Long maxPerHour
     ) {}
 
     public record SessionGroupSummaryDto(
@@ -1012,6 +1017,13 @@ public final class OpenApiSchemas {
         String expiresAt
     ) {}
 
+    public record StoreMessageMediaResponseDto(
+        String mimetype,
+        Double sizeBytes,
+        String filename,
+        Boolean fetched
+    ) {}
+
     public record SubscribeChannelDto(
         String inviteCode
     ) {}
@@ -1045,7 +1057,9 @@ public final class OpenApiSchemas {
         Long maxReconnectAttempts,
         Long reconnectBaseDelay,
         Boolean linkPreview,
-        Object quietHours
+        Object quietHours,
+        Long minGapMs,
+        Long maxPerHour
     ) {}
 
     public record UpdateSessionProxyDto(

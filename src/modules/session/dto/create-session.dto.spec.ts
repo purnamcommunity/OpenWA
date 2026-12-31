@@ -116,6 +116,8 @@ describe('CreateSessionDto config keys through the global pipe', () => {
     [{ quietHours: { start: 5, end: 5 } }, 'config.quietHours.start and quietHours.end must differ'],
     [{ quietHours: { start: 22, end: 7, timeZone: 'Mars/Olympus' } }, 'config.quietHours.timeZone must be an IANA'],
     [{ quietHours: true }, 'config.quietHours must be false or an object'],
+    [{ minGapMs: 3_600_001 }, 'config.minGapMs must not be greater than 3600000'],
+    [{ maxPerHour: 10_001 }, 'config.maxPerHour must not be greater than 10000'],
   ])('refuses %j with a 400 naming the key', async (config, message) => {
     const error = await create(config).then(
       () => undefined,
@@ -140,6 +142,11 @@ describe('CreateSessionDto config keys through the global pipe', () => {
       reconnectBaseDelay: 2000,
       linkPreview: false,
     });
+  });
+
+  it.each(['minGapMs', 'maxPerHour'])('stores %s as a number, and false as 0', async key => {
+    expect((await create({ [key]: '3000' })).config).toEqual({ [key]: 3000 });
+    expect((await create({ [key]: false })).config).toEqual({ [key]: 0 });
   });
 
   it('stores quiet hours as sent', async () => {

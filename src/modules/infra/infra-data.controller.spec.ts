@@ -13,13 +13,20 @@ import * as exportSnapshot from './export-snapshot';
 import type { ExportSnapshot } from './export-snapshot';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
-import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
+import {
+  Message,
+  MessageDirection,
+  MessageStatus,
+  REQUESTED_ROW,
+  isRequestedRow,
+} from '../message/entities/message.entity';
 import { MessageBatch, BatchStatus } from '../message/entities/message-batch.entity';
 import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
 import { ChatState } from '../../engine/adapters/baileys-chat-state.entity';
+import { ChatStateStoreService } from '../../engine/adapters/baileys-chat-state-store.service';
 import { PluginInstance } from '../integration/entities/plugin-instance.entity';
 import { ConversationMapping } from '../integration/entities/conversation-mapping.entity';
 import { IngressEvent } from '../integration/entities/ingress-event.entity';
@@ -2014,6 +2021,36 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
     expect((await repo.findOneByOrFail({ chatId: '628222@s.whatsapp.net' })).deletionFloor).toBeNull();
   });
 
+  // A row that holds a count alone is told from one with a state by its date, which each database writes its own way.
+  it('restores what a chat holds unread, on its own and beside a state, and an archive taken without it as nothing', async () => {
+    await seedSession('s1');
+    const repo = ds.getRepository(ChatState);
+    const states = new ChatStateStoreService(repo);
+    states.rememberUnread('s1', '628111@s.whatsapp.net', 4);
+    states.rememberUnread('s1', '120363@g.us', -3);
+    await states.remember('s1', '120363@g.us', { pinned: true });
+    await states.flushUnread('s1');
+    const read = async () => {
+      const restored = new ChatStateStoreService(repo);
+      await restored.refreshSession('s1');
+      const counts = await restored.unreadCounts('s1');
+      return [restored.chatIds('s1'), Object.fromEntries(counts.map(c => [c.chatId, c.unreadCount]))];
+    };
+    const kept = [['120363@g.us'], { '628111@s.whatsapp.net': 4, '120363@g.us': -3 }];
+
+    const dump = await controller.exportData().then(readExport);
+    const rows = (dump.tables as unknown as { chatStates: { unreadCount?: number | null; updatedAt: string }[] })
+      .chatStates;
+    // As a PostgreSQL export dates it.
+    for (const row of rows) if (row.unreadCount === 4) row.updatedAt = new Date(0).toISOString();
+    await expect(controller.importData({ tables: dump.tables })).resolves.toMatchObject({ warnings: [] });
+    expect(await read()).toEqual(kept);
+
+    for (const row of rows) delete row.unreadCount;
+    await expect(controller.importData({ tables: dump.tables })).resolves.toMatchObject({ warnings: [] });
+    expect(await read()).toEqual([['120363@g.us'], {}]);
+  });
+
   // Restoring ONTO the instance that produced the archive is the rollback flow, and it is the one the
   // outbox broke. The table carries no FK to sessions, so the sessions DELETE never reached it, and
   // UNIQUE(webhookId, idempotencyKey) then collided on every row until the all-or-nothing gate rolled
@@ -2331,6 +2368,25 @@ describe('InfraDataController.import/export preserves every data-DB table', () =
       { waMessageId: 'WA-KEPT', engineRef: null },
       { waMessageId: 'WA-MOVED', engineRef },
     ]);
+  });
+
+  // The live delivery of a message whose file was asked for first is still to be written onto the row of that request.
+  it('restores the note on a row that was written for a request on a backup→restore', async () => {
+    await seedSession('s1');
+    const msgRepo = ds.getRepository(Message);
+    const ends = { sessionId: 's1', chatId: '628111@c.us', from: '628111@c.us', to: 'me@c.us' };
+    await msgRepo.insert([
+      { ...ends, waMessageId: 'WA-ASKED', engineRef: () => REQUESTED_ROW },
+      { ...ends, waMessageId: 'WA-KEPT' },
+    ]);
+
+    const dump = await controller.exportData().then(readExport);
+    await msgRepo.clear();
+    const res = await controller.importData({ tables: dump.tables });
+
+    expect(res.warnings).toEqual([]);
+    expect(await msgRepo.count()).toBe(2);
+    expect(await msgRepo.findBy({ engineRef: isRequestedRow() })).toMatchObject([{ waMessageId: 'WA-ASKED' }]);
   });
 
   // An API send's row still to be merged onto the echo row that took its id names that id in a column no default read

@@ -28,7 +28,6 @@ const EXPECTED_PATCHER_ORDER = [
   'patch-wwebjs-newsletter-preview.js',
   'patch-wwebjs-status.js',
   'patch-wwebjs-ready-sync.js',
-  'patch-wwebjs-participant-arity.js',
   'patch-wwebjs-call-log-event.js',
   'patch-wwebjs-call-state.js',
   'patch-wwebjs-contact-alt-wid.js',
@@ -45,9 +44,13 @@ const EXPECTED_PATCHER_ORDER = [
   'patch-baileys-event-buffer.js',
   'patch-baileys-sync-actions.js',
   'patch-baileys-own-catalog.js',
+  'patch-baileys-receipts.js',
+  'patch-baileys-channel-changes.js',
+  'patch-baileys-ai-mark.js',
   'patch-wwebjs-puppeteer.js',
   'patch-wwebjs-login-route.js',
   'patch-wwebjs-chat-removed.js',
+  'patch-wwebjs-message-order.js',
 ];
 
 /** Bare temp dir optionally holding a dashboard/ and/or the patch scripts. */
@@ -57,19 +60,11 @@ function makeRoot({
   previewPatcher = false,
   statusPatcher = false,
   readySyncPatcher = false,
-  participantArityPatcher = false,
   baileysPatcher = false,
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-postinstall-'));
   if (dashboard) fs.mkdirSync(path.join(root, 'dashboard'));
-  if (
-    patchers.length ||
-    previewPatcher ||
-    statusPatcher ||
-    readySyncPatcher ||
-    participantArityPatcher ||
-    baileysPatcher
-  ) {
+  if (patchers.length || previewPatcher || statusPatcher || readySyncPatcher || baileysPatcher) {
     fs.mkdirSync(path.join(root, 'scripts'));
   }
   for (const name of patchers) {
@@ -83,9 +78,6 @@ function makeRoot({
   }
   if (readySyncPatcher) {
     fs.writeFileSync(path.join(root, 'scripts', 'patch-wwebjs-ready-sync.js'), '// stub\n');
-  }
-  if (participantArityPatcher) {
-    fs.writeFileSync(path.join(root, 'scripts', 'patch-wwebjs-participant-arity.js'), '// stub\n');
   }
   if (baileysPatcher) {
     fs.writeFileSync(path.join(root, 'scripts', 'patch-baileys-pairing.js'), '// stub\n');
@@ -232,14 +224,6 @@ test('planSteps: ready-sync patcher plans its own best-effort repair', () => {
   assert.equal(steps.length, 1);
   assert.equal(steps[0].command, process.execPath);
   assert.match(steps[0].args[0], /patch-wwebjs-ready-sync\.js$/);
-  assert.deepEqual(steps[0].args.slice(1), ['--best-effort']);
-});
-
-test('planSteps: participant-arity patcher plans its own best-effort repair', () => {
-  const steps = planSteps(makeRoot({ participantArityPatcher: true }));
-  assert.equal(steps.length, 1);
-  assert.equal(steps[0].command, process.execPath);
-  assert.match(steps[0].args[0], /patch-wwebjs-participant-arity\.js$/);
   assert.deepEqual(steps[0].args.slice(1), ['--best-effort']);
 });
 

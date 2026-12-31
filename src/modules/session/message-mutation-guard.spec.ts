@@ -6,6 +6,7 @@ import {
   receiptTargetsForeignRow,
   receiptTargetsForeignRowPersisted,
   phoneSpellings,
+  storedMessageIds,
   storedSpellings,
 } from './message-mutation-guard';
 
@@ -150,12 +151,20 @@ describe('mutationTargetsForeignRow', () => {
     const moved = { chatId: '628999@c.us', direction: OUT, engineRef: { chatId: direct, direction: IN } };
     expect(mutationTargetsForeignRow(moved, { kind: 'revoke', chatId: direct, fromMe: false })).toBeNull();
     expect(mutationTargetsForeignRow(moved, { kind: 'revoke', chatId: '628999@c.us', fromMe: true })).toBe('chat');
+    // What the engine reported is the caller's chat where the engine found the message under another name of it.
+    expect(mutationTargetsForeignRow(moved, { kind: 'revoke', chatId: '111@lid', callerChatId: direct })).toBeNull();
+    expect(
+      mutationTargetsForeignRow(moved, { kind: 'edit', chatId: '111@lid', callerChatId: direct, fromMe: true }),
+    ).toBe('chat');
     // Neither the chat an API caller named nor how a delivery was filed brings the filed columns back.
     const filedChat = { chatId: '628999@c.us', fromMe: true };
     expect(
       mutationTargetsForeignRow(moved, { kind: 'revoke', chatId: '628777@c.us', callerChatId: '628999@c.us' }),
     ).toBe('chat');
-    expect(mutationTargetsForeignRow(moved, { kind: 'edit', chatId: '628777@c.us', filedAs: filedChat })).toBe('chat');
+    for (const filedAs of [filedChat, { chatId: direct, fromMe: false }]) {
+      const change = { kind: 'edit' as const, chatId: '628777@c.us', fromMe: false, filedAs };
+      expect(mutationTargetsForeignRow(moved, change)).toBe('chat');
+    }
     // A row without one may take a delivery as a hook filed it.
     const legacy = { chatId: '628999@c.us', direction: OUT };
     expect(mutationTargetsForeignRow(legacy, { kind: 'edit', chatId: direct, filedAs: filedChat })).toBeNull();
@@ -219,6 +228,19 @@ describe('mutationTargetsForeignRow', () => {
     expect(await receiptTargetsForeignRowPersisted(sent, '222@lid', here)).toBe(false);
   });
 
+  it('refuses a receipt of the chat itself for a message the account received', () => {
+    const channel = '120363000000000002@newsletter';
+    for (const chatId of [direct, group, channel, '222@lid', 'status@broadcast']) {
+      expect(receiptTargetsForeignRow({ chatId, direction: IN }, chatId)).toBe(true);
+      expect(receiptTargetsForeignRow({ chatId, direction: OUT }, chatId)).toBe(false);
+    }
+    // The engine's word stands where a hook filed the row the other way.
+    const ownFiledAsReceived = { chatId: direct, direction: IN, engineRef: { chatId: direct, direction: OUT } };
+    const receivedFiledAsOwn = { chatId: direct, direction: OUT, engineRef: { chatId: direct, direction: IN } };
+    expect(receiptTargetsForeignRow(ownFiledAsReceived, direct)).toBe(false);
+    expect(receiptTargetsForeignRow(receivedFiledAsOwn, direct)).toBe(true);
+  });
+
   // The send routes store the chat id as the caller wrote it, in either dialect the docs give, while the
   // engines report the neutral one.
   it('reads the id a REST send stored in any dialect of the chat as the same chat', () => {
@@ -232,6 +254,23 @@ describe('mutationTargetsForeignRow', () => {
     expect(mutationTargetsForeignRow({ chatId: '628111', direction: OUT }, { kind: 'reaction', chatId: group })).toBe(
       'chat',
     );
+  });
+
+  // WhatsApp's server alone delivers a change of a channel post, and any admin of the channel may change any post.
+  it('lets a channel post be edited or deleted whoever made it, from its own channel only', () => {
+    const channel = '120363000000000002@newsletter';
+    for (const kind of ['edit', 'revoke'] as const) {
+      for (const direction of [IN, OUT]) {
+        for (const fromMe of [true, false]) {
+          const row = { chatId: channel, direction };
+          expect(mutationTargetsForeignRow(row, { kind, chatId: channel, fromMe })).toBeNull();
+          for (const chatId of [direct, group, '120363000000000003@newsletter']) {
+            expect(mutationTargetsForeignRow(row, { kind, chatId, fromMe })).toBe('chat');
+            expect(mutationTargetsForeignRow({ chatId, direction }, { kind, chatId: channel, fromMe })).toBe('chat');
+          }
+        }
+      }
+    }
   });
 
   it('lets any participant react, and an admin delete a message the account sent', () => {
@@ -375,5 +414,25 @@ describe('storedSpellings', () => {
 
     expect(ids).toEqual(expect.arrayContaining(['6281234567890@c.us', '6281234567890@s.whatsapp.net']));
     expect(ids).not.toContain('62812345678900@c.us');
+  });
+});
+
+describe('storedMessageIds', () => {
+  it('asks for the number on file for a lid only when the change names no phone number itself', async () => {
+    const id = 'true_999555@lid_3EB0AA';
+    const onFile = jest.fn().mockResolvedValue('628111');
+    const idsFor = (chats: { chatId: string; callerChatId?: string }): Promise<string[]> =>
+      storedMessageIds(id, { kind: 'edit', ...chats }, onFile);
+
+    expect(await idsFor({ chatId: '999555@lid', callerChatId: '628999@c.us' })).toEqual([
+      id,
+      'true_628999@c.us_3EB0AA',
+    ]);
+    expect(await idsFor({ chatId: '628999@s.whatsapp.net' })).toEqual([id, 'true_628999@c.us_3EB0AA']);
+    expect(onFile).not.toHaveBeenCalled();
+
+    for (const chats of [{ chatId: '999555@lid' }, { chatId: '999555@lid', callerChatId: '999555@lid' }]) {
+      expect(await idsFor(chats)).toEqual([id, 'true_628111@c.us_3EB0AA']);
+    }
   });
 });

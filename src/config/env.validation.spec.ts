@@ -18,6 +18,18 @@ describe('validateEnv', () => {
     );
   });
 
+  it.each(['SEND_PACING_MIN_GAP_MS', 'SEND_PACING_MAX_PER_HOUR'])(
+    'refuses a malformed %s rather than sending without that limit',
+    key => {
+      for (const ok of ['3000', '0', 'off', '']) {
+        expect(() => validateEnv({ [key]: ok })).not.toThrow();
+      }
+      for (const bad of ['3s', '3000-15000', '3600001']) {
+        expect(() => validateEnv({ [key]: bad })).toThrow(new RegExp(`${key} must be`));
+      }
+    },
+  );
+
   it('rejects a DATABASE_TYPE typo instead of silently falling back to SQLite', () => {
     expect(() => validateEnv({ DATABASE_TYPE: 'postgre' })).toThrow(/DATABASE_TYPE/);
   });
@@ -103,6 +115,15 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ PORT: ' 8080' })).toThrow(/PORT/);
     expect(() => validateEnv({ PORT: '   ' })).toThrow(/PORT/);
     expect(() => validateEnv({ PORT: '' })).not.toThrow();
+  });
+
+  it('takes an IP address or an empty BIND_HOST and rejects anything else', () => {
+    for (const host of ['127.0.0.1', '0.0.0.0', '::1', '::', '']) {
+      expect(() => validateEnv({ BIND_HOST: host })).not.toThrow();
+    }
+    for (const host of ['localhost', '127.0.0.1 ', '127.0.0.1:2785', '[::1]', '   ']) {
+      expect(() => validateEnv({ BIND_HOST: host })).toThrow(/BIND_HOST/);
+    }
   });
 
   it('rejects a non-numeric database timeout knob (a typo would become NaN and break the pg pool)', () => {
@@ -359,6 +380,7 @@ describe('validateEnv', () => {
     expect(() => validateEnv({ DATABASE_SSL: 'require' })).toThrow(/DATABASE_SSL/);
     expect(() => validateEnv({ DATABASE_SSL_REJECT_UNAUTHORIZED: '0' })).toThrow(/DATABASE_SSL_REJECT_UNAUTHORIZED/);
     expect(() => validateEnv({ MAIN_DATABASE_SYNCHRONIZE: 'False' })).toThrow(/MAIN_DATABASE_SYNCHRONIZE/);
+    expect(() => validateEnv({ SQLITE_COMPACT_ON_START: 'yes' })).toThrow(/SQLITE_COMPACT_ON_START/);
     // The data connection's flag: any spelling but `true` ran the SQLite migration chain instead.
     for (const typo of ['True', 'TRUE', '1', 'yes']) {
       expect(() => validateEnv({ DATABASE_SYNCHRONIZE: typo })).toThrow(/DATABASE_SYNCHRONIZE must be "true"/);

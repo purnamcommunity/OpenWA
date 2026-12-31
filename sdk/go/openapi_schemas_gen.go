@@ -105,6 +105,7 @@ type OpenAPIBatchMessageErrorDto struct {
 	Message           string  `json:"message"`
 	Reason            *string `json:"reason,omitempty"`
 	RetryAfterSeconds *int64  `json:"retryAfterSeconds,omitempty"`
+	OutcomeUnknown    *bool   `json:"outcomeUnknown,omitempty"`
 }
 
 type OpenAPIBatchMessageResultDto struct {
@@ -265,6 +266,7 @@ type OpenAPIChatHistoryMessageDto struct {
 	MentionedIDs      *[]string                           `json:"mentionedIds,omitempty"`
 	IsForwarded       *bool                               `json:"isForwarded,omitempty"`
 	ForwardingScore   *float64                            `json:"forwardingScore,omitempty"`
+	IsAiGenerated     *bool                               `json:"isAiGenerated,omitempty"`
 	Call              *OpenAPIChatHistoryCallDto          `json:"call,omitempty"`
 	IsLIDSender       *bool                               `json:"isLidSender,omitempty"`
 	SenderPhone       OpenAPINullable[string]             `json:"senderPhone,omitempty"`
@@ -311,20 +313,21 @@ type OpenAPIChatPresenceResponseDto struct {
 }
 
 type OpenAPIChatSummaryDto struct {
-	ID              string                         `json:"id"`
-	Name            string                         `json:"name"`
-	Phone           *string                        `json:"phone,omitempty"`
-	IsGroup         bool                           `json:"isGroup"`
-	Kind            string                         `json:"kind"`
-	UnreadCount     float64                        `json:"unreadCount"`
-	Timestamp       float64                        `json:"timestamp"`
-	LastMessage     *string                        `json:"lastMessage,omitempty"`
-	LastMessageType *string                        `json:"lastMessageType,omitempty"`
-	Archived        bool                           `json:"archived"`
-	Pinned          bool                           `json:"pinned"`
-	Muted           bool                           `json:"muted"`
-	LastActivity    *OpenAPIChatActivityPreviewDto `json:"lastActivity,omitempty"`
-	MuteExpiration  *float64                       `json:"muteExpiration,omitempty"`
+	ID                string                         `json:"id"`
+	Name              string                         `json:"name"`
+	Phone             *string                        `json:"phone,omitempty"`
+	IsGroup           bool                           `json:"isGroup"`
+	Kind              string                         `json:"kind"`
+	UnreadCount       float64                        `json:"unreadCount"`
+	Timestamp         float64                        `json:"timestamp"`
+	LastMessage       *string                        `json:"lastMessage,omitempty"`
+	LastMessageType   *string                        `json:"lastMessageType,omitempty"`
+	LastMessageFromMe *bool                          `json:"lastMessageFromMe,omitempty"`
+	Archived          bool                           `json:"archived"`
+	Pinned            bool                           `json:"pinned"`
+	Muted             bool                           `json:"muted"`
+	LastActivity      *OpenAPIChatActivityPreviewDto `json:"lastActivity,omitempty"`
+	MuteExpiration    *float64                       `json:"muteExpiration,omitempty"`
 }
 
 type OpenAPIClickButtonDto struct {
@@ -945,6 +948,8 @@ type OpenAPISessionConfigResponseDto struct {
 	ReconnectBaseDelay   float64  `json:"reconnectBaseDelay"`
 	LinkPreview          *bool    `json:"linkPreview"`
 	QuietHours           any      `json:"quietHours"`
+	MinGapMs             *int64   `json:"minGapMs"`
+	MaxPerHour           *int64   `json:"maxPerHour"`
 }
 
 type OpenAPISessionGroupSummaryDto struct {
@@ -1067,6 +1072,13 @@ type OpenAPIStatusResultDto struct {
 	ExpiresAt string `json:"expiresAt"`
 }
 
+type OpenAPIStoreMessageMediaResponseDto struct {
+	Mimetype  string   `json:"mimetype"`
+	SizeBytes *float64 `json:"sizeBytes,omitempty"`
+	Filename  *string  `json:"filename,omitempty"`
+	Fetched   bool     `json:"fetched"`
+}
+
 type OpenAPISubscribeChannelDto struct {
 	InviteCode string `json:"inviteCode"`
 }
@@ -1101,6 +1113,8 @@ type OpenAPIUpdateSessionConfigDto struct {
 	ReconnectBaseDelay   OpenAPINullable[int64] `json:"reconnectBaseDelay,omitempty"`
 	LinkPreview          OpenAPINullable[bool]  `json:"linkPreview,omitempty"`
 	QuietHours           OpenAPINullable[any]   `json:"quietHours,omitempty"`
+	MinGapMs             OpenAPINullable[int64] `json:"minGapMs,omitempty"`
+	MaxPerHour           OpenAPINullable[int64] `json:"maxPerHour,omitempty"`
 }
 
 type OpenAPIUpdateSessionProxyDto struct {

@@ -21,6 +21,7 @@ import type { HookManager } from '../../core/hooks';
 import type { StatusStoreService } from '../../modules/status-store/status-store.service';
 import type { SessionLidResolver } from '../../modules/session/session-lid-resolver.service';
 import type { EngineEventCallbacks, IncomingMessage, IWhatsAppEngine } from '../interfaces/whatsapp-engine.interface';
+import { waitUntil } from '../../../test/helpers/wait-until';
 
 /**
  * Both engines against the real projector, as PostgreSQL wires them: each inbound message is admitted
@@ -51,8 +52,10 @@ function heldProjector(options: { unique?: boolean; sqlite?: boolean } = {}) {
     if (condition.type === 'or') return (operand as unknown[]).some(c => holds(value, c));
     return true;
   };
-  // A row is found by its key when a write names one, else by the message id.
+  // A row is found by its key when a write names one, else by the message id. None was written by a request for its
+  // file, which is what a condition on `engineRef` asks for here.
   const keyed = (r: Row, where: Row): boolean =>
+    where.engineRef === undefined &&
     (where.id !== undefined ? r.id === where.id : r.waMessageId === where.waMessageId) &&
     holds(r.body, where.body) &&
     holds(r.type, where.type);
@@ -146,6 +149,10 @@ function heldProjector(options: { unique?: boolean; sqlite?: boolean } = {}) {
     stall,
     announced,
     announcedAs,
+    dispatched: () =>
+      (webhookService.dispatch.mock.calls as Array<[string, string, { body?: string }]>).map(([, event, { body }]) =>
+        `${event.replace('message.', '')} ${body ?? ''}`.trim(),
+      ),
     ingested,
     inserted: () => rows.map(r => r.waMessageId),
   };
@@ -173,6 +180,7 @@ describe('Baileys inbound messages held for storage', () => {
   const lib = {
     normalizeMessageContent: unwrap,
     extractMessageContent: unwrap,
+    isRealMessage: ({ message }: { message?: Row }) => !message?.protocolMessage && !message?.reactionMessage,
     getContentType: (content: Row | undefined) =>
       Object.keys(content ?? {}).find(k => k === 'conversation' || k.endsWith('Message')),
     downloadMediaMessage,
@@ -212,11 +220,7 @@ describe('Baileys inbound messages held for storage', () => {
     };
   };
 
-  const build = (
-    concurrency: number,
-    callbacks?: EngineEventCallbacks,
-    store?: ReturnType<typeof memoryStore> & Pick<BaileysEventsHost, 'readGroupMembers' | 'peekGroupMembers'>,
-  ) => {
+  const build = (concurrency: number, callbacks?: EngineEventCallbacks, store?: Partial<BaileysEventsHost>) => {
     const emitted: string[] = [];
     const recordKeyLidMappings = jest.fn();
     const host = {
@@ -337,7 +341,7 @@ describe('Baileys inbound messages held for storage', () => {
       const { events } = build(k, { ...h.callbacks, onMessage: (m, t) => (seen.push(m), onMessage(m, t)) });
       await fillRoom(h, events);
       upsert(events, media('LATE', 'late@s.whatsapp.net', { fileLength: 7 }));
-      await sleep(80);
+      await waitUntil(() => seen.some(m => m.id === 'LATE'), 4_000);
       await flush();
 
       expect(downloadMediaMessage).toHaveBeenCalledTimes(k);
@@ -953,6 +957,93 @@ describe('Baileys inbound messages held for storage', () => {
 
   // The session holds a change that reaches a message before its emit to the rule of the row it will
   // become, which needs the direction and the sender from the arrival on.
+  describe('a photo a stop cut short, delivered again or not, and what was made of it meanwhile', () => {
+    const chat = 'c@s.whatsapp.net';
+    const change = (id: string, protocolMessage: Row): WAMessage => ({
+      key: { id, remoteJid: chat, fromMe: false },
+      messageTimestamp: 1_700_000_500,
+      message: { protocolMessage: { key: { id: 'M', remoteJid: chat, fromMe: false }, ...protocolMessage } },
+    });
+    const arrivals: Record<string, WAMessage> = {
+      M: media('M', chat, { caption: 'old' }),
+      E: change('E', { type: 14, editedMessage: { conversation: 'new' } }),
+      D: change('D', { type: 0 }),
+    };
+
+    /** Lets the arrivals in one by one, `|` for a stop and the next start, then ends the download and hands back. */
+    const play = async (sqlite: boolean, steps: string) => {
+      const h = heldProjector({ sqlite, unique: true });
+      const store = memoryStore();
+      const engine = h.engines.get('s1')!;
+      const downloads: Array<() => void> = [];
+      downloadMediaMessage.mockImplementation(() => new Promise(end => downloads.push(() => end(stream()))));
+      const start = (): BaileysEvents => {
+        const { events } = build(4, h.callbacksFor(engine), {
+          ...store,
+          isMessageKept: id => h.projector.isMessageKept('s1', id),
+          isChangeKept: id => h.projector.isChangeKept('s1', id),
+          keepUnreadInbound: (msg, targetId, teardown) =>
+            h.projector.keepUnreadInbound('s1', {
+              messageId: msg.key.id!,
+              raw: JSON.stringify(msg),
+              targetId,
+              teardown: teardown || undefined,
+            }),
+          keepStoredChange: (messageId, changeId, { kind, ...rest }) =>
+            h.projector.keepStoredChange('s1', { messageId, changeId, kind, raw: JSON.stringify({ kind, ...rest }) }),
+        });
+        Object.assign(engine, {
+          redeliverInbound: (raw: string) => events.redeliverInbound(JSON.parse(raw) as WAMessage),
+          restoreStoredChange: (raw: string) =>
+            events.restoreStoredChange('M', JSON.parse(raw) as never).then(() => true),
+        });
+        return events;
+      };
+      const settle = async (): Promise<void> => {
+        await flush();
+        while (downloads.length) downloads.pop()!();
+        await flush();
+      };
+      let events = start();
+      for (const step of steps.split(' ')) {
+        if (step === '|') {
+          events.fenceStoredWrites();
+          await settle();
+          events = start();
+        } else upsert(events, arrivals[step]);
+        await flush();
+      }
+      await settle();
+      for (let pass = 0; pass < 2; pass++) {
+        const handedBack = h.projector.retryParkedChanges();
+        for (let i = 0; i < 4; i++) await settle();
+        await handedBack;
+      }
+      const row = h.rows.find(({ waMessageId }) => waMessageId === 'M');
+      return { told: h.dispatched(), row: row && [row.type, row.body], copy: store.copies.get('M')?.message };
+    };
+    const gone = { row: ['revoked', ''], copy: null };
+
+    it.each([true, false])('is told in order, and nothing of it once it was deleted (SQLite: %s)', async sqlite => {
+      await expect(play(sqlite, 'M | E')).resolves.toMatchObject({
+        told: ['received new', 'edited new'],
+        row: ['image', 'new'],
+      });
+      await expect(play(sqlite, 'M | D')).resolves.toEqual({ told: ['revoked'], ...gone });
+      await expect(play(sqlite, 'M D |')).resolves.toEqual({ told: ['revoked'] });
+      // WhatsApp delivers it again when the acknowledgement of the first delivery was lost.
+      await expect(play(sqlite, 'M | M E D')).resolves.toEqual({
+        told: ['received old', 'edited new', 'revoked'],
+        ...gone,
+      });
+      await expect(play(sqlite, 'M | M D |')).resolves.toEqual({ told: ['revoked'], ...gone });
+    });
+
+    it('tells nobody the text of an edit that is handed back after the delete', async () => {
+      await expect(play(true, 'M E D | M E D')).resolves.toEqual({ told: ['revoked', 'revoked'], copy: null });
+    });
+  });
+
   it('names whose message it is in the arrival, and the sender behind a group message', async () => {
     const h = heldProjector();
     const admitInbound = jest.fn(h.callbacks.admitInbound);
@@ -1063,6 +1154,35 @@ describe('Baileys inbound messages held for storage', () => {
       false,
     ],
     ['a text', text('A', 'c@s.whatsapp.net'), false],
+    [
+      'a business message with a file in its header',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { interactiveMessage: { header: { documentMessage: { fileLength: 3 } }, body: { text: 'bill' } } },
+      },
+      true,
+    ],
+    [
+      'a business message with a file over the cap in its header',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { interactiveMessage: { header: { documentMessage: { fileLength: 60 * 1024 * 1024 } } } },
+      },
+      false,
+    ],
+    [
+      'a product with its picture',
+      {
+        ...text('A', 'c@s.whatsapp.net'),
+        message: { productMessage: { product: { productId: 'P1', productImage: { fileLength: 3 } } } },
+      },
+      true,
+    ],
+    [
+      'a business message with a title in its header',
+      { ...text('A', 'c@s.whatsapp.net'), message: { interactiveMessage: { header: { title: 'Bill' } } } },
+      false,
+    ],
   ] as Array<[string, WAMessage, boolean]>)(
     'plans a download for %s exactly when processing downloads it',
     async (_, msg, planned) => {
@@ -2156,12 +2276,13 @@ describe('Baileys inbound messages held for storage', () => {
       const { events } = build(4, h.callbacks, store);
       upsert(events, text('M', CHAT));
       await flush();
+      const began = Date.now();
       upsert(events, reaction('R', 'M', 'ok'));
-      await sleep(40);
-      expect(h.announcedAs('message.reaction')).toEqual([]);
+      await waitUntil(() => h.announcedAs('message.reaction').length > 0, 4_000);
 
-      await sleep(120);
       expect(h.announcedAs('message.reaction')).toHaveLength(1);
+      // Three deadlines of 30 ms, of which a timer may count a millisecond short.
+      expect(Date.now() - began).toBeGreaterThanOrEqual(89);
       expect(internals(events)).toEqual({ waiting: 0, queued: 0 });
     });
 
@@ -2312,7 +2433,7 @@ describe('Baileys inbound messages held for storage', () => {
       upsert(events, text('M', CHAT));
       await flush();
       upsert(events, edit('E', 'M', 'fixed'));
-      await sleep(120);
+      await waitUntil(() => h.announcedAs('message.edited').length > 0, 4_000);
       expect(h.announcedAs('message.edited')).toHaveLength(1);
       answer.resolve();
       await flush();
@@ -2803,6 +2924,19 @@ describe('whatsapp-web.js inbound messages held for storage', () => {
       ['mine', true],
       ['theirs', false],
     ]);
+  });
+
+  it('names the channel in the arrival of a post the account made there on its phone', async () => {
+    const h = heldProjector();
+    const admitInbound = jest.fn(h.callbacks.admitInbound);
+    const { client } = build({ ...h.callbacks, admitInbound });
+    const channel = '120363000000000002@newsletter';
+    const post = ownEcho('post', '628123@c.us', undefined, 'hi');
+    // The page keeps such a post as one from the channel to the account.
+    client.emit('message_create', { ...post, id: { ...post.id, remote: channel }, from: channel });
+    await flush();
+
+    expect(admitInbound.mock.calls.map(([a]) => [a.id, a.chatId, a.fromMe])).toEqual([['post', channel, true]]);
   });
 
   it('names the sender behind a group message in the arrival', async () => {

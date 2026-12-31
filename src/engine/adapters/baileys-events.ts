@@ -1,10 +1,11 @@
 import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { WACallEvent, WAMessage, WAMessageKey } from '@whiskeysockets/baileys';
-import type { InboundTicket, IncomingMessage } from '../interfaces/whatsapp-engine.interface';
+import type { InboundTicket, IncomingMessage, MessageMediaFile } from '../interfaces/whatsapp-engine.interface';
 import {
   baileysChatJid,
   contentTypeOf,
+  countedMessageKind,
   hasNoContentOfItsOwn,
   isDroppedStatus,
   isNoiseOnly,
@@ -50,6 +51,10 @@ export type { GroupMember, StoredChange, BaileysEventsHost };
 
 /** Wire value of `proto.WebMessageInfo.StubType.CIPHERTEXT`, set when part of a stanza failed to decrypt. */
 const CIPHERTEXT_STUB_TYPE = 2 as BaileysLib.proto.WebMessageInfo.StubType;
+
+/** Wire values of `proto.WebMessageInfo.Status`: mapBaileysStatus answers `read` for both. */
+const READ_STATUS = 4;
+const PLAYED_STATUS = 5;
 
 /**
  * Inbound event handling extracted from BaileysAdapter: socket event orchestration
@@ -148,6 +153,11 @@ export class BaileysEvents {
     return this.guard.wasDeletedForEveryone(messageId);
   }
 
+  /** Whether one was accepted of a message of the account's own (see deletedForEveryone in the guard). */
+  wasOwnTakenBack(messageId: string): boolean {
+    return this.guard.wasOwnTakenBack(messageId);
+  }
+
   /** The text of an edit announced while this message is still being processed, if it may change `target`. */
   pendingEditOf(messageId: string, target: WAMessageKey): string | undefined {
     return this.guard.pendingEditOf(messageId, target);
@@ -156,6 +166,11 @@ export class BaileysEvents {
   /** Record an accepted delete for everyone of this message. */
   markDeletedForEveryone(messageId: string): void {
     this.guard.markDeletedForEveryone(messageId);
+  }
+
+  /** Have the changes of these messages wait for `write`, which stores the history batch they came in. */
+  holdForHistory(messages: WAMessage[], write: Promise<void>): Promise<void> {
+    return this.guard.holdForHistory(messages, write);
   }
 
   /** Apply a history delete to the raw cache without announcing a live message event. */
@@ -198,7 +213,18 @@ export class BaileysEvents {
     return this.changes.restoreStoredChange(messageId, change);
   }
 
-  handleMessagesUpsert(event: { messages: WAMessage[]; type: string }): void {
+  handleMessagesUpsert(event: { messages: WAMessage[]; type: string; requestId?: string }): void {
+    const lib = this.host.getLoadedLib?.();
+    // One with a request is what the phone handed over for a message that came without its content.
+    this.host.placeInbound?.(
+      event.messages.flatMap(message => {
+        if (!message.key?.remoteJid) return [];
+        const counts = !lib || countedMessageKind(message, lib) === 'content';
+        // Of a read in the same flush, the event buffer leaves the status on the message alone.
+        return [{ message, counts, isRead: mapBaileysStatus(message.status) === 'read' }];
+      }),
+      !!event.requestId,
+    );
     for (const rawMsg of event.messages) {
       if (!rawMsg.message || !rawMsg.key?.remoteJid) {
         continue; // protocol/empty messages carry no neutral content
@@ -345,21 +371,53 @@ export class BaileysEvents {
   }
 
   handleMessagesUpdate(updates: BaileysMessageUpdate[]): void {
+    const isSelf = selfMatcherFor(this.host);
+    const read = new Map<string, Array<{ id: string; isPlayed?: boolean }>>();
     for (const u of updates) {
       const status = mapBaileysStatus(u.update?.status);
-      // An ack is a receipt of a message the account sent. Baileys also raises a status update, keyed
-      // fromMe: false, when another device of the account reads a message it received (read-self).
-      if (status && u.key?.id && u.key.fromMe !== false) {
+      // An ack is a receipt somebody else gave for a message the account sent. Baileys raises the same update for one of
+      // the account's own devices: keyed fromMe: false in a one-to-one chat, and fromMe: true elsewhere, without the
+      // chat where the receipt names the device by phone number, and with it where it names the device by its lid.
+      // WhatsApp tells of a channel's other readers by a number of views, never by a receipt. A refusal is no receipt.
+      const chat = u.key?.remoteJid;
+      const ownDevice =
+        u.key?.fromMe === false ||
+        (!chat && status !== 'failed') ||
+        ((status === 'delivered' || status === 'read') &&
+          (isSelf(u.key?.participant) || chatKind(chat ?? '') === 'channel'));
+      // One for a change this session made names the change, an id no client was given: the route said what became of it.
+      if (status && u.key?.id && !ownDevice && !this.host.isOwnChange?.(u.key.id)) {
         // Canonicalize the update's chat exactly as the inbound mapper does, so an ack's chatId
         // matches the chatId of the message events it accompanies.
-        const chatId = u.key.remoteJid ? this.host.toNeutralJid(u.key.remoteJid) : undefined;
-        this.host.getOnMessageAck()?.(u.key.id, status, chatId);
+        const chatId = chat ? this.host.toNeutralJid(chat) : undefined;
+        const id = u.key.id;
+        const announce = (): void =>
+          this.guard.announceAck(id, () => this.host.getOnMessageAck()?.(id, status, chatId));
+        if (status === 'failed' && chat && this.host.isOneCopy) {
+          // A device that could not read a group message or a status was sent a copy of its own, under the same id. The
+          // receipts of the same batch, which may say that somebody has the message, are handed over after this.
+          queueMicrotask(() => {
+            if (!this.host.isOneCopy?.(chat, id)) announce();
+          });
+        } else announce();
+      }
+      // A message the chat received, read on another device of the account. A status viewed there names its author's chat
+      // too, with the device as the participant.
+      const isPlayed = u.update?.status === PLAYED_STATUS;
+      if (
+        chat &&
+        u.key?.id &&
+        (isPlayed || u.update?.status === READ_STATUS) &&
+        ((u.key.fromMe === false && !u.key.participant) || chatKind(chat) === 'channel')
+      ) {
+        read.set(chat, [...(read.get(chat) ?? []), { id: u.key.id, isPlayed }]);
       }
       // The library keeps a channel post's server id for this socket only, and a delete needs it.
       const serverId = u.update?.key?.server_id;
       if (serverId && u.key?.id) this.keepServerId(u.key.id, serverId);
       this.pollEvents.handleUpdateEventResponses(u.key, u.update?.eventResponses);
     }
+    for (const [chat, ids] of read) this.host.readElsewhere?.(chat, ids);
   }
 
   /**
@@ -383,6 +441,16 @@ export class BaileysEvents {
       };
     }>,
   ): void {
+    // A group's receipts are raised here alone, with that of another device of the account for a message it read there.
+    const isSelf = selfMatcherFor(this.host);
+    const read = new Map<string, Array<{ id: string }>>();
+    for (const { key, receipt } of Array.isArray(updates) ? updates : []) {
+      if (!key?.id || key.fromMe !== false || chatKind(key.remoteJid ?? '') !== 'group') continue;
+      if (receipt?.readTimestamp && isSelf(receipt.userJid)) {
+        read.set(key.remoteJid!, [...(read.get(key.remoteJid!) ?? []), { id: key.id }]);
+      }
+    }
+    for (const [chat, ids] of read) this.host.readElsewhere?.(chat, ids);
     this.groupPresence.handleMessageReceiptUpdate(updates);
   }
 
@@ -456,6 +524,10 @@ export class BaileysEvents {
     },
   ): Promise<IncomingMessage> {
     return this.media.mapMessage(msg, contentType, opts);
+  }
+
+  downloadFile(msg: WAMessage, declared: IncomingMessage['media']): Promise<MessageMediaFile> {
+    return this.media.downloadFile(msg, declared);
   }
 
   /**
@@ -608,12 +680,15 @@ export class BaileysEvents {
 
       if (contentType === 'protocolMessage' || contentType === 'reactionMessage') {
         const targetId = normalizedRoot?.protocolMessage?.key?.id ?? normalizedRoot?.reactionMessage?.key?.id;
-        // A delete is never held: it lands now, and whatever is handed back of the message after it is refused.
         const overwrites =
           contentType === 'reactionMessage' ||
           normalizedRoot?.protocolMessage?.type === b.proto.Message.ProtocolMessage.Type.MESSAGE_EDIT;
         await this.prepareMessageChange(targetId, stepOpts, async (releasePreparation, yieldSlot) => {
-          if (overwrites && keptBehindFor(this.host, msg, targetId, stepOpts)) return;
+          // A delete is held for no change: it lands now, and one handed back after it finds the row deleted. The message
+          // itself, handed back after its delete, would be a new one: that delete goes behind it, also while WhatsApp
+          // delivers the message again, as another stop can cut that delivery too.
+          const deletesKept = !overwrites && !!targetId && this.host.isMessageKept?.(targetId) === true;
+          if ((overwrites || deletesKept) && keptBehindFor(this.host, msg, targetId, stepOpts, deletesKept)) return;
           await this.changes.processMessageChange(b, msg, normalizedRoot, contentType, {
             ...stepOpts,
             yieldSlot,
@@ -741,7 +816,10 @@ export class BaileysEvents {
       );
     } finally {
       // Cut by a teardown before it went out: kept for the session's next engine, ahead of the changes that waited for it.
-      if (!out.done && opts.generation !== this.guard.getStoredWriteGeneration()) {
+      // Not once it was deleted for everyone, which that engine would not know.
+      const id = msg.key?.id;
+      const deleted = !!id && this.guard.wasDeletedForEveryone(id);
+      if (!out.done && !deleted && opts.generation !== this.guard.getStoredWriteGeneration()) {
         keepCutFor(this.host, msg, stepOpts);
       }
       // Emitted by now, or never to be: what waited for this message goes to the session in the same turn, so

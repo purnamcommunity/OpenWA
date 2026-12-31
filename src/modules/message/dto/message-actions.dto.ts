@@ -43,7 +43,11 @@ export const CONTACT_NUMBER_MAX_LENGTH = 30;
 export const REACTION_EMOJI_MAX_LENGTH = 32;
 
 export class SendLocationDto {
-  @ApiProperty({ description: 'Chat ID (e.g. 628123456789@c.us)', maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({
+    description: 'Chat ID (e.g. 628123456789@c.us)',
+    example: '628123456789@c.us',
+    maxLength: CHAT_ID_MAX_LENGTH,
+  })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -61,14 +65,14 @@ export class SendLocationDto {
   @IsLongitude()
   longitude!: number;
 
-  @ApiPropertyOptional({ maxLength: LOCATION_TEXT_MAX_LENGTH })
+  @ApiPropertyOptional({ example: 'Jakarta', maxLength: LOCATION_TEXT_MAX_LENGTH })
   @IsOptional()
   @ToStrictString()
   @IsString()
   @MaxLength(LOCATION_TEXT_MAX_LENGTH)
   description?: string;
 
-  @ApiPropertyOptional({ maxLength: LOCATION_TEXT_MAX_LENGTH })
+  @ApiPropertyOptional({ example: 'Central Jakarta', maxLength: LOCATION_TEXT_MAX_LENGTH })
   @IsOptional()
   @ToStrictString()
   @IsString()
@@ -84,7 +88,7 @@ export class SendLocationDto {
 }
 
 export class SendContactDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -92,14 +96,14 @@ export class SendContactDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty({ maxLength: CONTACT_NAME_MAX_LENGTH })
+  @ApiProperty({ example: 'John Doe', maxLength: CONTACT_NAME_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
   @MaxLength(CONTACT_NAME_MAX_LENGTH)
   contactName!: string;
 
-  @ApiProperty({ maxLength: CONTACT_NUMBER_MAX_LENGTH })
+  @ApiProperty({ example: '628987654321', maxLength: CONTACT_NUMBER_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -115,7 +119,11 @@ export class SendContactDto {
 }
 
 export class SendPollDto {
-  @ApiProperty({ description: 'Chat ID (e.g. 628123456789@c.us or 1203630000@g.us)', maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({
+    description: 'Chat ID (e.g. 628123456789@c.us or 1203630000@g.us)',
+    example: '120363000000000000@g.us',
+    maxLength: CHAT_ID_MAX_LENGTH,
+  })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -167,7 +175,7 @@ export class SendPollDto {
 }
 
 export class ReplyMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -175,14 +183,14 @@ export class ReplyMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
   quotedMessageId!: string;
 
   // Same body cap as SendTextMessageDto.text — a reply cannot exceed what a send allows.
-  @ApiProperty({ maxLength: MESSAGE_TEXT_MAX_LENGTH })
+  @ApiProperty({ example: 'Replying to you', maxLength: MESSAGE_TEXT_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -207,7 +215,7 @@ export class ReplyMessageDto {
 }
 
 export class ForwardMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -215,7 +223,7 @@ export class ForwardMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   fromChatId!: string;
 
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628987654321@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -223,7 +231,7 @@ export class ForwardMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   toChatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -231,7 +239,7 @@ export class ForwardMessageDto {
 }
 
 export class ReactMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -239,7 +247,7 @@ export class ReactMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -248,6 +256,7 @@ export class ReactMessageDto {
   // Empty string is VALID — it removes the reaction (endpoint contract). So @IsString, not @IsNotEmpty.
   @ApiProperty({
     description: 'Emoji to react with. Send an empty string to remove the reaction.',
+    example: '👍',
     maxLength: REACTION_EMOJI_MAX_LENGTH,
   })
   @ToStrictString()
@@ -257,7 +266,7 @@ export class ReactMessageDto {
 }
 
 export class DeleteMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -265,7 +274,7 @@ export class DeleteMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -290,7 +299,7 @@ export class DeleteMessageDto {
 export const PIN_DURATIONS_SECONDS = [86400, 604800, 2592000] as const;
 
 export class PinMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -298,7 +307,7 @@ export class PinMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -340,7 +349,7 @@ export class SendMessageCommentDto {
 }
 
 export class VotePollDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -348,7 +357,7 @@ export class VotePollDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty({ description: 'The poll creation message to vote on.' })
+  @ApiProperty({ description: 'The poll creation message to vote on.', example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -358,6 +367,7 @@ export class VotePollDto {
     description:
       'The option TEXTS to select, exactly as they appear on the poll. Replaces the current ' +
       'selection; an empty array clears the vote.',
+    example: ['Park'],
     type: [String],
     maxItems: POLL_VOTE_MAX_OPTIONS,
   })
@@ -369,7 +379,7 @@ export class VotePollDto {
 }
 
 export class ClickButtonDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -377,7 +387,10 @@ export class ClickButtonDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty({ description: 'WhatsApp id of the business prompt message that offered the buttons.' })
+  @ApiProperty({
+    description: 'WhatsApp id of the business prompt message that offered the buttons.',
+    example: QUOTED_MESSAGE_ID_EXAMPLE,
+  })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -386,6 +399,7 @@ export class ClickButtonDto {
   @ApiProperty({
     description:
       'Stable id of the choice to tap (inbound `buttons[].id`). URL/call CTA buttons cannot be clicked this way.',
+    example: 'yes',
     maxLength: BUTTON_ID_MAX_LENGTH,
   })
   @ToStrictString()
@@ -398,6 +412,7 @@ export class ClickButtonDto {
 
   @ApiPropertyOptional({
     description: 'Visible label of the choice. When omitted, resolved from the stored prompt; falls back to buttonId.',
+    example: 'Yes',
     maxLength: MESSAGE_TEXT_MAX_LENGTH,
   })
   @IsOptional()
@@ -409,7 +424,7 @@ export class ClickButtonDto {
 }
 
 export class StarMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -417,7 +432,7 @@ export class StarMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -432,7 +447,7 @@ export class StarMessageDto {
 }
 
 export class UnpinMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -440,7 +455,7 @@ export class UnpinMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -448,7 +463,7 @@ export class UnpinMessageDto {
 }
 
 export class EditMessageDto {
-  @ApiProperty({ maxLength: CHAT_ID_MAX_LENGTH })
+  @ApiProperty({ example: '628123456789@c.us', maxLength: CHAT_ID_MAX_LENGTH })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -456,7 +471,7 @@ export class EditMessageDto {
   @Matches(CHAT_JID_PATTERN, { message: CHAT_JID_MESSAGE })
   chatId!: string;
 
-  @ApiProperty()
+  @ApiProperty({ example: QUOTED_MESSAGE_ID_EXAMPLE })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()
@@ -464,7 +479,11 @@ export class EditMessageDto {
 
   // Same body cap as SendTextMessageDto.text — an edit cannot exceed what a send allows. Bound to the
   // shared constant rather than restated, so the two cannot drift apart.
-  @ApiProperty({ description: 'New text body for the message', maxLength: MESSAGE_TEXT_MAX_LENGTH })
+  @ApiProperty({
+    description: 'New text body for the message',
+    example: 'Corrected text',
+    maxLength: MESSAGE_TEXT_MAX_LENGTH,
+  })
   @ToStrictString()
   @IsString()
   @IsNotEmpty()

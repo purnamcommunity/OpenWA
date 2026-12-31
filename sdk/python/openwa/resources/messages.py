@@ -44,6 +44,7 @@ from ..types import (
     SendPollRequest,
     SendTemplateRequest,
     SendTextRequest,
+    StoreMessageMediaResponse,
     SuccessResult,
 )
 
@@ -191,11 +192,11 @@ class MessagesResource:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/pin", body=body)
 
     def vote_poll(self, session_id: str, body: VotePollRequest) -> SuccessResult:
-        """Cast a vote on a poll. Not supported on the Baileys engine (501)."""
+        """Cast a vote on a poll. On Baileys, 501 for a poll in a channel, and up to OpenWA 0.42.1 for every poll."""
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/vote-poll", body=body)
 
     def star(self, session_id: str, body: StarMessageRequest) -> SuccessResult:
-        """Star or unstar a message. Best-effort on whatsapp-web.js."""
+        """Star or unstar a message. whatsapp-web.js answers 403 for one it will not star."""
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/star", body=body)
 
     def unpin(self, session_id: str, body: UnpinMessageRequest) -> SuccessResult:
@@ -210,6 +211,18 @@ class MessagesResource:
             f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/media",
         )
         return {"data": data, "contentType": content_type}
+
+    def store_media(self, session_id: str, chat_id: str, message_id: str) -> StoreMessageMediaResponse:
+        """Fetch the file of an older message from WhatsApp and store it, after which ``media`` serves its bytes.
+
+        A file stored already is answered without asking WhatsApp. A download can pass the client's default 30 s
+        ``timeout``: raise it, or call again, which joins a download still running or finds the file stored. Requires
+        an OPERATOR-level key.
+        """
+        return self._http.request(
+            "POST",
+            f"/api/sessions/{quote_segment(session_id)}/messages/{quote_segment(chat_id)}/{quote_segment(message_id)}/media",
+        )
 
     def send_bulk(self, session_id: str, body: SendBulkRequest) -> BulkMessageResponse:
         return self._http.request("POST", f"/api/sessions/{quote_segment(session_id)}/messages/send-bulk", body=body)

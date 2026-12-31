@@ -10,25 +10,31 @@ import {
 import { SerializedWid, readWid } from '../types/whatsapp-web-js.types';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { markNothingSent } from '../../common/errors/engine-not-sent.error';
 import { declaredOnlyMedia, throwIfCutByReload, toMessageMedia } from './wwebjs-messaging';
 import { resolvePositiveIntEnv } from '../../common/utils/env-int';
 import { isNotice, isUnlistedContentless } from './wwebjs-message-events';
-import { mapWwebjsMessageType } from './message-mapper';
+import { hasFile, mapWwebjsMessageType, wwebjsBody } from './message-mapper';
 import {
   type WwebjsEngineHost,
   endsPageRead,
   navigationsSeen,
+  readBeforeWrite,
   requireClient,
   rethrowIfNavigation,
+  throwIfNavigatedSince,
   withPageWrite,
   reportPageDeath,
 } from './wwebjs-host';
 import { noteVideoLoadTimeout } from './wwebjs-video-load-timeout';
+import { type BundledFunction, missingBundledFunction } from './wwebjs-bundles';
+import { type EvaluatePage, recordStatusReceiversInPage } from './wwebjs-page-writes';
 
 /**
  * The status-post counterpart of `toMessageResult`, but its absent-message case is *narrower* than a
- * send's. `Injected/Utils.js` builds the status model and returns it from the `isStatus` branch before
+ * send's. The `isStatus` branch of `Injected/Utils.js`, as `patch-wwebjs-status.js` leaves it, returns the
+ * message WhatsApp Web posted, or throws `StatusNotPosted` when the post failed, before
  * ever reaching the `Msg.get` miss that makes an ordinary send ambiguous — so the only way back with no
  * message is `Client.js`'s `if (!chat) return null`, i.e. nothing was posted at all. Not an ambiguity:
  * a plain failure, which was previously dressed up as a `201` carrying a `new Date()` invented for a
@@ -77,6 +83,15 @@ export function statusCollectMediaBudgetBytes(): number {
 export const PAGE_RELOADED_DURING_STATUS_POST =
   'WhatsApp Web reloaded its page while the status was being posted, and it may or may not have been posted. ' +
   'Check your status before posting it again.';
+
+/** What `Client.revokeStatusMessage` calls in the page, which defines it once the status screen loads. */
+const STATUS_REVOKE_ACTION: BundledFunction = {
+  module: 'WAWebRevokeStatusAction',
+  fn: 'sendStatusRevokeMsgAction',
+  loadable: 'WAWebStatusDrawerFlowLoadable',
+  entry: 'WAWebStatusDrawerFlow.react',
+  bundle: 'status',
+};
 
 /**
  * Status/Stories operations extracted from WhatsAppWebJsAdapter. The adapter keeps the public
@@ -181,7 +196,7 @@ export class WwebjsStatus {
         // Reuse the same capped/limited/timeout-bounded inbound media download the live message path
         // uses (capInboundMediaFor), so a seeded status renders identically to one that arrived live.
         let media: IncomingMessage['media'];
-        if (msg.hasMedia) {
+        if (hasFile(msg)) {
           if (remainingMediaBudget <= 0) {
             media = declaredOnlyMedia(msg);
           } else {
@@ -206,13 +221,14 @@ export class WwebjsStatus {
           }
         }
         const kind = mapWwebjsMessageType(msg.type);
+        const caption = wwebjsBody(msg);
         statuses.push({
           // `deleteStatus` takes this id as its revoke handle, so losing it to the rename makes a
           // listed status unactionable (#747). The contact id above is a Wid and is unaffected.
           id: readWid(msg.id) || '',
           contact: contactSummary,
           type: kind === 'image' || kind === 'video' || kind === 'voice' ? kind : 'text',
-          ...(msg.body ? { caption: msg.body } : {}),
+          ...(caption ? { caption } : {}),
           ...(media ? { media } : {}),
           timestamp: ts,
           expiresAt: new Date(ts.getTime() + 24 * 3_600_000),
@@ -236,11 +252,9 @@ export class WwebjsStatus {
     }
   }
 
-  private warnedStatusRecipients = false;
-
   async postTextStatus(text: string, options: StatusPostOptions): Promise<StatusResult> {
     this.ensureReadyToSend();
-    this.warnStatusRecipientsOnce(options);
+    this.refuseRecipients(options);
     const client = this.clientToSend();
     // whatsapp-web.js posts a text status by messaging status@broadcast with styling in `extra`
     // (Client.js maps options.extra → page extraOptions → sendStatusTextMsgAction in Utils.js).
@@ -281,7 +295,7 @@ export class WwebjsStatus {
     extra?: { sendAudioAsVoice: true },
   ): Promise<StatusResult> {
     this.ensureReadyToSend();
-    this.warnStatusRecipientsOnce(options);
+    this.refuseRecipients(options);
     const messageMedia = await toMessageMedia(media, this.host.config.proxy?.url, { fallbackType });
     const client = this.clientToSend();
     // Non-idempotent: a replayed post would publish the status twice. See reportPageDeath and postOnPage.
@@ -297,30 +311,58 @@ export class WwebjsStatus {
     return toStatusResult(msg);
   }
 
-  private warnStatusRecipientsOnce(options: StatusPostOptions): void {
-    if (this.warnedStatusRecipients || !options.recipients?.length) return;
-    this.warnedStatusRecipients = true;
-    this.host.logger.warn(
-      "postStatus on the whatsapp-web.js engine broadcasts to the account's status-privacy audience; " +
-        'the recipients allow-list is not honored by whatsapp-web.js (it is on the Baileys engine).',
+  /**
+   * whatsapp-web.js has no way to limit a status to a list, so one posted with `recipients` would reach the account's
+   * whole status audience: people the caller meant to leave out. Refused, with nothing posted.
+   */
+  private refuseRecipients(options: StatusPostOptions): void {
+    if (!options.recipients?.length) return;
+    throw markNothingSent(
+      new EngineNotSupportedError(
+        'postStatus(recipients: whatsapp-web.js cannot limit a status to a list of people, so leave them out)',
+      ),
     );
   }
 
   async deleteStatus(statusId: string): Promise<void> {
     this.host.ensureReady();
+    const since = navigationsSeen(this.host);
+    // The page needs the function only for a status it holds and the account posted. For any other id the library
+    // leaves before that, so its answers below stand on a page that cannot have the function.
+    const missing = await missingBundledFunction(
+      this.host,
+      'deleteStatus',
+      STATUS_REVOKE_ACTION,
+      () => new EngineNotSupportedError('deleteStatus(no revoke action on this build)'),
+    );
+    const recorded = await readBeforeWrite(this.host, 'deleteStatus', () =>
+      (this.client() as unknown as { pupPage: EvaluatePage }).pupPage.evaluate(recordStatusReceiversInPage, statusId),
+    );
+    if (!recorded) {
+      throwIfNavigatedSince(this.host, since);
+      throw new EngineNotSupportedError('deleteStatus(no record of receivers on this build)');
+    }
     // Revokes the caller's own status post. revokeStatusMessage resolves the message by id and
     // throws if it isn't fromMe/isn't a status — the statusId returned by postText/Image/VideoStatus
     // (msg.id._serialized) is the id it expects. That refusal arrives as a bare page-side string,
     // so a contact's status id (which GET /status lists) was an opaque 500; it is a 403. An id that
     // resolves to no message returns silently, which keeps the documented idempotent 200. Caught
     // outside withPage so a dead page still answers 503 first.
+    let result: unknown;
     try {
-      await withPageWrite(this.host, 'deleteStatus', () => this.client().revokeStatusMessage(statusId));
+      result = await withPageWrite(this.host, 'deleteStatus', () => this.client().revokeStatusMessage(statusId));
     } catch (error) {
       if (typeof error === 'string' && error.startsWith('Invalid usage!')) {
         throw new EngineRefusedError("Only the account's own statuses can be deleted");
       }
-      throw error;
+      throw missing ?? error;
+    }
+    // A document a reload has just opened holds no status yet either: that is the retryable 409.
+    if (result === undefined) throwIfNavigatedSince(this.host, since);
+    // The page resolves a revoke that failed too, with an ERROR_ code in place of 'OK'. It may have gone out before it
+    // failed, and a repeat converges, so it is the retryable 503.
+    if (typeof result === 'string' && result.startsWith('ERROR')) {
+      throw new EngineTransportError(`WhatsApp Web did not complete the status deletion (${result})`);
     }
   }
 }

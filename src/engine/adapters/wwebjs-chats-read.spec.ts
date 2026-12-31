@@ -268,6 +268,7 @@ describe('the chat and group lists read the page walk', () => {
     ['system notice gp2', { type: 'gp2', body: 'Alice added Bob' }],
     ['album header', { type: 'album', body: '' }],
     ['unlisted contentless entry', { type: 'new_engine_kind', body: '' }],
+    ['message still scheduled', { type: 'chat', body: 'see you at nine', viewMode: 'SCHEDULED_MESSAGE' }],
   ])('omits lastMessage and lastMessageType when chat.lastMessage is a %s', async (_label, lastMessage) => {
     const { host } = makeHost([{ ...personal, lastMessage: { ...personal.lastMessage, ...lastMessage } }]);
 
@@ -275,6 +276,30 @@ describe('the chat and group lists read the page walk', () => {
 
     expect(summaries[0].lastMessage).toBeUndefined();
     expect(summaries[0].lastMessageType).toBeUndefined();
+  });
+
+  it.each([
+    ['an own message', { fromMe: true }, true],
+    ["the other party's message", { fromMe: false }, false],
+    ['a message whose direction cannot be read', {}, undefined],
+    ['a message whose key holds something else than a direction', { fromMe: null }, undefined],
+  ])('reports lastMessageFromMe of %s', async (_label, key, fromMe) => {
+    const lastMessage = { ...personal.lastMessage, id: { _serialized: 'm1', ...key } };
+    const { host } = makeHost([{ ...personal, lastMessage }]);
+
+    const summaries = await new WwebjsChats(host, {} as WwebjsMessaging).getChats();
+
+    expect(summaries[0].lastMessage).toBe('hello');
+    expect(summaries[0].lastMessageFromMe).toBe(fromMe);
+  });
+
+  it('omits lastMessageFromMe without a preview, also when an own system notice is the newest entry', async () => {
+    const notice = { id: { _serialized: 'm1', fromMe: true }, type: 'gp2', body: 'You added Bob' };
+    const { host } = makeHost([group, { ...group, lastMessage: notice }]);
+
+    const summaries = await new WwebjsChats(host, {} as WwebjsMessaging).getChats();
+
+    expect(summaries.map(s => s.lastMessageFromMe)).toEqual([undefined, undefined]);
   });
 
   it('keeps lastMessageType for an unlisted type with a body or media and for revoked tombstones', async () => {
@@ -657,6 +682,37 @@ describe('the chat and group lists read the page walk', () => {
         isAdmin: true,
         linkedParentJID: null,
       },
+    ]);
+  });
+
+  // Read on a linked account: WhatsApp Web keeps the chat of a group WhatsApp says no longer exists, with the roster
+  // it last had (`terminated`), and the roster of a community's own group names its admins, not its members.
+  it('getGroups leaves out a group that ended and keeps a community whose roster does not name the account', async () => {
+    const others = [
+      { id: { _serialized: '628111@c.us' }, isAdmin: true },
+      { id: { _serialized: '628222@c.us' }, isAdmin: false },
+    ];
+    const withAccount = [...others, { id: { _serialized: '628000@c.us' }, isAdmin: false }];
+    const model = (id: string, name: string, groupMetadata: Record<string, unknown>): Record<string, unknown> => ({
+      id: { _serialized: id },
+      formattedTitle: name,
+      isGroup: true,
+      groupMetadata,
+    });
+    const { host } = makeHost([
+      model('120390@g.us', 'Ended', { terminated: true, participants: withAccount }),
+      model('120391@g.us', 'Community', { isParentGroup: true, participants: others }),
+      model('120392@g.us', 'Community Left', { isParentGroup: true, participants: [] }),
+      model('120393@g.us', 'Community Ended', { isParentGroup: true, terminated: true, participants: others }),
+      model('120394@g.us', 'Left', { isParentGroup: false, terminated: false, participants: others }),
+      model('120395@g.us', 'Member', { isParentGroup: false, terminated: false, participants: withAccount }),
+    ]);
+
+    const groups = await new WwebjsGroups(host).getGroups();
+
+    expect(groups).toEqual([
+      { id: '120391@g.us', name: 'Community', participantsCount: 2, isAdmin: undefined, linkedParentJID: null },
+      { id: '120395@g.us', name: 'Member', participantsCount: 3, isAdmin: false, linkedParentJID: null },
     ]);
   });
 

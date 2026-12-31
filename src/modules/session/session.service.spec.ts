@@ -1121,6 +1121,23 @@ describe('SessionService', () => {
       );
     });
 
+    it.each(['minGapMs', 'maxPerHour'])('tells the pacing governor the %s a session is created with', async key => {
+      const changed: unknown[] = [];
+      const off = onSessionQuietHoursChanged((id, config) => changed.push([id, config]));
+      try {
+        const session = createMockSession({ config: { [key]: 3000 } });
+        (repository.findOne as jest.Mock).mockResolvedValue(null);
+        (repository.create as jest.Mock).mockReturnValue(session);
+        (repository.save as jest.Mock).mockResolvedValue(session);
+
+        await service.create({ name: 'test-session', config: { [key]: 3000 } });
+
+        expect(changed).toEqual([[session.id, { [key]: 3000 }]]);
+      } finally {
+        off();
+      }
+    });
+
     it('hands session:created plugins the API shape, never the proxy credentials or config', async () => {
       const session = createMockSession({
         proxyUrl: 'http://alice:s3cret@proxy.corp:8080',
@@ -3169,17 +3186,19 @@ describe('SessionService', () => {
           expect(await nodeIdOf(row.id)).toBeNull();
         });
 
-        it('for a boot auto-start refused during the delay', async () => {
+        // Its failure goes to the reconnect backoff, which writes no FAILED; the boot reset takes INITIALIZING.
+        it('for a boot auto-start waiting on its reconnect', async () => {
           const row = await arrange();
           process.env.AUTO_START_SESSIONS = 'true';
           (repository.find as jest.Mock).mockResolvedValue([createMockSession({ id: row.id })]);
 
           service.onApplicationBootstrap();
-          await untilFailed(row.id);
+          await (service as unknown as { autoStartRun: Promise<void> }).autoStartRun;
+          expect(lifecycle.isEngineActive(row.id)).toBe(true);
           await service.onModuleDestroy();
 
           expect(mockEngine.initialize).toHaveBeenCalledTimes(1);
-          expect(await statusOf(row.id)).toBe(SessionStatus.DISCONNECTED);
+          expect(await statusOf(row.id)).toBe(SessionStatus.INITIALIZING);
           expect(await nodeIdOf(row.id)).toBeNull();
         });
 
@@ -7416,6 +7435,18 @@ describe('SessionService', () => {
       );
     });
 
+    it('advances the row stored under the chat an ack says its message was in before', async () => {
+      const callbacks = await startAndCaptureCallbacks();
+
+      callbacks.onMessageAck!('true_111222333@lid_KEY', 'read', '111222333@lid', '628111@c.us');
+      await flush();
+
+      expect(messageRepository.update).toHaveBeenCalledWith(
+        expect.objectContaining({ waMessageId: In(['true_111222333@lid_KEY', 'true_628111@c.us_KEY']) }),
+        expect.objectContaining({ status: MessageStatus.READ }),
+      );
+    });
+
     it('does not dispatch message.sent for an incoming message_create event (fromMe=false)', async () => {
       const callbacks = await startAndCaptureCallbacks();
 
@@ -10928,12 +10959,13 @@ describe('SessionService', () => {
     const lookupOf = async (
       method: 'markUnread' | 'clearChatMessages' | 'deleteChat' | 'sendSeen',
       run: () => Promise<unknown>,
+      whoever?: boolean,
     ): Promise<unknown> => {
       mockEngine[method].mockResolvedValueOnce(false);
       await run();
       const calls = mockEngine[method].mock.calls as unknown[][];
       const lookup = calls[calls.length - 1].find(arg => typeof arg === 'function') as StoredChatMessageLookup;
-      return lookup();
+      return lookup(whoever);
     };
     const whereOf = (): unknown =>
       ((messageRepository.findOne as jest.Mock).mock.calls as [{ where: unknown }][])[0][0].where;
@@ -11052,6 +11084,14 @@ describe('SessionService', () => {
     it('for a read receipt, takes only a received message', async () => {
       await expect(lookupOf('sendSeen', () => service.sendSeen('sess-uuid-1', '123@c.us'))).resolves.toBeNull();
       expect(whereOf()).toEqual([expect.objectContaining({ direction: MessageDirection.INCOMING, to: In(ownIds) })]);
+    });
+
+    it('for the unread mark a read undoes, takes the newest message whoever sent it', async () => {
+      await lookupOf('sendSeen', () => service.sendSeen('sess-uuid-1', '123@c.us'), true);
+      expect(whereOf()).toEqual([
+        expect.objectContaining({ direction: MessageDirection.INCOMING, to: In(ownIds) }),
+        expect.objectContaining({ direction: MessageDirection.OUTGOING, from: In(ownIds) }),
+      ]);
     });
 
     // The query itself, on a real database: the id-form `In`, the group sender rule and the ordering.
@@ -12987,8 +13027,8 @@ describe('SessionService', () => {
         await autoStartRun();
 
         expect(startSpy).toHaveBeenCalledTimes(2);
-        expect(startSpy).toHaveBeenCalledWith('a');
-        expect(startSpy).toHaveBeenCalledWith('b');
+        expect(startSpy).toHaveBeenCalledWith('a', { reconnectOnFailure: true });
+        expect(startSpy).toHaveBeenCalledWith('b', { reconnectOnFailure: true });
       } finally {
         jest.useRealTimers();
       }
@@ -13026,7 +13066,7 @@ describe('SessionService', () => {
       wake();
       await autoStartRun();
       expect(startSpy).toHaveBeenCalledTimes(2);
-      expect(startSpy).toHaveBeenLastCalledWith('b');
+      expect(startSpy).toHaveBeenLastCalledWith('b', { reconnectOnFailure: true });
     });
 
     it('keeps starting the remaining sessions when one fails', async () => {
@@ -13077,7 +13117,7 @@ describe('SessionService', () => {
         await autoStartRun();
 
         expect(startSpy).toHaveBeenCalledTimes(1);
-        expect(startSpy).toHaveBeenCalledWith('a');
+        expect(startSpy).toHaveBeenCalledWith('a', { reconnectOnFailure: true });
         expect(logError).not.toHaveBeenCalled();
       } finally {
         jest.useRealTimers();
@@ -13677,6 +13717,8 @@ describe('SessionService', () => {
         reconnectBaseDelay: 5000,
         linkPreview: null,
         quietHours: null,
+        minGapMs: null,
+        maxPerHour: null,
       });
     });
 
@@ -13769,6 +13811,48 @@ describe('SessionService', () => {
       }
     });
 
+    it.each(['minGapMs', 'maxPerHour'] as const)(
+      'stores %s, tells the pacing governor, and clears it on an explicit null',
+      async key => {
+        const changed: unknown[] = [];
+        const off = onSessionQuietHoursChanged((id, config) =>
+          changed.push([id, (config as Record<string, unknown>)[key]]),
+        );
+        try {
+          (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ config: { linkPreview: false } }));
+          for (const [value, stored] of [
+            [3000, { linkPreview: false, [key]: 3000 }],
+            [0, { linkPreview: false, [key]: 0 }],
+            [null, { linkPreview: false }],
+          ] as const) {
+            (repository.update as jest.Mock).mockClear();
+            const answer = await service.updateConfig('sess-uuid-1', { [key]: value });
+            expect(writtenConfig()).toEqual(stored);
+            expect(answer[key]).toBe(value);
+          }
+          expect(changed).toEqual([
+            ['sess-uuid-1', 3000],
+            ['sess-uuid-1', 0],
+            ['sess-uuid-1', undefined],
+          ]);
+        } finally {
+          off();
+        }
+      },
+    );
+
+    it.each(['minGapMs', 'maxPerHour'])('reports a stored %s as the governor reads it', async key => {
+      for (const [stored, reported] of [
+        [false, 0],
+        ['3000', null],
+        [3_600_001, null],
+        [1.5, null],
+      ]) {
+        (repository.findOne as jest.Mock).mockResolvedValue(createMockSession({ config: { [key]: stored } }));
+        await expect(service.getConfig('sess-uuid-1')).resolves.toMatchObject({ [key]: reported });
+      }
+    });
+
     it('reports stored quiet hours it would not honour as null, as the governor reads them', async () => {
       (repository.findOne as jest.Mock).mockResolvedValue(
         createMockSession({ config: { quietHours: { start: 5, end: 5 } } }),
@@ -13799,6 +13883,8 @@ describe('SessionService', () => {
         reconnectBaseDelay: 1000,
         linkPreview: null,
         quietHours: null,
+        minGapMs: null,
+        maxPerHour: null,
       });
     });
 

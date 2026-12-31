@@ -75,7 +75,12 @@ const PATCHERS = [
   [
     'patch-baileys-event-buffer.js',
     '@whiskeysockets/baileys/lib/Utils/event-buffer.js',
-    m => [...m.SITES, ...m.CHAT_SITES].map(([, find]) => find).join('\n'),
+    m => [...m.SITES, ...m.CHAT_SITES, ...m.ANSWER_SITES, ...m.EDIT_SITES].map(([, find]) => find).join('\n'),
+  ],
+  [
+    'patch-baileys-channel-changes.js',
+    '@whiskeysockets/baileys/lib/Utils/decode-wa-message.js',
+    m => m.EDITS.map(([, find]) => find).join('\n'),
   ],
   ['patch-wwebjs-chat-removed.js', 'whatsapp-web.js/src/Client.js', m => m.ANCHOR],
   [
@@ -85,11 +90,6 @@ const PATCHERS = [
   ],
   ['patch-wwebjs-media-id.js', 'whatsapp-web.js/src/util/Injected/Utils.js', m => m.ANCHOR],
   ['patch-wwebjs-newsletter-preview.js', 'whatsapp-web.js/src/util/Injected/Utils.js', m => m.LEGACY_CALL],
-  [
-    'patch-wwebjs-participant-arity.js',
-    'whatsapp-web.js/src/structures/GroupChat.js',
-    m => finds(m.GROUPS.flatMap(group => group.edits)),
-  ],
   ['patch-wwebjs-ready-sync.js', 'whatsapp-web.js/src/Client.js', m => finds(m.EDITS)],
   ['patch-wwebjs-send-error.js', 'whatsapp-web.js/src/Client.js', m => m.ANCHOR],
   [
@@ -269,46 +269,51 @@ test('patch-baileys-sync-actions.js patches both files when the file system refu
   patchedWithoutChmod(tree, result, before, [CHAT_UTILS]);
 });
 
-// The own-catalog patch spans two files too, but the edit of the first is inert without the second.
-const ownCatalog = require('./patch-baileys-own-catalog.js');
-const ownCatalogTree = () =>
-  fixture(
-    'patch-baileys-own-catalog.js',
-    Object.fromEntries(
-      ownCatalog.FILES.map(([relative, edits]) => [
-        `@whiskeysockets/baileys/${relative}`,
-        `// fixture\n${edits.map(([, find]) => find).join('\n')}\n`,
-      ]),
-    ),
-  );
-const ownCatalogApplied = tree => ownCatalog.isApplied(path.join(tree.root, 'node_modules/@whiskeysockets/baileys'));
+// These span two files too, but the edits of the first do no harm without the second.
+const editsOf = m => m.FILES.map(([relative, edits]) => [relative, edits.map(([, find]) => find).join('\n')]);
+for (const [name, library, filesOf] of [
+  ['patch-baileys-own-catalog.js', '@whiskeysockets/baileys', editsOf],
+  ['patch-baileys-receipts.js', '@whiskeysockets/baileys', editsOf],
+  ['patch-baileys-ai-mark.js', '@whiskeysockets/baileys', editsOf],
+  ['patch-wwebjs-message-order.js', 'whatsapp-web.js', m => m.FILES.map(relative => [relative, m.ANCHOR])],
+]) {
+  const patcher = require(`./${name}`);
+  const twoFiles = () =>
+    fixture(
+      name,
+      Object.fromEntries(
+        filesOf(patcher).map(([relative, shape]) => [`${library}/${relative}`, `// fixture\n${shape}\n`]),
+      ),
+    );
+  const applied = tree => patcher.isApplied(path.join(tree.root, 'node_modules', library));
 
-for (const [label, op, code] of FAULTS) {
-  for (const index of [0, 1]) {
-    test(`patch-baileys-own-catalog.js skips on ${label} for file ${index + 1} and the next run finishes`, () => {
-      const tree = ownCatalogTree();
-      const file = Object.values(tree.targets)[index];
-      const before = fs.readFileSync(file, 'utf8');
-      const result = patch(tree, { fault: { op, code, file } });
-      assert.match(result.stderr, new RegExp(MARKER), 'the injected fault did not fire');
-      assert.equal(result.status, 0, result.stderr);
-      assert.equal(fs.readFileSync(file, 'utf8'), before);
-      assert.deepEqual(leftovers(tree), []);
-      assert.equal(ownCatalogApplied(tree), false);
-      assert.equal(patch(tree, { bestEffort: false }).status, 0);
-      assert.equal(ownCatalogApplied(tree), true);
-    });
+  for (const [label, op, code] of FAULTS) {
+    for (const index of [0, 1]) {
+      test(`${name} skips on ${label} for file ${index + 1} and the next run finishes`, () => {
+        const tree = twoFiles();
+        const file = Object.values(tree.targets)[index];
+        const before = fs.readFileSync(file, 'utf8');
+        const result = patch(tree, { fault: { op, code, file } });
+        assert.match(result.stderr, new RegExp(MARKER), 'the injected fault did not fire');
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(fs.readFileSync(file, 'utf8'), before);
+        assert.deepEqual(leftovers(tree), []);
+        assert.equal(applied(tree), false);
+        assert.equal(patch(tree, { bestEffort: false }).status, 0);
+        assert.equal(applied(tree), true);
+      });
+    }
   }
-}
 
-test('patch-baileys-own-catalog.js patches both files when the file system refuses chmod', () => {
-  const tree = ownCatalogTree();
-  const before = Object.fromEntries(
-    Object.entries(tree.targets).map(([key, file]) => [key, fs.readFileSync(file, 'utf8')]),
-  );
-  const result = patch(tree, { fault: refusedChmod(tree) });
-  patchedWithoutChmod(tree, result, before, [Object.keys(before)[0]]);
-});
+  test(`${name} patches both files when the file system refuses chmod`, () => {
+    const tree = twoFiles();
+    const before = Object.fromEntries(
+      Object.entries(tree.targets).map(([key, file]) => [key, fs.readFileSync(file, 'utf8')]),
+    );
+    const result = patch(tree, { fault: refusedChmod(tree) });
+    patchedWithoutChmod(tree, result, before, [Object.keys(before)[0]]);
+  });
+}
 
 // The Puppeteer patch has no --best-effort mode: any failure is fatal, and leaves the file untouched.
 const puppeteer = require('./patch-wwebjs-puppeteer.js');

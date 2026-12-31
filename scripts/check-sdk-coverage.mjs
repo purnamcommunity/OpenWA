@@ -18,8 +18,8 @@
  *   - Asserts a route is REACHABLE from each client, that each verb of a multi-verb route is built,
  *     and that no verb/path pair the verb scan harvests uses a verb the contract does not declare;
  *     not that its body or response match. A call the scan cannot pair with its path (the messages
- *     send-<type> helpers, binary downloads, Go's service helpers and `path :=` variables) is not
- *     verb-checked, so a wrong verb on a single-verb route built that way passes.
+ *     send-<type> helpers, Go's service helpers and `path :=` variables) is not verb-checked, so a
+ *     wrong verb on a single-verb route built that way passes.
  *   - Every query parameter an in-scope operation declares is sent by at least one call to it in each
  *     client (not by every method that calls it), and no call sends a key its operation does not
  *     declare; the known gaps are data (see QUERY_GAPS). A PHP method that passes its own array
@@ -68,7 +68,11 @@ const walk = (dir, exts, out = []) => {
 }
 
 /** Comments describe routes in prose and in `:id` notation, which is not the contract's `{id}`. */
-const strip = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*(\/\/|#).*$/gm, '');
+const strip = (s) =>
+  s
+    .replace(/\r\n/g, '\n')
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/^\s*(\/\/|#).*$/gm, '');
 
 // A chain term is a string literal, a call, or a bare identifier. Identifiers matter: Go builds
 // `…/membership-requests/" + verb`, and stopping the chain at the variable would truncate the path
@@ -313,7 +317,7 @@ const goVerbPairs = (dir) => {
         pairs.add(`${m[1]} ${normalize(`${base}/*${m[2]}`)}`);
       }
     }
-    for (const m of source.matchAll(/\.do\(\s*ctx\s*,\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*([^\n]+?),\s*(?:nil|[A-Za-z_&])/g)) {
+    for (const m of source.matchAll(/\.do(?:Raw)?\(\s*ctx\s*,\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*([^\n]+?),\s*(?:nil|[A-Za-z_&])/g)) {
       const expr = m[2]
         .split('+')
         .map((t) => t.trim())
@@ -1410,14 +1414,14 @@ const verbPairsOf = (sdk, querySites = []) => {
   if (sdk.name === 'go') return goVerbPairs(join(root, sdk.dir));
   const pairs = new Set();
   for (const file of walk(join(root, sdk.dir), sdk.exts)) {
-    const src = readFileSync(file, 'utf8');
+    const src = readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
     const patterns =
       sdk.name === 'javascript'
         ? [/(GET|POST|PUT|PATCH|DELETE)'\s*,\s*[\s\S]{0,80}?path:\s*[`'"]([^`'"]+)[`'"](?:\s*,\s*(query\b(?:\s*:\s*(?:\{[^}]*\}|\w+))?))?/g]
         : sdk.name === 'python'
-          ? [/\.request\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*((?:f?"[^"\n]*"\s*)+)(?:,\s*query=(\{[^}]*\}|\w+))?/g]
+          ? [/\.request(?:_bytes)?\(\s*"(GET|POST|PUT|PATCH|DELETE)"\s*,\s*((?:f?"[^"\n]*"\s*)+)(?:,\s*query=(\{[^}]*\}|\w+))?/g]
           : sdk.name === 'php'
-            ? [/->request(?:Array|NullableArray)?\(\s*'(GET|POST|PUT|PATCH|DELETE)'\s*,\s*['"]([^'"]+)['"](?:\s*,\s*(\[[^\]]*\]|\$\w+))?/g]
+            ? [/->request(?:Array|NullableArray|Binary)?\(\s*'(GET|POST|PUT|PATCH|DELETE)'\s*,\s*['"]([^'"]+)['"](?:\s*,\s*(\[[^\]]*\]|\$\w+))?/g]
             : [/HttpMethod\.(GET|POST|PUT|PATCH|DELETE)\s*,\s*([\s\S]{2,400}?)\s*,\s*\n?\s*(?:null|new |Map\.|Collections\.|[a-z]\w)/g];
     for (const re of patterns) {
       for (const m of src.matchAll(re)) {
@@ -1472,8 +1476,10 @@ const splitArgs = (s) => {
 };
 
 /** Comments and docstrings removed; PHP keeps its docblocks, which carry the array shapes. */
-const cleanSource = (sdk, text) =>
-  sdk === 'php' ? text : sdk === 'python' ? text.replace(/"""[\s\S]*?"""/g, '').replace(/^\s*#.*$/gm, '') : strip(text);
+const cleanSource = (sdk, text) => {
+  const lf = text.replace(/\r\n/g, '\n');
+  return sdk === 'php' ? lf : sdk === 'python' ? lf.replace(/"""[\s\S]*?"""/g, '').replace(/^\s*#.*$/gm, '') : strip(lf);
+};
 
 const keysOf = (re, text) => [...(text ?? '').matchAll(re)].map((k) => k[1]);
 
@@ -1538,7 +1544,7 @@ export function queryKeys(sdk, expr, scope, all) {
     const typedDictKeys = (type) => {
       const functional = new RegExp(`\\b${type}\\s*=\\s*TypedDict\\(\\s*"${type}"\\s*,\\s*\\{([^}]*)\\}`).exec(all);
       if (functional) return keysOf(/"(\w+)"\s*:/g, functional[1]);
-      const cls = new RegExp(`^class ${type}\\(([^)]*)\\)[^\\n]*\\n((?:[ \\t]+.*\\n|[ \\t]*\\n)*)`, 'm').exec(all);
+      const cls = new RegExp(`^class ${type}\\(([^)]*)\\)[^\\n]*\\r?\\n((?:[ \\t]+.*\\r?\\n|[ \\t]*\\r?\\n)*)`, 'm').exec(all);
       if (!cls) return [];
       const bases = cls[1].split(',').map((b) => b.trim()).filter((b) => /^\w+$/.test(b) && b !== 'TypedDict');
       return [...bases.flatMap(typedDictKeys), ...keysOf(/^[ \t]+(\w+)\s*:/gm, cls[2])];
@@ -1865,7 +1871,7 @@ if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.me
     }
   }
   const gapId = (g) => `${g.sdk} ${g.method} ${g.path} ${g.parameter}`;
-  const gapsFile = relative(root, QUERY_GAPS);
+  const gapsFile = relative(root, QUERY_GAPS).replace(/\\/g, '/');
   if (process.argv.includes('--update-query-gaps')) {
     gaps.sort((a, b) => gapId(a).localeCompare(gapId(b)));
     const body = gaps.map((g) => `  ${JSON.stringify(g)}`).join(',\n');
